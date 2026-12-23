@@ -758,11 +758,15 @@ fn opencode_permission(perm: &str, run_command: &str) -> Option<Value> {
             // Last matching rule wins, so the catch-all comes first.
             let mut bash = serde_json::Map::new();
             bash.insert("*".into(), json!("deny"));
-            for p in ["git status*", "git diff*", "git log*", "ls*", "dir*", "nvidia-smi*"] {
+            // Exact commands, or the command and its arguments: never a bare prefix ("ls*" would
+            // allow "lsx"). No git: the agent may edit .git/config, whose hooks git would run.
+            for p in ["ls", "dir", "nvidia-smi"] {
                 bash.insert(p.into(), json!("allow"));
+                bash.insert(format!("{p} *"), json!("allow"));
             }
             if let Some(cmd) = simple_run_command(run_command) {
-                bash.insert(format!("{cmd}*"), json!("allow"));
+                bash.insert(cmd.to_string(), json!("allow"));
+                bash.insert(format!("{cmd} *"), json!("allow"));
             }
             Some(json!({ "edit": "allow", "bash": Value::Object(bash), "webfetch": "allow" }))
         }
@@ -2525,7 +2529,11 @@ mod tests {
         assert_eq!(cfg("ask")["permission"]["edit"], "allow");
         let auto = cfg("auto");
         assert_eq!(auto["permission"]["bash"]["*"], "deny");
-        assert_eq!(auto["permission"]["bash"]["python train.py*"], "allow");
+        assert_eq!(auto["permission"]["bash"]["python train.py"], "allow");
+        assert_eq!(auto["permission"]["bash"]["python train.py *"], "allow");
+        assert!(auto["permission"]["bash"]["python train.py*"].is_null());
+        assert!(auto["permission"]["bash"]["git status*"].is_null());
+        assert_eq!(auto["permission"]["bash"]["ls *"], "allow");
         assert_eq!(cfg("plan")["permission"]["edit"], "deny");
         assert_eq!(cfg("full"), Value::Null);
         assert!(opencode_permission("auto", "python a.py && rm x").unwrap()["permission"].is_null());

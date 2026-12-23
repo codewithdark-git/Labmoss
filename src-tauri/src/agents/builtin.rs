@@ -352,6 +352,9 @@ fn env_violation(name: &str, args: &Value, project: &Project) -> Option<String> 
     let env = remote_env(project)?;
     let label = backend_label(&env);
     match name {
+        "setup_python_env" => Some(format!(
+            "Not allowed: this project's environment is {label}, so nothing is installed on this PC. Install packages in the run's command on {label} instead."
+        )),
         "run_shell" => Some(format!(
             "Not allowed: this project's environment is {label}, so nothing runs on this PC. Launch the command on {label} with launch_run instead."
         )),
@@ -1406,6 +1409,8 @@ fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_
             // The loop works through tracked launch_run calls; a raw shell command is not part
             // of it and still asks, so an unattended loop never runs arbitrary commands.
             "run_shell" => true,
+            // Installing packages runs their install scripts on this PC: ask, like a shell command.
+            "setup_python_env" => true,
             // Uploading publicly is outward-facing; private repos (the default) are not.
             "hub_push" => !hub_private(),
             // Runs go ahead only when they run a project script: the project's run command or
@@ -3953,6 +3958,7 @@ mod tests {
     fn autoresearch_still_asks_for_shell() {
         let p = proj("local", false);
         assert!(needs_approval(Perm::AutoResearch, "run_shell", &json!({"command": "dir"}), &p, true));
+        assert!(needs_approval(Perm::AutoResearch, "setup_python_env", &json!({}), &p, true));
         assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({"command": "python train.py"}), &p, true));
         assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({}), &p, true));
         assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({"command": "python -u src/exp.py --lr=0.01 --epochs 3"}), &p, true));

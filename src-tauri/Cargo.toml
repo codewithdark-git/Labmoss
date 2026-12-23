@@ -1,6 +1,6 @@
 [package]
 name = "labmoss"
-version = "0.5.1"
+version = "0.5.2"
 description = "Labmoss - open-source local workspace for research agents"
 authors = ["Labmoss contributors"]
 license = "MIT"
