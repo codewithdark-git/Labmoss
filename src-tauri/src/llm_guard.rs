@@ -3,7 +3,7 @@
 //! - validate tool-call arguments against the tool's JSON schema,
 //! - normalize tool-call ids (in a completion and in history),
 //! - per-endpoint counters and the `diagnostics/llm.jsonl` log,
-//! - the process-wide request limiter (token bucket) and 429/503 backoff math,
+//! - the request limiter (one token bucket per provider) and the retry timing,
 //! - the known-model context/output table.
 //!
 //! Everything here is synchronous or cancellable; no std Mutex is held across an `.await`.
@@ -760,10 +760,11 @@ pub fn log_completion(st: &AppState, endpoint: &str, model: &str, finish_reason:
 }
 
 // ---------------------------------------------------------------------------
-// Request limiter (process-wide token bucket) and backoff
+// Request limiter (one token bucket per provider) and retry timing
 // ---------------------------------------------------------------------------
 
-pub const DEFAULT_RPM: u32 = 30;
+/// Under NVIDIA's free limit of 40 a minute, with room for other programs on the same key.
+pub const DEFAULT_RPM: u32 = 36;
 
 pub fn clamp_rpm(v: Option<f64>) -> u32 {
     match v {
@@ -772,7 +773,7 @@ pub fn clamp_rpm(v: Option<f64>) -> u32 {
     }
 }
 
-/// Setting "llm.rpm" (number or numeric string), clamped to 1..=600, default 30.
+/// Setting "llm.rpm" (number or numeric string), clamped to 1..=600, default [`DEFAULT_RPM`].
 pub fn rpm_setting(st: &AppState) -> u32 {
     let v = crate::db::get_setting::<Value>(st, "llm.rpm");
     clamp_rpm(match v {
@@ -785,6 +786,12 @@ pub fn rpm_setting(st: &AppState) -> u32 {
 /// Burst size: a tenth of a minute's budget, at least 1 (30 RPM → 3).
 pub fn bucket_capacity(rpm: u32) -> f64 {
     (rpm as f64 / 10.0).floor().max(1.0)
+}
+
+/// Refill per minute. The burst comes out of the budget, so no 60-second window ever holds
+/// more than `rpm` requests.
+pub fn refill_rate(rpm: u32) -> u32 {
+    rpm.saturating_sub(bucket_capacity(rpm) as u32).max(1)
 }
 
 /// Tokens after `elapsed` seconds of refill at `rpm`.
@@ -804,12 +811,15 @@ pub fn time_until_token(tokens: f64, rpm: u32) -> Duration {
 struct Bucket {
     tokens: f64,
     last: Instant,
+    /// The provider said slow down: nothing is sent before this.
+    hold_until: Option<Instant>,
 }
 
-static BUCKET: LazyLock<Mutex<Option<Bucket>>> = LazyLock::new(|| Mutex::new(None));
+/// Provider base URL -> its bucket.
+static BUCKETS: LazyLock<Mutex<HashMap<String, Bucket>>> = LazyLock::new(Default::default);
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-/// True while any LLM request is waiting on the limiter or a 429/503 backoff.
+/// True while any LLM request is waiting on the limiter or a retry.
 pub fn limiter_waiting() -> bool {
     WAITERS.load(Ordering::Relaxed) > 0
 }
@@ -827,35 +837,66 @@ impl Drop for WaitGuard {
     }
 }
 
-/// Try to take a token; Err(wait) when none is available.
-fn try_take(rpm: u32) -> Result<(), Duration> {
+/// Tokens background work leaves untouched, so a chat never queues behind it.
+const RESERVED: f64 = 1.0;
+
+/// Try to take a token at `now`; Err(wait) when none is available.
+fn try_take_at(endpoint: &str, rpm: u32, background: bool, now: Instant) -> Result<(), Duration> {
     let cap = bucket_capacity(rpm);
-    let now = Instant::now();
-    let mut g = BUCKET.lock().unwrap_or_else(|e| e.into_inner());
-    let b = g.get_or_insert(Bucket { tokens: cap, last: now });
-    b.tokens = refill(b.tokens, now.duration_since(b.last).as_secs_f64(), rpm, cap);
+    let rate = refill_rate(rpm);
+    let mut g = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let b = g.entry(endpoint.to_string()).or_insert(Bucket { tokens: cap, last: now, hold_until: None });
+    b.tokens = refill(b.tokens, now.saturating_duration_since(b.last).as_secs_f64(), rate, cap);
     b.last = now;
-    if b.tokens >= 1.0 {
+    if let Some(t) = b.hold_until {
+        if t > now {
+            return Err(t - now);
+        }
+        b.hold_until = None;
+    }
+    let keep = if background && cap > RESERVED { RESERVED } else { 0.0 };
+    // A hair of tolerance: waiting exactly the computed time must be enough.
+    if b.tokens - keep >= 1.0 - 1e-6 {
         b.tokens -= 1.0;
         Ok(())
     } else {
-        Err(time_until_token(b.tokens, rpm))
+        Err(time_until_token(b.tokens - keep, rate))
     }
 }
 
-/// Wait for a request slot. Re-reads "llm.rpm" on every attempt. Cancellable.
-pub async fn acquire(st: &AppState, cancel: &CancellationToken) -> anyhow::Result<()> {
+/// The provider answered 429: every request to it waits `d`, then starts without a burst.
+pub fn hold(endpoint: &str, d: Duration) {
+    let now = Instant::now();
+    let mut g = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let b = g.entry(endpoint.to_string()).or_insert(Bucket { tokens: 0.0, last: now, hold_until: None });
+    b.tokens = 0.0;
+    b.last = now;
+    b.hold_until = Some(b.hold_until.map_or(now + d, |t| t.max(now + d)));
+}
+
+/// Wait for a request slot at `endpoint`. Re-reads "llm.rpm" on every attempt. Cancellable.
+/// `on_wait` is told once when the wait is long enough to mention.
+pub async fn acquire(
+    st: &AppState,
+    endpoint: &str,
+    background: bool,
+    cancel: &CancellationToken,
+    mut on_wait: impl FnMut(Duration),
+) -> anyhow::Result<()> {
     let started = Instant::now();
     let mut guard: Option<WaitGuard> = None;
     let mut logged = false;
     loop {
         let rpm = rpm_setting(st);
-        let wait = match try_take(rpm) {
+        let wait = match try_take_at(endpoint, rpm, background, Instant::now()) {
             Ok(()) => return Ok(()),
             Err(w) => w,
         };
         if guard.is_none() {
             guard = Some(WaitGuard::new());
+            if wait > Duration::from_secs(2) {
+                on_wait(wait);
+            }
         }
         // Re-check at least every second so a changed setting takes effect.
         let step = wait.min(Duration::from_secs(1)).max(Duration::from_millis(20));
@@ -870,12 +911,23 @@ pub async fn acquire(st: &AppState, cancel: &CancellationToken) -> anyhow::Resul
     }
 }
 
-pub const MAX_RETRIES: u32 = 4;
-pub const MAX_TOTAL_WAIT: Duration = Duration::from_secs(90);
+pub const MAX_RETRIES: u32 = 8;
+pub const MAX_TOTAL_WAIT: Duration = Duration::from_secs(180);
 
-/// Delay before retry number `attempt` (0-based) after a 429/503, or None to give up.
+/// Waits before each reconnect after a dropped connection: ten tries over two and a half minutes.
+const RECONNECT_SECS: [u64; 10] = [1, 2, 4, 8, 15, 20, 20, 25, 25, 30];
+pub const RECONNECT_TRIES: u32 = RECONNECT_SECS.len() as u32;
+
+/// Wait before reconnect number `attempt` (0-based), or None to give up. A server on this PC
+/// that refuses connections is not running: two quick tries are enough.
+pub fn reconnect_delay(attempt: u32, on_this_pc: bool) -> Option<Duration> {
+    let tries = if on_this_pc { 2 } else { RECONNECT_TRIES };
+    (attempt < tries).then(|| Duration::from_secs(RECONNECT_SECS[attempt as usize]))
+}
+
+/// Delay before retry number `attempt` (0-based) after a 429 or a server error, or None to give up.
 /// Honors Retry-After; otherwise 2·2^attempt s scaled by `jitter` (0.5–1.5), capped at 30 s.
-/// The sum of all waits never exceeds 90 s.
+/// The sum of all waits never exceeds [`MAX_TOTAL_WAIT`].
 pub fn backoff_delay(attempt: u32, retry_after: Option<Duration>, waited: Duration, jitter: f64) -> Option<Duration> {
     if attempt >= MAX_RETRIES || waited >= MAX_TOTAL_WAIT {
         return None;
@@ -1172,10 +1224,55 @@ mod tests {
         assert_eq!(time_until_token(1.0, 30), Duration::ZERO);
         assert!((time_until_token(0.0, 30).as_secs_f64() - 2.0).abs() < 1e-9);
         assert!((time_until_token(0.5, 60).as_secs_f64() - 0.5).abs() < 1e-9);
-        assert_eq!(clamp_rpm(None), 30);
+        assert_eq!(clamp_rpm(None), DEFAULT_RPM);
         assert_eq!(clamp_rpm(Some(0.0)), 1);
         assert_eq!(clamp_rpm(Some(10_000.0)), 600);
-        assert_eq!(clamp_rpm(Some(f64::NAN)), 30);
+        assert_eq!(clamp_rpm(Some(f64::NAN)), DEFAULT_RPM);
+    }
+
+    /// Greedy callers for ten minutes: no 60-second window goes over the limit.
+    #[test]
+    fn no_minute_goes_over_the_limit() {
+        for rpm in [1u32, 2, 7, 30, 36, 40, 600] {
+            let ep = format!("test-window-{rpm}");
+            let start = Instant::now();
+            let mut now = Duration::ZERO;
+            let mut sent: Vec<Duration> = Vec::new();
+            while now < Duration::from_secs(600) {
+                match try_take_at(&ep, rpm, false, start + now) {
+                    Ok(()) => sent.push(now),
+                    Err(w) => now += w.max(Duration::from_millis(1)),
+                }
+            }
+            for (i, t) in sent.iter().enumerate() {
+                let n = sent[i..].iter().take_while(|x| **x < *t + Duration::from_millis(59_900)).count();
+                assert!(n <= rpm as usize, "{rpm} rpm: {n} requests in a minute");
+            }
+            assert!(sent.len() as f64 >= rpm as f64 * 10.0 * 0.45, "{rpm} rpm: only {} sent", sent.len());
+        }
+    }
+
+    #[test]
+    fn providers_are_separate_and_background_leaves_room() {
+        let now = Instant::now();
+        // 30 rpm: a burst of 3, of which background work may use 2.
+        assert!(try_take_at("test-a", 30, true, now).is_ok());
+        assert!(try_take_at("test-a", 30, true, now).is_ok());
+        assert!(try_take_at("test-a", 30, true, now).is_err());
+        assert!(try_take_at("test-a", 30, false, now).is_ok());
+        assert!(try_take_at("test-a", 30, false, now).is_err());
+        assert!(try_take_at("test-b", 30, false, now).is_ok(), "another provider has its own budget");
+        hold("test-b", Duration::from_secs(20));
+        let w = try_take_at("test-b", 30, false, Instant::now()).unwrap_err();
+        assert!(w > Duration::from_secs(18) && w <= Duration::from_secs(20));
+    }
+
+    #[test]
+    fn reconnects_for_two_to_three_minutes() {
+        let total: Duration = (0..).map_while(|i| reconnect_delay(i, false)).sum();
+        assert_eq!(RECONNECT_TRIES, 10);
+        assert!((120..=180).contains(&total.as_secs()), "{total:?}");
+        assert!(reconnect_delay(1, true).is_some() && reconnect_delay(2, true).is_none());
     }
 
     #[test]
@@ -1183,11 +1280,12 @@ mod tests {
         assert_eq!(backoff_delay(0, None, Duration::ZERO, 1.0), Some(Duration::from_secs(2)));
         assert_eq!(backoff_delay(2, None, Duration::ZERO, 1.0), Some(Duration::from_secs(8)));
         assert_eq!(backoff_delay(1, None, Duration::ZERO, 0.5), Some(Duration::from_secs(2)));
-        assert_eq!(backoff_delay(4, None, Duration::ZERO, 1.0), None);
+        assert_eq!(backoff_delay(4, None, Duration::ZERO, 1.0), Some(Duration::from_secs(30)));
+        assert_eq!(backoff_delay(MAX_RETRIES, None, Duration::ZERO, 1.0), None);
         assert_eq!(backoff_delay(0, Some(Duration::from_secs(7)), Duration::ZERO, 1.0), Some(Duration::from_secs(7)));
-        assert_eq!(backoff_delay(1, Some(Duration::from_secs(60)), Duration::from_secs(50), 1.0), None);
-        assert_eq!(backoff_delay(3, None, Duration::from_secs(85), 1.5), Some(Duration::from_secs(5)));
-        assert_eq!(backoff_delay(1, None, Duration::from_secs(90), 1.0), None);
+        assert_eq!(backoff_delay(1, Some(Duration::from_secs(60)), Duration::from_secs(150), 1.0), None);
+        assert_eq!(backoff_delay(3, None, Duration::from_secs(175), 1.5), Some(Duration::from_secs(5)));
+        assert_eq!(backoff_delay(1, None, MAX_TOTAL_WAIT, 1.0), None);
         assert_eq!(parse_retry_after(Some(" 12 ")), Some(Duration::from_secs(12)));
         assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), None);
         assert_eq!(parse_retry_after(None), None);

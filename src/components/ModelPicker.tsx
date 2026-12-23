@@ -1,9 +1,10 @@
 // Model picker for the composer toolbar: provider + model of a built-in agent chat.
 // The trigger shows the short model name (full id in the tooltip); the menu lists every
-// enabled provider's models with a filter, and accepts any typed model id.
+// enabled provider's working models with a filter, and accepts any typed model id.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Cpu, Search, Settings2 } from "lucide-react";
 import type { Provider } from "../lib/api";
+import { checkModels, modelWorks, useModelChecks } from "../lib/modelStatus";
 import { useApp } from "../lib/store";
 import { MenuItem, MenuLabel, MenuSeparator, Popover } from "./PermissionPicker";
 import { Input, Tooltip, cn, FOCUS_RING } from "./ui";
@@ -37,6 +38,12 @@ export default function ModelPicker({
   const input = useRef<HTMLInputElement>(null);
   const enabled = useMemo(() => providers.filter((p) => p.enabled), [providers]);
   const current = effectiveProvider(providers, providerId, defaultProviderId);
+  const checks = useModelChecks();
+  // Results are read when the composer appears and again when the menu opens (a check may be due).
+  const ids = enabled.map((p) => p.id).join(" ");
+  useEffect(() => {
+    for (const id of ids.split(" ").filter(Boolean)) void checkModels(id).catch(() => {});
+  }, [ids, open]);
   const currentModel = (model && model.trim()) || current?.defaultModel || "";
 
   useEffect(() => {
@@ -61,11 +68,14 @@ export default function ModelPicker({
 
   const q = filter.trim().toLowerCase();
   const groups = enabled.map((p) => {
-    const all = Array.from(new Set([...(p.defaultModel ? [p.defaultModel] : []), ...p.models]));
+    const listed = Array.from(new Set([...(p.defaultModel ? [p.defaultModel] : []), ...p.models]));
+    const all = listed.filter((m) => modelWorks(checks[p.id], m));
     const hits = q ? all.filter((m) => m.toLowerCase().includes(q)) : all;
-    return { p, models: hits.slice(0, MAX_PER_PROVIDER), more: Math.max(0, hits.length - MAX_PER_PROVIDER) };
+    return { p, models: hits.slice(0, MAX_PER_PROVIDER), more: Math.max(0, hits.length - MAX_PER_PROVIDER), hidden: listed.length - all.length, check: checks[p.id] };
   });
   const anyHit = groups.some((g) => g.models.length);
+  // A typed id that was tested and does not work is not offered either.
+  const broken = !!current && !modelWorks(checks[current.id], filter.trim());
   const exact = groups.some((g) => g.models.some((m) => m.toLowerCase() === q));
   const typed = filter.trim();
 
@@ -107,7 +117,7 @@ export default function ModelPicker({
               const first = groups.find((g) => g.models.length);
               if (exactHit) choose(exactHit.p.id, exactHit.models.find((m) => m.toLowerCase() === q)!);
               else if (first) choose(first.p.id, first.models[0]);
-              else choose(current.id, typed);
+              else if (!broken) choose(current.id, typed);
             }
           }}
           placeholder="Search models or type a model id"
@@ -116,13 +126,13 @@ export default function ModelPicker({
         />
       </div>
       <div className="max-h-72 overflow-y-auto">
-        {groups.map(({ p, models, more }) => (models.length || !q) ? (
+        {groups.map(({ p, models, more, hidden, check }) => (models.length || !q) ? (
           <div key={p.id}>
             <MenuLabel className="flex items-baseline gap-2">
               <span className="truncate" title={p.name}>{p.name}</span>
               {models.length > 0 && <span className="tabular font-normal">{models.length + more}</span>}
             </MenuLabel>
-            {models.length === 0 && (
+            {models.length === 0 && !hidden && (
               <div className="px-2 py-1 text-xs leading-snug text-fg-subtle">
                 No model list yet. Type a model id above, or test this provider in Settings.
               </div>
@@ -136,11 +146,23 @@ export default function ModelPicker({
               />
             ))}
             {more > 0 && <div className="px-2 py-1 text-xs text-fg-subtle">{more} more. Type to narrow the list.</div>}
+            {!q && check?.running ? (
+              <div className="tabular px-2 py-1 text-xs text-fg-subtle" role="status">Checking which models work: {check.done} of {check.total}</div>
+            ) : !q && hidden > 0 && (
+              <div className="flex items-center gap-2 px-2 py-1 text-xs text-fg-subtle">
+                <span>{hidden} hidden because {hidden === 1 ? "it does" : "they do"} not work</span>
+                <button type="button" onClick={() => void checkModels(p.id, true).catch(() => {})} className={cn("rounded text-fg-muted underline-offset-2 hover:text-fg hover:underline", FOCUS_RING)}>
+                  Check again
+                </button>
+              </div>
+            )}
+            {!q && check?.error && <div className="px-2 py-1 text-xs text-warn">Could not check the models: {check.error}</div>}
           </div>
         ) : null)}
         {q && !anyHit && <div className="px-2 py-2 text-xs text-fg-muted">No listed model matches “{typed}”.</div>}
       </div>
-      {typed && !exact && current && (
+      {typed && broken && <div className="px-2 py-2 text-xs text-fg-muted">{typed} was tested and does not work: {checks[current!.id]?.results[typed]?.reason}.</div>}
+      {typed && !exact && !broken && current && (
         <div>
           <MenuSeparator />
           <MenuItem

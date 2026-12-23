@@ -176,7 +176,11 @@ pub fn save_provider(state: State<'_, SharedState>, input: ProviderInput) -> Cmd
         if !key.is_empty() {
             crate::secrets::set(&key_name(&id), key)
                 .map_err(|e| format!("Could not save the API key to Windows Credential Manager: {e:#}"))?;
+            crate::model_check::forget(st, &id); // another key may reach other models
         }
+    }
+    if existing.as_ref().is_some_and(|r| r.base_url != base_url) {
+        crate::model_check::forget(st, &id);
     }
 
     {
@@ -201,6 +205,7 @@ pub fn delete_provider(state: State<'_, SharedState>, id: String) -> CmdResult<(
             .map_err(|e| format!("Could not delete provider: {e}"))?;
     }
     crate::secrets::delete(&key_name(&id));
+    crate::model_check::forget(&state, &id);
     if db::get_setting::<String>(&state, "builtin.providerId").as_deref() == Some(id.as_str()) {
         let _ = db::set_setting(&state, "builtin.providerId", &Value::Null);
     }
@@ -223,6 +228,7 @@ pub async fn test_provider(state: State<'_, SharedState>, id: String) -> CmdResu
                     params![id, serde_json::to_string(&models).unwrap_or_else(|_| "[]".into())],
                 );
             }
+            crate::model_check::prune(&st, &id, &models);
             Ok(ProviderTest { ok: true, models, error: None })
         }
         Err(e) => Ok(ProviderTest { ok: false, models: vec![], error: Some(e) }),
@@ -278,8 +284,7 @@ fn describe_reqwest_error(e: &reqwest::Error, base: &str) -> String {
     if e.is_timeout() {
         format!("Timed out connecting to {base}. Check the URL and your network.")
     } else if e.is_connect() {
-        let local = base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]");
-        if local {
+        if on_this_pc(base) {
             format!("Could not connect to {base}. Is the local server (Ollama / LM Studio) running?")
         } else {
             format!("Could not connect to {base}: {e}")
@@ -430,10 +435,53 @@ pub struct Completion {
 pub enum StreamEvent {
     Text(String),
     Reasoning(String),
+    /// The answer was cut off and is being asked for again: drop what this call streamed.
+    Restart,
+    /// Nothing is arriving for a reason worth showing ("Reconnecting, try 2 of 10").
+    Waiting(String),
+    /// The wait is over.
+    Resumed,
 }
 
-/// Max silence between stream chunks before we give up.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Silence allowed before the first chunk (big models think or load first), and between chunks.
+const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Tries for a provider that takes the request but never answers, or fails inside the stream.
+const MAX_STALLS: u32 = 2;
+
+/// The provider stayed unreachable through every reconnect. The turn is paused, not failed.
+#[derive(Debug)]
+pub struct ConnectionLost(pub String);
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ConnectionLost {}
+
+/// A stream that broke before its end.
+#[derive(Debug)]
+struct Dropped(String);
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Dropped {}
+
+/// The provider reported an error inside the stream.
+#[derive(Debug)]
+struct StreamFault(String);
+impl std::fmt::Display for StreamFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StreamFault {}
+
+fn on_this_pc(base: &str) -> bool {
+    base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]")
+}
 
 /// Stream a chat completion. Text/reasoning deltas go to `on`; the full result is returned.
 /// The agent loop's entry point: `stream_chat` plus the open-model tool-call guard
@@ -657,7 +705,7 @@ pub async fn stream_chat(
     stream_chat_effort(st, provider, model, messages, tools, None, cancel, on).await
 }
 
-/// One streamed request (with retries for rate limits and parameter quirks). `effort` adds the
+/// One streamed request (with retries for dropped connections, rate limits and parameter quirks). `effort` adds the
 /// provider's reasoning parameter; a provider that rejects it is retried once without it, and the
 /// pair is remembered for the session.
 #[allow(clippy::too_many_arguments)]
@@ -688,6 +736,30 @@ async fn stream_chat_effort(
     };
     let mut retries: u32 = 0;
     let mut waited = Duration::ZERO;
+    let mut drops: u32 = 0;
+    let mut stalls: u32 = 0;
+    let endpoint = provider.base_url.as_str();
+    // Wait out a dropped connection and ask again, or give up with ConnectionLost.
+    macro_rules! reconnect {
+        ($why:expr) => {{
+            let why: String = $why;
+            let Some(d) = g::reconnect_delay(drops, on_this_pc(endpoint)) else {
+                if on_this_pc(endpoint) {
+                    bail!("{why}");
+                }
+                return Err(anyhow::Error::new(ConnectionLost(format!(
+                    "Lost the connection to {} and could not reconnect after {drops} tries. Everything done so far is kept. Send \"continue\" when the internet is back and the agent picks up from here. ({why})",
+                    provider.name
+                ))));
+            };
+            drops += 1;
+            eprintln!("[llm] {}: {why}; reconnect {drops}/{} in {} s", provider.name, g::RECONNECT_TRIES, d.as_secs());
+            on(StreamEvent::Restart);
+            on(StreamEvent::Waiting(format!("Connection lost. Reconnecting, try {drops} of {}", g::RECONNECT_TRIES)));
+            g::backoff_sleep(d, cancel).await?;
+            continue;
+        }};
+    }
     loop {
         let mut body = json!({
             "model": model,
@@ -706,7 +778,10 @@ async fn stream_chat_effort(
         if let Some((k, v)) = &reasoning {
             body[*k] = v.clone();
         }
-        g::acquire(st, cancel).await?;
+        g::acquire(st, endpoint, false, cancel, |d| {
+            on(StreamEvent::Waiting(format!("Waiting {} s to stay under the request limit", d.as_secs().max(1))))
+        })
+        .await?;
         g::bump(&provider.base_url, model, g::Counter::Request);
         let url = format!("{}/chat/completions", provider.base_url);
         let mut req = st
@@ -723,8 +798,16 @@ async fn stream_chat_effort(
         let resp = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),
             r = tokio::time::timeout(Duration::from_secs(120), req.send()) => match r {
-                Err(_) => bail!("{} did not respond within 120 s.", provider.name),
-                Ok(Err(e)) => bail!("{}", describe_reqwest_error(&e, &provider.base_url)),
+                Err(_) => {
+                    stalls += 1;
+                    if stalls > MAX_STALLS {
+                        bail!("{} did not respond within 120 s, {stalls} times in a row. The model may be overloaded; try another one.", provider.name);
+                    }
+                    on(StreamEvent::Waiting(format!("{} is slow to answer. Asking again", provider.name)));
+                    continue;
+                }
+                Ok(Err(e)) if e.is_builder() => bail!("{}", describe_reqwest_error(&e, endpoint)),
+                Ok(Err(e)) => reconnect!(describe_reqwest_error(&e, endpoint)),
                 Ok(Ok(r)) => r,
             },
         };
@@ -737,13 +820,22 @@ async fn stream_chat_effort(
                 t = resp.text() => t.unwrap_or_default(),
             };
             let code = status.as_u16();
-            if code == 429 || code == 503 {
+            // 500 is often a real refusal, so it gets fewer tries than an overloaded server.
+            if matches!(code, 429 | 502 | 503 | 504 | 520..=524 | 529) || (code == 500 && retries < 3) {
                 if code == 429 {
                     g::bump(&provider.base_url, model, g::Counter::Http429);
                 }
                 if let Some(d) = g::backoff_delay(retries, retry_after, waited, g::jitter()) {
                     retries += 1;
                     waited += d;
+                    if code == 429 {
+                        g::hold(endpoint, d);
+                    }
+                    on(StreamEvent::Waiting(if code == 429 {
+                        format!("{} asked to slow down. Continuing in {} s", provider.name, d.as_secs().max(1))
+                    } else {
+                        format!("{} is busy. Trying again in {} s", provider.name, d.as_secs().max(1))
+                    }));
                     eprintln!("[llm] {} returned HTTP {code}; retry {retries}/{} in {:.1} s", provider.name, g::MAX_RETRIES, d.as_secs_f64());
                     g::backoff_sleep(d, cancel).await?;
                     continue;
@@ -794,7 +886,12 @@ async fn stream_chat_effort(
             let mut msg = format!("{} returned {}", provider.name, http_error_message(status, &text));
             match status.as_u16() {
                 401 | 403 => msg.push_str(". Check the API key in Settings → LLM providers."),
-                404 => msg.push_str(&format!(". Check the base URL and that the model '{model}' exists.")),
+                404 => {
+                    if lower.contains("model") || lower.contains("function") {
+                        crate::model_check::learned(st, &provider.id, model, Some("Not available on your account"));
+                    }
+                    msg.push_str(&format!(". Check the base URL and that the model '{model}' exists."))
+                }
                 _ => {}
             }
             bail!(msg);
@@ -805,8 +902,22 @@ async fn stream_chat_effort(
                 s.insert(reasoning_key.clone());
             }
         }
-        let mut c = read_completion(resp, cancel, &mut on).await?;
+        on(StreamEvent::Resumed);
+        let mut c = match read_completion(resp, cancel, &mut on).await {
+            Ok(c) => c,
+            Err(e) if e.is::<Dropped>() => reconnect!(e.to_string()),
+            Err(e) if e.is::<StreamFault>() && stalls < MAX_STALLS => {
+                stalls += 1;
+                eprintln!("[llm] {}: {e}; asking again ({stalls}/{MAX_STALLS})", provider.name);
+                on(StreamEvent::Restart);
+                on(StreamEvent::Waiting(format!("{} stopped with an error. Asking again", provider.name)));
+                g::backoff_sleep(Duration::from_secs(2), cancel).await?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         c.tools_unsupported = tools_unsupported;
+        crate::model_check::learned(st, &provider.id, model, None);
         return Ok(c);
     }
 }
@@ -920,7 +1031,7 @@ impl Accum {
                 .and_then(|m| m.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| err.to_string());
-            bail!("The provider reported an error mid-stream: {}", short(&msg, 400));
+            return Err(anyhow::Error::new(StreamFault(format!("The provider reported an error mid-stream: {}", short(&msg, 400)))));
         }
         let Some(choices) = v.get("choices").and_then(|c| c.as_array()) else { return Ok(()) };
         for ch in choices {
@@ -974,18 +1085,22 @@ async fn read_completion(
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::default();
     let mut acc = Accum::default();
+    let mut limit = FIRST_CHUNK_TIMEOUT;
 
     while !parser.done {
         let next = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),
-            n = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => n,
+            n = tokio::time::timeout(limit, stream.next()) => n,
         };
         let chunk = match next {
-            Err(_) => bail!("The provider stopped sending data for {} s; giving up.", IDLE_TIMEOUT.as_secs()),
+            Err(_) => return Err(anyhow::Error::new(Dropped(format!("No data arrived for {} s", limit.as_secs())))),
             Ok(None) => break,
-            Ok(Some(Err(e))) => bail!("The response stream broke: {e}"),
+            // The answer was complete; only the closing bytes were lost.
+            Ok(Some(Err(_))) if acc.finish_reason.is_some() => break,
+            Ok(Some(Err(e))) => return Err(anyhow::Error::new(Dropped(format!("The answer was cut off: {e}")))),
             Ok(Some(Ok(b))) => b,
         };
+        limit = IDLE_TIMEOUT;
         parser.feed(&chunk, &mut acc, on)?;
     }
     parser.finish(&mut acc, on)?;
@@ -1300,6 +1415,43 @@ mod tests {
         assert_eq!(seen[0]["reasoning"], json!({"effort": "high"}));
         assert!(seen[1].get("reasoning").is_none());
         assert!(seen[2].get("reasoning").is_none(), "remembered for the session");
+    }
+
+    /// Content-Length promises more than arrives: the connection drops mid-answer, and the
+    /// next try starts the answer over.
+    #[tokio::test]
+    async fn dropped_stream_starts_the_answer_over() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (extra, text) in [(500usize, "half an ans"), (0, "whole answer")] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut tmp = [0u8; 65536];
+                let _ = sock.read(&mut tmp).await;
+                let body = format!("data: {}\n\n", json!({"choices":[{"delta":{"content": text}, "finish_reason": if extra == 0 { json!("stop") } else { Value::Null }}]}));
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() + extra);
+                let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let st = test_state();
+        let provider = Provider {
+            id: format!("test-{}", uuid::Uuid::new_v4().simple()), name: "Mock".into(), preset: "custom".into(), base_url: base,
+            default_model: None, models: vec![], has_key: false, enabled: true,
+        };
+        let msgs = vec![json!({"role":"user","content":"hi"})];
+        let (mut text, mut restarts, mut waits) = (String::new(), 0, Vec::new());
+        let c = stream_chat(&st, &provider, "m", &msgs, &[], &CancellationToken::new(), |ev| match ev {
+            StreamEvent::Text(t) => text.push_str(&t),
+            StreamEvent::Restart => { restarts += 1; text.clear() }
+            StreamEvent::Waiting(w) => waits.push(w),
+            _ => {}
+        })
+        .await
+        .unwrap();
+        assert_eq!((c.content.as_str(), text.as_str(), restarts), ("whole answer", "whole answer", 1));
+        assert!(waits[0].contains("try 1 of 10"), "{waits:?}");
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ mod kaggle_auth;
 pub mod lit;
 pub mod llm;
 pub mod llm_guard;
+pub mod model_check;
 pub mod outbox;
 pub mod papers;
 pub mod scholar;
@@ -138,6 +139,7 @@ pub fn run() {
             llm::save_provider,
             llm::delete_provider,
             llm::test_provider,
+            model_check::check_models,
             // local agents
             agents::external::detect_agents,
             agents::external::save_agent_config,

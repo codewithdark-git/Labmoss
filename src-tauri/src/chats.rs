@@ -139,6 +139,24 @@ impl TurnSink {
         Self { watch: Some(Box::new(watch)), ..Self::new(app, state, msg) }
     }
 
+    /// Where the message stands now, for [`TurnSink::rollback`].
+    pub fn mark(&self) -> (usize, usize) {
+        let tail = match self.msg.parts.last() {
+            Some(Part::Text { text } | Part::Reasoning { text }) => text.len(),
+            _ => 0,
+        };
+        (self.msg.parts.len(), tail)
+    }
+
+    /// Drop the text streamed since `mark` (an answer that was cut off and starts over).
+    pub fn rollback(&mut self, (parts, tail): (usize, usize)) {
+        self.msg.parts.truncate(parts);
+        if let Some(Part::Text { text } | Part::Reasoning { text }) = self.msg.parts.last_mut() {
+            text.truncate(tail);
+        }
+        self.flush(true);
+    }
+
     pub fn text_delta(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -396,6 +414,8 @@ pub fn start_turn_with(
         } else {
             crate::agents::external::run_turn(ctx).await
         };
+        // The connection never came back: the chat waits for the user, like after a restart.
+        let lost = matches!(&result, Err(e) if e.is::<crate::llm::ConnectionLost>());
         let error = match result {
             Ok(outcome) => {
                 if let Some(sid) = outcome.native_session_id {
@@ -414,7 +434,7 @@ pub fn start_turn_with(
             return;
         }
         state.turns.lock().unwrap().remove(&cid);
-        db::log_turn_end(&state, &tid, if error.is_some() { "failed" } else { "done" }, error.as_deref());
+        db::log_turn_end(&state, &tid, if lost { "paused" } else if error.is_some() { "failed" } else { "done" }, error.as_deref());
         // The agent may have parked itself on a run (wait_for_run sets "waiting_run"); keep that.
         let waiting = state
             .chat_status
@@ -423,7 +443,9 @@ pub fn start_turn_with(
             .get(&cid)
             .map(|s| s.state == "waiting_run")
             .unwrap_or(false);
-        if error.is_some() {
+        if lost {
+            emit_status(&app, &state, &cid, "paused", "The connection was lost while the agent was working");
+        } else if error.is_some() {
             emit_status(&app, &state, &cid, "error", error.as_deref().unwrap_or("Failed"));
         } else if !waiting {
             emit_status(&app, &state, &cid, "idle", "");

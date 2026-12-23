@@ -150,6 +150,12 @@ export interface Provider {
   id: string; name: string; preset: ProviderPreset; baseUrl: string;
   defaultModel?: string | null; models: string[]; hasKey: boolean; enabled: boolean;
 }
+export interface ModelStatus { ok: boolean; reason?: string | null; checkedAt: number }
+/** Which of a provider's models answered a one-token test, and the check that is running. */
+export interface ModelCheck {
+  providerId: string; running: boolean; done: number; total: number; error?: string | null;
+  results: Record<string, ModelStatus>;
+}
 export interface ProviderInput {
   id?: string; name: string; preset: ProviderPreset; baseUrl: string;
   apiKey?: string; defaultModel?: string | null; enabled?: boolean;
@@ -307,6 +313,7 @@ export const api = {
   saveProvider: (input: ProviderInput) => invoke<Provider>("save_provider", { input }),
   deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
   testProvider: (id: string) => invoke<ProviderTest>("test_provider", { id }),
+  checkModels: (providerId: string, again: boolean) => invoke<ModelCheck>("check_models", { providerId, again }),
 
   // local agents
   detectAgents: () => invoke<AgentInfo[]>("detect_agents"),
@@ -435,6 +442,7 @@ export const events = {
     listen<Message>("chat://update", (e) => cb(e.payload)),
   onChatDone: (cb: (d: { chatId: string; turnId: string; error?: string | null }) => void) =>
     listen<{ chatId: string; turnId: string; error?: string | null }>("chat://done", (e) => cb(e.payload)),
+  onModelCheck: (cb: (c: ModelCheck) => void) => listen<ModelCheck>("models://check", (e) => cb(e.payload)),
   onRunUpdate: (cb: (r: Run) => void) => listen<Run>("run://update", (e) => cb(e.payload)),
   onChatStatus: (cb: (s: ChatStatus) => void) => listen<ChatStatus>("chat://status", (e) => cb(e.payload)),
   onNotice: (cb: (n: { id: string; chatId: string; runId?: string | null; kind: NoticeKind }) => void) =>

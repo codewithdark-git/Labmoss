@@ -7,6 +7,7 @@ import {
 import {
   Button, EmptyState, ErrorNote, Field, IconButton, Input, SecretInput, Select, SettingGroup, SettingRow, Status, Toggle, Tooltip, cn, type StatusTone,
 } from "../ui";
+import { checkModels, modelWorks, useModelChecks } from "../../lib/modelStatus";
 import { MenuItem, MenuSeparator, Popover } from "../PermissionPicker";
 import { ExtLink, InlineConfirm, RowsSkeleton, TextButton, providerUsable } from "./common";
 
@@ -324,6 +325,8 @@ function Editor({
   initial, settings, onClose, onSaved,
 }: { initial: Draft; settings: Record<string, unknown>; onClose: () => void; onSaved: (id: string) => Promise<void> }) {
   const [d, setD] = useState<Draft>(initial);
+  const checks = useModelChecks();
+  const workingModels = d.id ? d.models.filter((m) => modelWorks(checks[d.id!], m)) : d.models;
   // True right after a save, until the next edit: then nothing would be lost, so the button reads "Close".
   const [clean, setClean] = useState(false);
   const initialCtx = readCtx(settings, initial.defaultModel);
@@ -398,7 +401,10 @@ function Editor({
         models: t.ok ? t.models : prev.models,
         defaultModel: prev.defaultModel || (t.ok && t.models.length === 1 ? t.models[0] : ""),
       }));
-      if (t.ok) await onSaved(saved.id);
+      if (t.ok) {
+        void checkModels(saved.id).catch(() => {});
+        await onSaved(saved.id);
+      }
     } catch (err) {
       setError(errText(err));
     } finally {
@@ -464,13 +470,13 @@ function Editor({
           <ErrorNote error={`Test failed: ${d.test.error || "the endpoint did not return a model list."} Check the base URL and key, then test again.`} />
         )}
         {d.test?.ok && (
-          <Status tone="good" detail={`${d.test.models.length} model${d.test.models.length === 1 ? "" : "s"} available`} className="animate-lf-fade">
+          <Status tone="good" detail={`${d.test.models.length} model${d.test.models.length === 1 ? "" : "s"} listed`} className="animate-lf-fade">
             Connected
           </Status>
         )}
 
         <Field label="Default model" hint={preset.hint}>
-          <ModelPicker models={d.models} value={d.defaultModel} onChange={(m) => set({ defaultModel: m })} />
+          <ModelPicker models={workingModels} value={d.defaultModel} onChange={(m) => set({ defaultModel: m })} />
         </Field>
 
         <Field
@@ -608,7 +614,7 @@ function ModelPicker({ models, value, onChange }: { models: string[]; value: str
 
 // ---------- rate limit ----------
 
-const RPM_DEFAULT = 30;
+const RPM_DEFAULT = 36;
 const RPM_MIN = 1;
 const RPM_MAX = 600;
 
@@ -617,7 +623,7 @@ function readRpm(v: unknown): number {
   return Number.isFinite(n) ? Math.min(RPM_MAX, Math.max(RPM_MIN, Math.round(n))) : RPM_DEFAULT;
 }
 
-/** Shared LLM request rate (setting "llm.rpm", 1–600, default 30). */
+/** LLM request rate per provider (setting "llm.rpm", 1–600, default 36). */
 function RpmRow({ initial }: { initial: number }) {
   const [saved, setSaved] = useState(initial);
   const [text, setText] = useState(String(initial));
@@ -653,7 +659,7 @@ function RpmRow({ initial }: { initial: number }) {
         htmlFor="lf-rpm"
         description={
           <span id="lf-rpm-help">
-            One limit for every chat and background report. Labmoss waits and retries when a provider says slow down.
+            The most Labmoss sends to one provider, over all chats and agents. 36 fits NVIDIA's free limit of 40. Labmoss waits and retries when a provider says slow down.
           </span>
         }
         below={showMeta && (

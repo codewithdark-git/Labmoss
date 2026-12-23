@@ -319,6 +319,8 @@ export default function ChatPage() {
   );
   const showThinking = isRunning && !!messages && status?.state !== "waiting_run" && status?.state !== "waiting_approval"
     && (waitingFirstToken || !lastShowsProgress);
+  // Why nothing is arriving: reconnecting, or waiting for the request limit.
+  const waitNote = status?.state === "thinking" && status.message && !/^(Thinking|Reviewing new results)$/.test(status.message) ? status.message : null;
   useEffect(() => { if (chatId && messages) knownCounts.set(chatId, messages.length); }, [chatId, messages]);
   const draft = (chatId && drafts[chatId]) || "";
   const setDraft = (s: string) => { if (chatId) setDrafts((d) => ({ ...d, [chatId]: s })); };
@@ -422,7 +424,7 @@ export default function ChatPage() {
                 />
               ))}
               {showThinking && (
-                <div className="flex h-6 animate-lf-fade items-center text-fg-subtle" role="status" aria-label="The agent is thinking"><Dots /></div>
+                <div className="flex h-6 animate-lf-fade items-center gap-2 text-fg-subtle" role="status" aria-label={waitNote ?? "The agent is thinking"}><Dots />{waitNote && <span className="text-xs text-fg-muted">{waitNote}</span>}</div>
               )}
               {turnNote}
               {status?.state === "paused" && !isRunning && messages && (

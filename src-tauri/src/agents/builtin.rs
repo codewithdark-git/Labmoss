@@ -387,8 +387,8 @@ and then write the final report. Never reply NOTHING_NEW in AutoResearch.
 "#;
 
 const RESUME_GUIDANCE: &str = r#"
-## Resuming after Labmoss was closed
-Labmoss was closed since your last work in this chat, so your last turn may be unfinished. If the user asks to
+## Resuming an interrupted turn
+Labmoss was closed or lost its connection during your last work in this chat, so your last turn may be unfinished. If the user asks to
 continue, pick up where it stopped:
 - Check first what exists: run_status for the runs you launched, and the files you were writing. A step marked
   "Interrupted" may have done part of its work.
@@ -557,9 +557,21 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         fit_messages(&mut messages, window.saturating_sub(schema_tokens));
         let tool_slice: &[Value] = if tools_enabled && parked.is_none() { &schemas } else { &[] };
         let sink = &mut ctx.sink;
+        let mark = sink.mark();
+        let mut waiting = false;
         let res = llm::stream_chat_guarded_effort(&st, &provider, &model, &messages, tool_slice, Some(&effort), &cancel, |ev| match ev {
             StreamEvent::Text(t) => sink.text_delta(&t),
             StreamEvent::Reasoning(r) => sink.reasoning_delta(&r),
+            StreamEvent::Restart => sink.rollback(mark),
+            StreamEvent::Waiting(why) => {
+                waiting = true;
+                chats::emit_status(&app, &st, &chat_id, "thinking", &why);
+            }
+            StreamEvent::Resumed => {
+                if std::mem::take(&mut waiting) {
+                    chats::emit_status(&app, &st, &chat_id, "thinking", "Thinking");
+                }
+            }
         })
         .await;
 
