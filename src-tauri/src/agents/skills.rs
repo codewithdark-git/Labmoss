@@ -914,6 +914,9 @@ mod tests {
         assert_eq!(access("explorer"), Access::Read);
         let on = |cli: &str| AgentDef { runs_on: Some(cli.into()), ..builtin_agents().into_iter().find(|a| a.name == "writer").unwrap() }.access();
         assert_eq!((on("codex"), on("opencode"), on("claude")), (Access::Run, Access::Write, Access::Write));
+        // npx labmoss refuses these names, so its list has to match.
+        let cli = include_str!("../../../cli/labmoss.mjs");
+        assert!(builtin_agents().iter().all(|a| cli.contains(&format!("\"{}\"", a.name))));
         assert!(builtin_agents().iter().all(|a| a.tools.iter().all(|t| SUB_TOOLS.contains(&t.as_str()))));
     }
 

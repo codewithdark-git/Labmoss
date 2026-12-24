@@ -405,7 +405,7 @@ function InstallModal({
       }
     >
       <form id={`${ids}-form`} onSubmit={install} className="space-y-4">
-        <Field label="GitHub URL of the skill folder" hint="A folder that contains a SKILL.md.">
+        <Field label="GitHub URL of the skill folder" hint={<>A folder that contains a SKILL.md. For agents, whole repositories and the Labmoss library, run <span className="font-mono">npx labmoss owner/repo</span> in a terminal.</>}>
           <Input
             value={url}
             onChange={(e) => setUrl(e.target.value)}
