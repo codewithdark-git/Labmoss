@@ -218,6 +218,9 @@ export interface RunFailure {
   attempt: number;
 }
 
+/** A problem read from a run's numbers. "stop": going on wastes the time. */
+export interface Finding { level: "stop" | "warn" | "info"; kind: string; title: string; detail: string; hint: string }
+
 /** A download or upload Labmoss is doing. Sizes in bytes. */
 export interface Transfer {
   id: number; kind: "download" | "upload"; what: string; place: string; runId?: string | null;
@@ -390,6 +393,11 @@ export const api = {
   runCheckpoint: (id: string) => invoke<RunCheckpoint | null>("run_checkpoint", { id }),
   /** Exactly what a launch resuming this run would load. */
   resumeSource: (id: string) => invoke<RunCheckpoint | null>("resume_source", { id }),
+  runHealth: (id: string) => invoke<Finding[]>("run_health", { id }),
+  /** Ask about a run; the answer also streams through `events.onRunChat`. */
+  askRun: (runId: string, askId: string, question: string, history: { role: string; text: string }[], analyze: boolean) =>
+    invoke<string>("ask_run", { runId, askId, question, history, analyze }),
+  stopAsk: (askId: string) => invoke<void>("stop_ask", { askId }),
   listTransfers: () => invoke<Transfer[]>("list_transfers"),
   runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
   /** Stop a Kaggle run and launch it again on another accelerator; null = CPU. */
@@ -469,6 +477,8 @@ export const events = {
     listen<Message>("chat://update", (e) => cb(e.payload)),
   onChatDone: (cb: (d: { chatId: string; turnId: string; error?: string | null }) => void) =>
     listen<{ chatId: string; turnId: string; error?: string | null }>("chat://done", (e) => cb(e.payload)),
+  onRunChat: (cb: (e: { askId: string; text: string; status?: string | null }) => void) =>
+    listen<{ askId: string; text: string; status?: string | null }>("runchat://delta", (e) => cb(e.payload)),
   onTransfer: (cb: (t: Transfer) => void) => listen<Transfer>("transfer://update", (e) => cb(e.payload)),
   onChatContext: (cb: (u: ContextUse) => void) => listen<ContextUse>("chat://context", (e) => cb(e.payload)),
   onModelCheck: (cb: (c: ModelCheck) => void) => listen<ModelCheck>("models://check", (e) => cb(e.payload)),

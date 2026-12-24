@@ -5,6 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowDown, Ban, Check, Copy, ExternalLink, FolderOpen, MessagesSquare, MoreHorizontal, Play, Plus, Search, Square, Trash2, TriangleAlert, UploadCloud, X,
+  MessageCircleQuestion,
 } from "lucide-react";
 import {
   api, errText, events, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunCheckpoint, type RunStatus as RunState,
@@ -19,6 +20,8 @@ import {
   formatClock, formatDuration, formatTime, useNow, type SegmentedItem, type StatusTone, FOCUS_RING,
 } from "../components/ui";
 import { Modal } from "../components/dialog";
+import { RunHealth } from "../components/RunHealth";
+import { useRunChat } from "../lib/runChat";
 import { MenuItem, MenuSeparator, Popover } from "../components/PermissionPicker";
 import StatusBadge from "../components/StatusBadge";
 import MetricChart, { METRIC_CHART_H, fmtMetric, metricOrder } from "../components/MetricChart";
@@ -620,6 +623,11 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
               />
             </div>
             <div className="flex shrink-0 items-center gap-2">
+              <Tooltip content="Ask questions about this run, or have it analyzed. Nothing is started or changed." side="bottom" align="end">
+                <Button size="sm" onClick={() => { useRunChat.getState().setRun(run.id); useApp.getState().openPanel("ask"); }}>
+                  <MessageCircleQuestion className="size-3.5" /> Ask
+                </Button>
+              </Tooltip>
               {live && (
                 <Button size="sm" variant="danger" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
                   {busy !== "cancel" && <Square className="size-3.5 fill-current" />} Stop run
@@ -709,6 +717,8 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
               <FailureDetails runId={run.id} />
             </section>
           )}
+
+          <RunHealth runId={run.id} status={run.status} />
 
           {confirmDel && (
             <InlineConfirm

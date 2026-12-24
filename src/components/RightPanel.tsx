@@ -16,7 +16,9 @@ import { parseNotebook, type NbCell } from "../lib/notebook";
 import { isEdit } from "../lib/steps";
 import { useApp, type FileSpot, type PanelTab } from "../lib/store";
 import { Markdown } from "./MessageView";
+import { MessageCircleQuestion } from "lucide-react";
 import { TasksBody } from "./ActivityRail";
+import RunAsk from "./RunAsk";
 import {
   Button, Collapse, EmptyState, ErrorNote, IconButton, Input, Notice, Skeleton, cn, formatMb, useDisclosure, FOCUS_RING,
 } from "./ui";
@@ -26,6 +28,7 @@ export const PANEL_TABS: { id: PanelTab; label: string; icon: typeof Folder; nee
   { id: "files", label: "Files", icon: FolderOpen, needsProject: true, shortcut: ["Ctrl", "Shift", "E"] },
   { id: "terminal", label: "Terminal", icon: SquareTerminal, needsProject: true, shortcut: ["Ctrl", "`"] },
   { id: "tasks", label: "Tasks", icon: ListChecks, needsProject: false, shortcut: ["Ctrl", "."] },
+  { id: "ask", label: "Ask about a run", icon: MessageCircleQuestion, needsProject: false, shortcut: ["Ctrl", "Shift", "A"] },
 ];
 
 /** "Ctrl+Shift+E" as an aria-keyshortcuts value ("Control+Shift+E"). */
@@ -730,6 +733,7 @@ export default function RightPanel() {
           </div>
         )}
         {tab?.id === "tasks" && <TasksBody />}
+        {tab?.id === "ask" && <RunAsk />}
       </div>
     </aside>
   );

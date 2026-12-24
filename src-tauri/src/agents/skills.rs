@@ -449,6 +449,17 @@ fn builtin_agents() -> Vec<AgentDef> {
              with file:line and a fix for each, most severe first. Say \"No blocking issues\" when there are none.",
         ),
         mk(
+            "analyst",
+            "Analyzes a run or compares runs in depth: what the curves show, what is going wrong and why, and what to change next.",
+            &["run_status", "research_state", "read_file", "search_files", "list_files"],
+            "You analyze machine learning runs. Call run_status with the run_id and detail true, then read the training script and the \
+             settings that explain what you see. Judge from evidence: name the metric, the value and the step. Look for a loss that is \
+             not a number or climbs, overfitting, no learning, a wrong or constant metric, data leakage, a schedule that ends too \
+             early or too late, and an idle GPU. Compare with the other runs only when they measure the same thing. Report: a \
+             one-sentence verdict (keep going, stop now, or done), each problem with its evidence, likely cause (file:line) and fix, \
+             and at most 3 next changes, most useful first. Say what the numbers cannot tell you.",
+        ),
+        mk(
             "paper-search",
             "Finds and reads papers on one question and returns what they report, with links.",
             &["search_papers", "get_paper", "read_file", "list_files"],

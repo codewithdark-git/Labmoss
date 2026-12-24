@@ -370,7 +370,11 @@ pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
             }
         }
     }
+    let broken = crate::health::broken_line(text).is_some();
     if points.is_empty() {
+        if broken {
+            crate::health::watch(app, st, run_id, true);
+        }
         let _ = app.emit("run://log", serde_json::json!({ "runId": run_id }));
         return;
     }
@@ -396,6 +400,7 @@ pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
         }
         let _ = app.emit("run://update", &r);
         crate::resume::watch(app, st, &r, &points);
+        crate::health::watch(app, st, run_id, broken);
     }
     let _ = app.emit("run://log", serde_json::json!({ "runId": run_id }));
 }
@@ -720,7 +725,7 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
         handle["datasets"] = serde_json::json!(data);
     }
     if let Some(from) = input.resume_from.clone().filter(|s| !s.trim().is_empty()) {
-        let ok = input.resume_ok.clone();
+        let ok = input.resume_ok.clone().or_else(crate::resume::confirmed);
         let (s, p, b, c) = (st.clone(), project.clone(), backend.clone(), command.clone());
         handle["resume"] = tokio::task::spawn_blocking(move || crate::resume::prepare(&s, &p, from.trim(), &b, &c, ok.as_deref())).await??;
     }
@@ -939,6 +944,10 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
     }
     if let Some(f) = crate::failure::of_run(st, r) {
         s.push_str(&format!("\n--- why it failed (read from the log by Labmoss) ---\n{}", f.facts()));
+    }
+    let health = crate::health::of_run(st, r);
+    if !health.is_empty() {
+        s.push_str(&format!("\n--- how it is going (read from the numbers by Labmoss) ---\n{}", crate::health::text(&health)));
     }
     let tail = log_tail(st, &r.id, 3000);
     if !tail.is_empty() {

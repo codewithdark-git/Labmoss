@@ -10,6 +10,7 @@ pub mod datasets;
 pub mod db;
 pub mod files;
 pub mod failure;
+pub mod health;
 pub mod hf;
 pub mod lifecycle;
 mod kaggle_auth;
@@ -19,6 +20,7 @@ pub mod llm_guard;
 pub mod llm_repair;
 pub mod model_check;
 pub mod resume;
+pub mod run_chat;
 pub mod outbox;
 pub mod papers;
 pub mod scholar;
@@ -113,6 +115,9 @@ pub fn run() {
             context_use::chat_context,
             transfers::list_transfers,
             resume::resume_source,
+            health::run_health,
+            run_chat::ask_run,
+            run_chat::stop_ask,
             compute::quota::get_kaggle_quota,
             compute::quota::refresh_kaggle_quota,
             compute::telemetry::get_compute_status,

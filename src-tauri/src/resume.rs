@@ -185,7 +185,7 @@ pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &st
         anyhow::bail!("resuming works for runs on this PC only; the checkpoint is not sent to Kaggle");
     }
     let c = find(st, &run).ok_or_else(|| anyhow::anyhow!("run {from} left no checkpoint, so there is nothing to resume from"))?;
-    if !c.own && ok.map(Path::new) != Some(c.path.as_path()) && !take_allowed(&c.path) {
+    if !c.own && ok.map(Path::new) != Some(c.path.as_path()) {
         anyhow::bail!("{} is not in the run's own output folder, so the user has to confirm it before it is loaded", c.path.display());
     }
     let Some(step) = c.step else {
@@ -202,15 +202,14 @@ pub fn foreign(st: &SharedState, from: &str) -> Option<PathBuf> {
     compute::get_run(st, from).ok().and_then(|r| find(st, &r)).filter(|c| !c.own).map(|c| c.path)
 }
 
-/// Files the user confirmed for the next launch, each good for one.
-static ALLOWED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::LazyLock::new(Default::default);
-
-pub fn allow(path: PathBuf) {
-    ALLOWED.lock().unwrap_or_else(|e| e.into_inner()).insert(path);
+tokio::task_local! {
+    /// The file the user confirmed for the tool call that is running. It ends with the call,
+    /// whatever the outcome, so it cannot be used by a later launch.
+    pub static CONFIRMED: Option<PathBuf>;
 }
 
-fn take_allowed(path: &Path) -> bool {
-    ALLOWED.lock().unwrap_or_else(|e| e.into_inner()).remove(path)
+pub fn confirmed() -> Option<String> {
+    CONFIRMED.try_with(|p| p.as_ref().map(|p| p.display().to_string())).ok().flatten()
 }
 
 /// Exactly what a launch with `resume_from` would load, for the approval card.
@@ -228,7 +227,7 @@ pub fn of(run: &Run) -> Option<(String, u64)> {
     Some((r.get("path")?.as_str()?.to_string(), r.get("step")?.as_u64()?))
 }
 
-fn script(command: &str) -> Option<String> {
+pub fn script(command: &str) -> Option<String> {
     PY_FILE.find(command).map(|m| m.as_str().replace('\\', "/").trim_start_matches("./").to_ascii_lowercase())
 }
 
@@ -310,12 +309,11 @@ mod tests {
         MetricPoint { step, key: "loss".into(), value: 1.0, t }
     }
 
-    #[test]
-    fn a_confirmed_file_is_good_for_one_launch() {
-        let p = PathBuf::from("x/only_here.pt");
-        assert!(!take_allowed(&p));
-        allow(p.clone());
-        assert!(take_allowed(&p) && !take_allowed(&p));
+    #[tokio::test]
+    async fn a_confirmed_file_counts_only_inside_its_call() {
+        assert_eq!(confirmed(), None);
+        CONFIRMED.scope(Some("x/a.pt".into()), async { assert_eq!(confirmed().as_deref(), Some("x/a.pt")) }).await;
+        assert_eq!(confirmed(), None);
     }
 
     #[test]

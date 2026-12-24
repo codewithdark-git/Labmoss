@@ -1014,6 +1014,10 @@ fn lean_tools(effort: &str, autoresearch: bool) -> bool {
     effort == "low" && !autoresearch
 }
 
+fn wants_detail(args: &Value) -> bool {
+    args.get("detail").is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"))
+}
+
 /// Tools sent at Low effort.
 const LEAN_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_files", "write_file", "edit_file", "run_shell", "run_status", "web_search", "fetch_url",
@@ -1127,7 +1131,10 @@ pub(crate) async fn guarded(
     if name == "launch_run" {
         if let Some(from) = arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             let st = g.st.clone();
-            foreign = tokio::task::spawn_blocking(move || crate::resume::foreign(&st, &from)).await.unwrap_or(None);
+            match tokio::task::spawn_blocking(move || crate::resume::foreign(&st, &from)).await {
+                Ok(f) => foreign = f,
+                Err(_) => ask = true,
+            }
             ask |= foreign.is_some() && mode != Perm::Yolo;
         }
     }
@@ -1140,14 +1147,11 @@ pub(crate) async fn guarded(
     if ask && !sink.request_approval(id, cancel).await {
         return (!cancel.is_cancelled()).then(|| "User denied this action".to_string());
     }
-    if let Some(path) = foreign {
-        crate::resume::allow(path);
-    }
 
     chats::emit_status(&g.app, &g.st, &g.chat_id, "running_tools", &format!("Running {name}"));
     let result = {
         let mut live = tools.live.subscribe();
-        let run = tools.execute(name, args, cancel);
+        let run = crate::resume::CONFIRMED.scope(foreign, tools.execute(name, args, cancel));
         tokio::pin!(run);
         loop {
             tokio::select! {
@@ -2358,8 +2362,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
           json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})),
         f("restore_code", "Restore the project's files from a run's code snapshot (e.g. the best run, after a discarded experiment).",
           json!({"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]})),
-        f("run_status", "Show the status, metrics and log tail of a run. Without run_id, lists the 5 latest runs of this project. Throttled to once per 45 s per run: use wait_for_run instead of polling.",
-          json!({"type": "object", "properties": {"run_id": {"type": "string"}}})),
+        f("run_status", "Show the status, metrics, problems and log tail of a run. With detail true: also its curves, hardware use and the other runs, for analyzing it. Without run_id, lists the 5 latest runs of this project. Throttled to once per 45 s per run: use wait_for_run instead of polling.",
+          json!({"type": "object", "properties": {"run_id": {"type": "string"}, "detail": {"type": "boolean"}}})),
         f("stop_run", "Stop a live run of this project: kills a local run's process tree, or stops a Kaggle notebook. Use it when the user asks to stop or cancel a run, or a run is clearly broken or wasting compute.",
           json!({"type": "object", "properties": {"run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"}, "reason": {"type": "string", "description": "Short reason, shown on the run"}}, "required": ["run_id"]})),
         f("wait_for_run", "Wait for a live run launched from this chat without polling: the turn ends, and Labmoss starts a new turn in this chat with the results when the run finishes. If the run already ended, returns its summary.",
@@ -3039,7 +3043,8 @@ impl Tools {
             Ok(r) if r.project_id == self.project.id => r,
             _ => return (self.run_status(args), false),
         };
-        let key = format!("{}|{}", self.chat_id, run.id);
+        let detail = wants_detail(args);
+        let key = format!("{}|{}{}", self.chat_id, run.id, if detail { "|detail" } else { "" });
         let hit = POLL_THROTTLE.lock().unwrap().check(&key, &run_fingerprint(&run), Instant::now());
         match hit {
             Some(secs) => (
@@ -3049,6 +3054,7 @@ impl Tools {
                 )),
                 true,
             ),
+            None if detail => (Ok(crate::health::report(&self.st, &run)), false),
             None => (Ok(compute::describe(&self.st, &run)), false),
         }
     }
@@ -3059,7 +3065,7 @@ impl Tools {
             if run.project_id != self.project.id {
                 return Err(format!("Run \"{id}\" belongs to a different project."));
             }
-            return Ok(compute::describe(&self.st, &run));
+            return Ok(if wants_detail(args) { crate::health::report(&self.st, &run) } else { compute::describe(&self.st, &run) });
         }
         let runs = compute::list_runs(&self.st, Some(&self.project.id)).map_err(|e| format!("{e:#}"))?;
         if runs.is_empty() {

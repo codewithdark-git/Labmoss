@@ -11,6 +11,7 @@ import { Button, Dot, ErrorNote, Skeleton, cn, formatClock, useNow, type StatusT
 import { fmtMetric, metricOrder } from "./MetricChart";
 import { shortDuration } from "../lib/kaggleTiming";
 import { TransferRow, useTransfers } from "./Transfers";
+import { useRunChat } from "../lib/runChat";
 
 const STAGE: Record<RunProgress["stage"], string> = {
   preparing: "Preparing", queued: "Queued", running: "Running", finishing: "Finishing", done: "Done",
@@ -125,6 +126,7 @@ export function RunCard({ runId }: { runId: string }) {
         <Dot tone={live ? (TONE[run.status] ?? "live") : TONE[run.status] ?? "neutral"} />
         <span className={cn("min-w-0 flex-1 truncate text-fg", runLabel(run) ? "text-[13px]" : "font-mono text-xs")} title={run.command}>{runLabel(run) || run.command}</span>
         {live && <Button size="sm" variant="ghost" loading={busy} onClick={() => void stop()}>{!busy && <Square className="size-3 fill-current" />} Stop</Button>}
+        <Button size="sm" variant="ghost" onClick={() => { useRunChat.getState().setRun(run.id); useApp.getState().openPanel("ask"); }}>Ask</Button>
         <Button size="sm" variant="ghost" onClick={() => useApp.getState().openRun(run.id)}>Open run</Button>
       </div>
       <div className="tabular pl-4 text-xs text-fg-subtle">

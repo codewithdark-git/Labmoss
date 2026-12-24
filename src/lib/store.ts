@@ -4,7 +4,7 @@ import { api, type Project, type Run } from "./api";
 /** "dashboard" is the app home. "chat" | "runs" | "research" | "project-settings" are inside the open project;
  * "literature" and "skills" are global on the home screen and per-project while a project is open. */
 export type View = "onboarding" | "dashboard" | "chat" | "runs" | "research" | "project-settings" | "literature" | "skills" | "settings";
-export type PanelTab = "files" | "terminal" | "tasks";
+export type PanelTab = "files" | "terminal" | "tasks" | "ask";
 export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents" | "huggingface";
 
 export interface FileSpot { from?: number; to?: number; page?: number }
@@ -25,6 +25,7 @@ interface AppStore {
   panelWidth: number;
   filePath: string | null;
   togglePanel: (tab: PanelTab) => void;
+  openPanel: (tab: PanelTab) => void;
   setPanelWidth: (w: number) => void;
   /** Open a project file in the right panel's viewer. */
   openFile: (path: string | null, at?: FileSpot | null) => void;
@@ -52,7 +53,7 @@ export const useApp = create<AppStore>((set, get) => ({
   chatId: null,
   runId: null,
   railRun: null,
-  panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" ? v : null; } catch { return null; } })(),
+  panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" || v === "ask" ? v : null; } catch { return null; } })(),
   panelWidth: (() => { try { return Math.min(900, Math.max(280, Number(localStorage.getItem("lf.panel.width")) || 380)); } catch { return 380; } })(),
   filePath: null, fileSpot: null,
   pendingDraft: null,
@@ -62,6 +63,7 @@ export const useApp = create<AppStore>((set, get) => ({
     try { localStorage.setItem("lf.panel", panel ?? ""); } catch { /* per-viewer convenience only */ }
     set({ panel });
   },
+  openPanel: (tab) => { if (get().panel !== tab) get().togglePanel(tab); },
   setPanelWidth: (w) => {
     const panelWidth = Math.round(Math.min(900, Math.max(280, w)));
     try { localStorage.setItem("lf.panel.width", String(panelWidth)); } catch { /* ignore */ }
