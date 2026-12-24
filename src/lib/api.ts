@@ -181,6 +181,14 @@ export interface ContextMap {
   text: string; files: number; dirs: number; readme?: string | null; configs: string[]; pdfs: string[]; truncated: boolean;
 }
 
+/** How full the model's window is after the agent's last step (tokens). */
+export interface ContextUse {
+  chatId: string; model: string; used: number; window: number; reserved: number;
+  /** Counted by the server; otherwise an estimate. */
+  exact: boolean;
+  parts: { instructions: number; tools: number; chat: number; results: number };
+}
+
 /** A paper saved to a project's literature list (by the user or an agent's save_paper). */
 export interface SavedPaper {
   id: string; projectId: string; title: string; authors: string[]; year?: string | null;
@@ -210,10 +218,19 @@ export interface RunFailure {
   attempt: number;
 }
 
+/** A download or upload Labmoss is doing. Sizes in bytes. */
+export interface Transfer {
+  id: number; kind: "download" | "upload"; what: string; place: string; runId?: string | null;
+  done: number; total?: number | null; speed?: number | null; leftS?: number | null; note?: string | null;
+  state: "active" | "done" | "stopped"; startedAt: number;
+}
+
 /** Where a run is right now (the same for Kaggle and this PC). */
 export interface RunProgress {
   stage: "preparing" | "queued" | "running" | "finishing" | "done";
   reason?: string | null; step?: number | null; total?: number | null; unit: "step" | "epoch";
+  /** Where a resumed run started. */
+  from?: number | null;
   elapsedMs?: number | null; leftMs?: number | null; tail: string[];
 }
 
@@ -223,6 +240,8 @@ export interface LaunchInput {
   accelerator?: string; note?: string;
   /** Id of a stopped run to continue from its last checkpoint and step. */
   resumeFrom?: string;
+  /** Path of the checkpoint the user confirmed, when it is outside the run's own output folder. */
+  resumeOk?: string;
 }
 export interface RunCheckpoint { runId: string; path: string; step?: number | null; /** Saved in a run's own output folder. */ own: boolean }
 
@@ -369,6 +388,9 @@ export const api = {
   getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
   runProgress: (id: string) => invoke<RunProgress>("run_progress", { id }),
   runCheckpoint: (id: string) => invoke<RunCheckpoint | null>("run_checkpoint", { id }),
+  /** Exactly what a launch resuming this run would load. */
+  resumeSource: (id: string) => invoke<RunCheckpoint | null>("resume_source", { id }),
+  listTransfers: () => invoke<Transfer[]>("list_transfers"),
   runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
   /** Stop a Kaggle run and launch it again on another accelerator; null = CPU. */
   moveRun: (id: string, accelerator: string | null) => invoke<Run>("move_run", { id, accelerator }),
@@ -381,6 +403,7 @@ export const api = {
   searchPapers: (query: string, max = 15) => invoke<{ papers: Paper[]; notes: string[] }>("search_papers", { query, max }),
   /** Find one paper (DOI, arXiv id, link or title), save its open PDF into the project and list it. */
   getPaper: (projectId: string, reference: string) => invoke<{ paper: SavedPaper; noPdf?: string | null }>("get_paper", { projectId, reference }),
+  chatContext: (chatId: string) => invoke<ContextUse | null>("chat_context", { chatId }),
   projectContext: (projectId: string) => invoke<ContextMap>("project_context", { projectId }),
   listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
   saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
@@ -446,6 +469,8 @@ export const events = {
     listen<Message>("chat://update", (e) => cb(e.payload)),
   onChatDone: (cb: (d: { chatId: string; turnId: string; error?: string | null }) => void) =>
     listen<{ chatId: string; turnId: string; error?: string | null }>("chat://done", (e) => cb(e.payload)),
+  onTransfer: (cb: (t: Transfer) => void) => listen<Transfer>("transfer://update", (e) => cb(e.payload)),
+  onChatContext: (cb: (u: ContextUse) => void) => listen<ContextUse>("chat://context", (e) => cb(e.payload)),
   onModelCheck: (cb: (c: ModelCheck) => void) => listen<ModelCheck>("models://check", (e) => cb(e.payload)),
   onRunUpdate: (cb: (r: Run) => void) => listen<Run>("run://update", (e) => cb(e.payload)),
   onChatStatus: (cb: (s: ChatStatus) => void) => listen<ChatStatus>("chat://status", (e) => cb(e.payload)),

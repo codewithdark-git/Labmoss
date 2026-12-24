@@ -70,16 +70,18 @@ function launchPlan(o: Obj, project: Project | null) {
 
 /** Which checkpoint file a resumed launch loads, and where it came from. */
 function ResumeNote({ from }: { from: string }) {
-  const [c, setC] = useState<RunCheckpoint | null | undefined>(undefined);
+  const [c, setC] = useState<RunCheckpoint | null | "error" | undefined>(undefined);
   useEffect(() => {
     let on = true;
-    api.runCheckpoint(from).then((v) => on && setC(v), () => on && setC(null));
+    api.resumeSource(from).then((v) => on && setC(v), () => on && setC("error"));
     return () => { on = false; };
   }, [from]);
-  if (!c) return <span>Continues run {from}{c === null ? " (no checkpoint found)" : ""}</span>;
+  if (c === undefined) return <span>Continues run {from}. Looking up its checkpoint…</span>;
+  if (c === null) return <span>Continues run {from}, but it left no checkpoint, so this launch will be refused</span>;
+  if (c === "error") return <span className="text-warn">Continues run {from}. Labmoss could not read which checkpoint it loads; deny it if you are not sure</span>;
   return (
     <span className="break-all">
-      Continues run {from} from step {c.step}, loading <span className="font-mono">{c.path}</span>
+      Continues run {from}{c.step != null ? ` from step ${c.step}` : ""}, loading <span className="font-mono">{c.path}</span>
       {!c.own && <span className="text-warn"> · this file is not in the run's own output folder; allow it only if you know it</span>}
     </span>
   );
@@ -136,15 +138,17 @@ export function describeTool(part: ToolPart, project: Project | null): Described
   }
   const path = str(o, "path", "file_path", "filePath");
   if (/edit|patch|replace/.test(name) && path) {
-    const diffs = editPairs(o).map((p) => lineDiff(p.old, p.new));
+    const pairs = editPairs(o);
+    const every = pairs.some((p) => p.all);
+    const diffs = pairs.map((p) => lineDiff(p.old, p.new));
     const added = diffs.reduce((n, d) => n + d.added.length, 0);
     const removed = diffs.reduce((n, d) => n + d.removed.length, 0);
     const counts = diffs.length
-      ? <span className="tabular font-mono"><span className="text-good">+{added}</span> <span className="text-danger">−{removed}</span></span>
+      ? <span className="tabular font-mono"><span className="text-good">+{added}</span> <span className="text-danger">−{removed}</span>{every && <span className="font-sans text-warn"> · changes every place the text appears</span>}</span>
       : null;
     return {
       icon: FilePen, plain: `Edit ${path} (+${added} −${removed})`,
-      title: "Edit a file", detail: path, meta: counts,
+      title: every ? "Edit a file, replacing every match" : "Edit a file", detail: path, meta: counts,
     };
   }
   if (/write|create/.test(name) && path) {
@@ -176,6 +180,7 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
       <div className={cn(pre, "whitespace-pre")}>
         {pairs.map((p, n) => { const d = lineDiff(p.old, p.new); return (
         <div key={n} className={cn(n > 0 && "mt-2 border-t border-border pt-2")}>
+        {p.all && <div className="font-sans text-warn">Every place this text appears:</div>}
         {d.before.map((l, i) => <div key={`b${i}`} className="text-fg-subtle">{"  "}{l}</div>)}
         {d.removed.map((l, i) => <div key={`r${i}`} className="-mx-3 bg-danger/10 px-3 text-fg-muted"><span className="select-none text-danger">- </span>{l}</div>)}
         {d.added.map((l, i) => <div key={`a${i}`} className="-mx-3 bg-good/10 px-3 text-fg"><span className="select-none text-good">+ </span>{l}</div>)}

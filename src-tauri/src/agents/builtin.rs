@@ -539,6 +539,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let mut recent_calls: Vec<String> = Vec::new();
     // Consecutive throttled run_status answers (reset by any other run_status answer).
     let mut throttled_streak = 0usize;
+    // The server's token count against our estimate, once it has sent one.
+    let mut scale = 1.0f64;
     // Where this turn starts: older messages may be dropped when the model says the chat is too long.
     let mut turn_start = messages.len() - 1;
     let mut shortened = 0usize;
@@ -570,7 +572,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 }
             }
         }
-        fit_messages(&mut messages, window.saturating_sub(schema_tokens));
+        fit_messages(&mut messages, ((window as f64 / scale) as usize).saturating_sub(schema_tokens));
         let tool_slice: &[Value] = if tools_enabled && parked.is_none() && !closing { &schemas } else { &[] };
         let sink = &mut ctx.sink;
         let mark = sink.mark();
@@ -641,6 +643,15 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 return Err(e);
             }
         };
+        let spent = context_parts(&messages, if tool_slice.is_empty() { 0 } else { schema_tokens });
+        if let Some(s) = crate::context_use::correction(spent.total(), completion.usage) {
+            scale = s;
+        }
+        let answer = est_tokens(&completion.content) + completion.tool_calls.iter().map(|c| est_tokens(&c.arguments) + 8).sum::<usize>();
+        crate::context_use::report(
+            &app,
+            crate::context_use::measure(&chat_id, &model, limits.context_tokens, limits.max_output_tokens as usize, spent, answer, completion.usage),
+        );
         let tools_note = completion.tools_unsupported && tools_enabled;
         if tools_note {
             tools_enabled = false;
@@ -1112,10 +1123,12 @@ pub(crate) async fn guarded(
         ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
     }
     // Loading a checkpoint can run code, so one that no run saved to its own folder is confirmed.
-    if !ask && mode != Perm::Yolo && name == "launch_run" {
+    let mut foreign: Option<PathBuf> = None;
+    if name == "launch_run" {
         if let Some(from) = arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             let st = g.st.clone();
-            ask = tokio::task::spawn_blocking(move || crate::resume::needs_ok(&st, &from)).await.unwrap_or(true);
+            foreign = tokio::task::spawn_blocking(move || crate::resume::foreign(&st, &from)).await.unwrap_or(None);
+            ask |= foreign.is_some() && mode != Perm::Yolo;
         }
     }
     // Private Hub data for a Kaggle run is copied to the user's Kaggle account: ask once per dataset.
@@ -1126,6 +1139,9 @@ pub(crate) async fn guarded(
     }
     if ask && !sink.request_approval(id, cancel).await {
         return (!cancel.is_cancelled()).then(|| "User denied this action".to_string());
+    }
+    if let Some(path) = foreign {
+        crate::resume::allow(path);
     }
 
     chats::emit_status(&g.app, &g.st, &g.chat_id, "running_tools", &format!("Running {name}"));
@@ -1393,6 +1409,7 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         shell: arg_str(args, "shell").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         datasets: str_list(args, "datasets"),
         resume_from: arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        resume_ok: None,
     };
     let backend = effective_backend(args, project);
     if backend == "kaggle" {
@@ -1646,6 +1663,20 @@ fn finalize_notice_reply(parts: &mut Vec<Part>, final_content: &str) -> bool {
 
 fn push_tool_result(messages: &mut Vec<Value>, id: &str, name: &str, content: &str) {
     messages.push(json!({"role": "tool", "tool_call_id": id, "name": name, "content": cap_output(content)}));
+}
+
+/// What the request's tokens go to.
+fn context_parts(messages: &[Value], schema_tokens: usize) -> crate::context_use::Parts {
+    let mut p = crate::context_use::Parts { tools: schema_tokens, ..Default::default() };
+    for m in messages {
+        let n = msg_tokens(m);
+        match m["role"].as_str() {
+            Some("system") => p.instructions += n,
+            Some("tool") => p.results += n,
+            _ => p.chat += n,
+        }
+    }
+    p
 }
 
 fn is_json_object(s: &str) -> bool {

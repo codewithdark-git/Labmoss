@@ -7,7 +7,7 @@ import { useId, useMemo, type ReactNode } from "react";
 import { FlaskConical, GraduationCap } from "lucide-react";
 import StatusBadge from "./StatusBadge";
 import { RunProgressLine, useRunProgress } from "./RunProgress";
-import type { GpuSample, Run, RunStatus } from "../lib/api";
+import { isBuiltinAgent, type GpuSample, type Run, type RunStatus } from "../lib/api";
 import {
   acceleratorLabel, collapseSamples, noticeSummary, openChatAnywhere, openRunAnywhere, refreshOverview, runCompute, runName,
   RUN_STATUS_TEXT, useKaggleUse, useLive, useRunSamples,
@@ -19,6 +19,8 @@ import { ResourcesPanel } from "../pages/Runs";
 import { BACKEND_LABEL } from "../lib/labels";
 import { Dot, ErrorNote, Meter, RelTime, SectionHeader, Skeleton, Sparkline, formatClock, formatMb, useNow, cn, type StatusTone, FOCUS_RING } from "./ui";
 import PlanChecklist from "./PlanChecklist";
+import ContextPanel from "./ContextPanel";
+import { TransferRow, useTransfers } from "./Transfers";
 import { formatPct } from "./ResourceChart";
 
 /** A group in the Tasks panel: the shared section label (with an optional count), then rows. */
@@ -173,7 +175,9 @@ function NoticesSection() {
   const items = useLive((s) => s.notices);
   const error = useLive((s) => s.noticesError);
   const now = useNow(true, 60_000);
-  const list = (items ?? []).slice(0, 12);
+  // One line per run: its newest notice.
+  const seen = new Set<string>();
+  const list = (items ?? []).filter((n) => !n.runId || (!seen.has(n.runId) && !!seen.add(n.runId))).slice(0, 12);
   return (
     <Section title="Recent notices">
       {error && <div className="px-2"><ErrorNote error={error} /></div>}
@@ -232,11 +236,13 @@ function AgentsSection() {
   const byChat = useLive((s) => s.byChat);
   const chats = useLive((s) => s.chats);
   const projects = useApp((s) => s.projects);
+  // The chat on screen shows its own state.
+  const open = useApp((s) => (s.view === "chat" ? s.chatId : null));
   const items = useMemo(
     () => Object.values(byChat)
-      .filter((st) => st.state !== "idle" && st.state !== "error" && chats[st.chatId])
+      .filter((st) => st.state !== "idle" && st.state !== "error" && chats[st.chatId] && st.chatId !== open)
       .sort((a, b) => (a.state === "waiting_approval" ? -1 : b.state === "waiting_approval" ? 1 : b.updatedAt - a.updatedAt)),
-    [byChat, chats],
+    [byChat, chats, open],
   );
   const paused = items.filter((st) => st.state === "paused");
   const working = items.filter((st) => st.state !== "paused");
@@ -266,7 +272,7 @@ function AgentsSection() {
       </ul>
     </Section>
   );
-  return <>{list("Agents at work", working)}{list("Paused chats", paused)}</>;
+  return <>{list("Other agents at work", working)}{list("Paused chats", paused)}</>;
 }
 
 /** The agent's plan and sub-agents in the open chat. */
@@ -299,6 +305,25 @@ function OpenChatSection() {
   );
 }
 
+/** Downloads and uploads under way, whatever started them. */
+function TransfersSection() {
+  const items = useTransfers();
+  if (!items.length) return null;
+  return (
+    <Section title="Downloads and uploads" count={items.filter((t) => t.state === "active").length}>
+      <div className="space-y-3 px-2 pt-1">{items.map((t) => <TransferRow key={t.id} t={t} />)}</div>
+    </Section>
+  );
+}
+
+/** The open chat's context window, for the built-in agent (other agents manage their own). */
+function ContextSection() {
+  const chatId = useApp((s) => (s.view === "chat" ? s.chatId : null));
+  const chat = useLive((s) => (chatId ? s.chats[chatId] : undefined));
+  if (!chat || !isBuiltinAgent(chat.agent)) return null;
+  return <Section title="Context"><ContextPanel key={chat.id} chatId={chat.id} projectId={chat.projectId} /></Section>;
+}
+
 /** Tasks tab of the right panel: the open chat's plan, runs, agents, this PC, quota and notices. */
 export function TasksBody() {
   const runsMap = useLive((s) => s.runs);
@@ -307,17 +332,23 @@ export function TasksBody() {
   const localRuns = runs.filter((r) => r.backend === "local");
   const onDashboard = useApp((s) => s.view === "dashboard");
   const railRun = useApp((s) => (s.view === "runs" ? s.railRun : null));
+  // The open run has its own section above: do not list it twice.
+  const others = railRun ? runs.filter((r) => r.id !== railRun.id) : runs;
   return (
     <div className="min-h-0 flex-1 animate-lf-fade overflow-y-auto overflow-x-hidden pb-6">
       <OpenChatSection />
+      <TransfersSection />
+      <ContextSection />
       {railRun && railRun.backend !== "colab" && <RunResourcesSection run={railRun} now={now} />}
-      <Section title="Active runs" count={runs.length}>
-        {runs.length === 0 ? (
-          <p className="px-2 py-1 text-xs text-fg-subtle">No active runs.</p>
-        ) : (
-          <ul className="space-y-px">{runs.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
-        )}
-      </Section>
+      {(others.length > 0 || !railRun) && (
+        <Section title={railRun ? "Other active runs" : "Active runs"} count={others.length}>
+          {others.length === 0 ? (
+            <p className="px-2 py-1 text-xs text-fg-subtle">No active runs.</p>
+          ) : (
+            <ul className="space-y-px">{others.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
+          )}
+        </Section>
+      )}
       <AgentsSection />
       {localRuns.length > 0 && <ThisPcSection useGpu={localRuns.some((r) => r.gpu)} />}
       {!onDashboard && <QuotaSection />}

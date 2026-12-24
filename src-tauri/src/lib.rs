@@ -4,6 +4,7 @@ pub mod auth_google;
 pub mod chats;
 pub mod commands;
 pub mod context_map;
+pub mod context_use;
 pub mod compute;
 pub mod datasets;
 pub mod db;
@@ -30,6 +31,7 @@ pub mod shell;
 pub mod state;
 pub mod system;
 pub mod term;
+pub mod transfers;
 pub mod vision;
 
 use std::sync::{Arc, Mutex};
@@ -70,6 +72,7 @@ pub fn run() {
                 chat_status: Mutex::new(Default::default()),
             });
             app.manage(st.clone());
+            transfers::init(app.handle().clone());
             hf::keep_old_repos(&st);
             agents::skills::seed(&st);
             agents::skills::unique_names(&st);
@@ -107,6 +110,9 @@ pub fn run() {
             commands::running_turns,
             commands::list_notices,
             commands::chat_statuses,
+            context_use::chat_context,
+            transfers::list_transfers,
+            resume::resume_source,
             compute::quota::get_kaggle_quota,
             compute::quota::refresh_kaggle_quota,
             compute::telemetry::get_compute_status,

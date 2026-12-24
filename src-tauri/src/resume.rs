@@ -173,7 +173,7 @@ optimizer and scheduler from it (torch.load with weights_only=True), and run the
 With the Hugging Face Trainer: `trainer.train(resume_from_checkpoint=os.environ.get(\"LF_RESUME_FROM\"))`.";
 
 /// Check a resume before launch and return what the run's handle records.
-pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &str, command: &str) -> anyhow::Result<serde_json::Value> {
+pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &str, command: &str, ok: Option<&str>) -> anyhow::Result<serde_json::Value> {
     let run = compute::get_run(st, from).map_err(|_| anyhow::anyhow!("run {from} was not found, so there is nothing to resume"))?;
     if run.project_id != project.id {
         anyhow::bail!("run {from} belongs to another project");
@@ -185,6 +185,9 @@ pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &st
         anyhow::bail!("resuming works for runs on this PC only; the checkpoint is not sent to Kaggle");
     }
     let c = find(st, &run).ok_or_else(|| anyhow::anyhow!("run {from} left no checkpoint, so there is nothing to resume from"))?;
+    if !c.own && ok.map(Path::new) != Some(c.path.as_path()) && !take_allowed(&c.path) {
+        anyhow::bail!("{} is not in the run's own output folder, so the user has to confirm it before it is loaded", c.path.display());
+    }
     let Some(step) = c.step else {
         anyhow::bail!("found {} but not the step it was saved at. Save checkpoints with the step in their name, e.g. step_1000.pt", c.path.display());
     };
@@ -194,9 +197,29 @@ pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &st
     Ok(serde_json::json!({ "from": from, "path": c.path, "step": step }))
 }
 
-/// Resuming from this run loads a file that no run wrote to its own output folder.
-pub fn needs_ok(st: &SharedState, from: &str) -> bool {
-    compute::get_run(st, from).ok().and_then(|r| find(st, &r)).is_some_and(|c| !c.own)
+/// The file resuming from this run would load, when no run wrote it to its own output folder.
+pub fn foreign(st: &SharedState, from: &str) -> Option<PathBuf> {
+    compute::get_run(st, from).ok().and_then(|r| find(st, &r)).filter(|c| !c.own).map(|c| c.path)
+}
+
+/// Files the user confirmed for the next launch, each good for one.
+static ALLOWED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = std::sync::LazyLock::new(Default::default);
+
+pub fn allow(path: PathBuf) {
+    ALLOWED.lock().unwrap_or_else(|e| e.into_inner()).insert(path);
+}
+
+fn take_allowed(path: &Path) -> bool {
+    ALLOWED.lock().unwrap_or_else(|e| e.into_inner()).remove(path)
+}
+
+/// Exactly what a launch with `resume_from` would load, for the approval card.
+#[tauri::command]
+pub async fn resume_source(state: State<'_, SharedState>, id: String) -> Result<Option<Checkpoint>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::get_run(&st, &id).map(|r| find(&st, &r)).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// (checkpoint path, step) recorded for a resumed run.
@@ -285,6 +308,14 @@ mod tests {
     }
     fn point(step: f64, t: i64) -> MetricPoint {
         MetricPoint { step, key: "loss".into(), value: 1.0, t }
+    }
+
+    #[test]
+    fn a_confirmed_file_is_good_for_one_launch() {
+        let p = PathBuf::from("x/only_here.pt");
+        assert!(!take_allowed(&p));
+        allow(p.clone());
+        assert!(take_allowed(&p) && !take_allowed(&p));
     }
 
     #[test]

@@ -623,6 +623,9 @@ pub struct LaunchInput {
     /// Continue this stopped run from its last checkpoint and step (see resume.rs).
     #[serde(default)]
     pub resume_from: Option<String>,
+    /// The checkpoint the user confirmed, when it lies outside the run's own output folder.
+    #[serde(default)]
+    pub resume_ok: Option<String>,
 }
 
 /// Kaggle accelerator ids Labmoss offers (mirrors KAGGLE_ACCELERATORS in src/lib/api.ts).
@@ -717,8 +720,9 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
         handle["datasets"] = serde_json::json!(data);
     }
     if let Some(from) = input.resume_from.clone().filter(|s| !s.trim().is_empty()) {
+        let ok = input.resume_ok.clone();
         let (s, p, b, c) = (st.clone(), project.clone(), backend.clone(), command.clone());
-        handle["resume"] = tokio::task::spawn_blocking(move || crate::resume::prepare(&s, &p, from.trim(), &b, &c)).await??;
+        handle["resume"] = tokio::task::spawn_blocking(move || crate::resume::prepare(&s, &p, from.trim(), &b, &c, ok.as_deref())).await??;
     }
     // What the code looked like, so a failed launch is not repeated unchanged (see failure.rs).
     let dir = PathBuf::from(&project.path);
@@ -831,6 +835,7 @@ pub async fn move_run(app: AppHandle, st: SharedState, id: &str, accelerator: Op
         shell: None,
         datasets,
         resume_from: None,
+        resume_ok: None,
     })
     .await
 }

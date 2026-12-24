@@ -18,6 +18,7 @@ import {
   Button, Dot, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, Kbd, Notice, PageHeader, RelTime, SectionHeader, Segmented, Skeleton, Status, Toggle, Tooltip, cn,
   formatClock, formatDuration, formatTime, useNow, type SegmentedItem, type StatusTone, FOCUS_RING,
 } from "../components/ui";
+import { Modal } from "../components/dialog";
 import { MenuItem, MenuSeparator, Popover } from "../components/PermissionPicker";
 import StatusBadge from "../components/StatusBadge";
 import MetricChart, { METRIC_CHART_H, fmtMetric, metricOrder } from "../components/MetricChart";
@@ -555,6 +556,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
 
   // A stopped run on this PC that saved a checkpoint can go on from its step.
   const [checkpoint, setCheckpoint] = useState<RunCheckpoint | null>(null);
+  const [askResume, setAskResume] = useState(false);
   const canResume = !live && run.backend === "local" && run.status !== "succeeded";
   useEffect(() => {
     let alive = true;
@@ -566,6 +568,7 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
     const next = await api.launchRun({
       projectId: run.projectId, backend: "local", command: run.command, gpu: run.gpu,
       chatId: run.chatId ?? undefined, note: title || undefined, resumeFrom: run.id,
+      resumeOk: checkpoint && !checkpoint.own ? checkpoint.path : undefined,
     });
     onChanged(next);
     useApp.getState().openRun(next.id);
@@ -624,10 +627,23 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
               )}
               {checkpoint?.step != null && (
                 <Tooltip content={`Trains only the steps that are left. Checkpoint: ${checkpoint.path}`} side="bottom" align="end">
-                  <Button size="sm" loading={busy === "resume"} disabled={!!busy} onClick={() => void resume()}>
+                  <Button size="sm" loading={busy === "resume"} disabled={!!busy} onClick={() => (checkpoint.own ? void resume() : setAskResume(true))}>
                     {busy !== "resume" && <Play className="size-3.5" />} Resume from step {checkpoint.step.toLocaleString()}
                   </Button>
                 </Tooltip>
+              )}
+              {askResume && checkpoint && (
+                <Modal
+                  title="Load this checkpoint?"
+                  onClose={() => setAskResume(false)}
+                  footer={<>
+                    <Button variant="ghost" onClick={() => setAskResume(false)}>Cancel</Button>
+                    <Button variant="primary" onClick={() => { setAskResume(false); void resume(); }}>Load and resume</Button>
+                  </>}
+                >
+                  <p className="text-[13px] text-fg-muted">This file is not in the run's own output folder. Loading a checkpoint can run code, so continue only if you know it.</p>
+                  <p className="mt-2 break-all rounded-lg bg-chrome px-3 py-2 font-mono text-xs text-fg">{checkpoint.path}</p>
+                </Modal>
               )}
               {run.externalUrl && (
                 <Button size="sm" onClick={openExternal}>

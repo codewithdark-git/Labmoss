@@ -430,8 +430,16 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// Tokens of one request, as the server counted them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt: usize,
+    pub completion: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Completion {
+    pub usage: Option<Usage>,
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
@@ -736,6 +744,10 @@ fn reasoning_param(preset: &str, base_url: &str, model: &str, effort: &str) -> O
 static NO_REASONING: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
     once_cell::sync::Lazy::new(Default::default);
 
+/// Endpoints that refused `stream_options` in this session.
+static NO_USAGE: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
 pub async fn stream_chat(
     st: &SharedState,
     provider: &Provider,
@@ -769,6 +781,9 @@ async fn stream_chat_effort(
         .and_then(|e| reasoning_param(&provider.preset, &provider.base_url, model, e))
         .filter(|_| !NO_REASONING.lock().map(|s| s.contains(&reasoning_key)).unwrap_or(false));
     let mut reasoning_dropped = false;
+    // Ask for the token count; dropped for servers that do not know the parameter.
+    let mut ask_usage = !NO_USAGE.lock().map(|s| s.contains(&provider.base_url)).unwrap_or(false);
+    let mut usage_dropped = false;
     let mut use_tools = !tools.is_empty();
     let mut tools_unsupported = false;
     let mut max_out = model_limits_for(st, provider, model).max_output_tokens;
@@ -820,6 +835,9 @@ async fn stream_chat_effort(
         }
         if let Some((k, v)) = &reasoning {
             body[*k] = v.clone();
+        }
+        if ask_usage {
+            body["stream_options"] = json!({ "include_usage": true });
         }
         g::acquire(st, endpoint, false, cancel, |d| {
             on(StreamEvent::Waiting(format!("Waiting {} s to stay under the request limit", d.as_secs().max(1))))
@@ -914,6 +932,11 @@ async fn stream_chat_effort(
                 bail!(msg);
             }
             let lower = text.to_lowercase();
+            if (code == 400 || code == 422) && ask_usage && lower.contains("stream_options") {
+                ask_usage = false;
+                usage_dropped = true;
+                continue;
+            }
             // The reasoning parameter is an extra: an endpoint that names it in a refusal gets the
             // request again without it.
             let names_reasoning = ["reasoning", "thinking", "chat_template"].iter().any(|w| lower.contains(w));
@@ -945,6 +968,11 @@ async fn stream_chat_effort(
                 reasoning_dropped = true;
                 continue;
             }
+            if (code == 400 || code == 422) && ask_usage {
+                ask_usage = false;
+                usage_dropped = true;
+                continue;
+            }
             let mut msg = format!("{} returned {}", provider.name, http_error_message(status, &text));
             match status.as_u16() {
                 401 | 403 => msg.push_str(". Check the API key in Settings → LLM providers."),
@@ -957,6 +985,11 @@ async fn stream_chat_effort(
                 _ => {}
             }
             bail!(msg);
+        }
+        if usage_dropped {
+            if let Ok(mut s) = NO_USAGE.lock() {
+                s.insert(provider.base_url.clone());
+            }
         }
         if reasoning_dropped {
             eprintln!("[llm] {} / {model} refused the reasoning parameter; not sending it again this session", provider.name);
@@ -994,6 +1027,7 @@ struct PartialCall {
 
 #[derive(Default)]
 struct Accum {
+    usage: Option<Usage>,
     content: String,
     reasoning: String,
     calls: Vec<PartialCall>,
@@ -1095,6 +1129,10 @@ impl Accum {
                 .unwrap_or_else(|| err.to_string());
             return Err(anyhow::Error::new(StreamFault(format!("The provider reported an error mid-stream: {}", short(&msg, 400)))));
         }
+        // The last chunk, often one without choices, carries the count for the whole request.
+        if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
+            self.usage = Some(Usage { prompt: n as usize, completion: v["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize });
+        }
         let Some(choices) = v.get("choices").and_then(|c| c.as_array()) else { return Ok(()) };
         for ch in choices {
             if let Some(d) = ch.get("delta") {
@@ -1130,6 +1168,7 @@ impl Accum {
             })
             .collect();
         Completion {
+            usage: self.usage,
             content: self.content,
             reasoning: self.reasoning,
             tool_calls,

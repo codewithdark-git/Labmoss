@@ -10,6 +10,7 @@ import { useApp } from "../lib/store";
 import { Button, Dot, ErrorNote, Skeleton, cn, formatClock, useNow, type StatusTone } from "./ui";
 import { fmtMetric, metricOrder } from "./MetricChart";
 import { shortDuration } from "../lib/kaggleTiming";
+import { TransferRow, useTransfers } from "./Transfers";
 
 const STAGE: Record<RunProgress["stage"], string> = {
   preparing: "Preparing", queued: "Queued", running: "Running", finishing: "Finishing", done: "Done",
@@ -35,16 +36,20 @@ export function useRunProgress(run: Run | null | undefined): RunProgress | null 
 /** "step 450 of 1,000 · about 2m 39s left" over a thin bar. Nothing when the run reports no steps. */
 export function RunProgressLine({ p, className }: { p: RunProgress | null; className?: string }) {
   if (!p || p.step == null || p.stage === "done") return null;
-  const pct = p.total ? Math.min(100, (p.step / p.total) * 100) : null;
+  const share = (n: number) => (p.total ? Math.max(0, Math.min(100, (n / p.total) * 100)) : 0);
+  const pct = p.total ? share(p.step) : null;
+  // A resumed run: the steps of the stopped run are drawn paler.
+  const before = p.from ? Math.min(share(p.from), pct ?? 0) : 0;
   return (
     <div className={cn("space-y-1", className)}>
       {pct != null && (
-        <div className="h-1 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label="Run progress">
-          <div className="h-full rounded-full bg-accent transition-[width] duration-500" style={{ width: `${pct}%` }} />
+        <div className="flex h-1.5 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label="Run progress">
+          {before > 0 && <div className="h-full bg-accent/40" style={{ width: `${before}%` }} />}
+          <div className="h-full bg-accent transition-[width] duration-500" style={{ width: `${pct - before}%` }} />
         </div>
       )}
       <div className="tabular flex justify-between gap-3 text-[11px] leading-4 text-fg-subtle">
-        <span>{p.unit} {p.step.toLocaleString()}{p.total ? ` of ${p.total.toLocaleString()}` : ""}</span>
+        <span>{p.unit} {p.step.toLocaleString()}{p.total ? ` of ${p.total.toLocaleString()}` : ""}{pct != null ? ` · ${Math.floor(pct)}%` : ""}{p.from ? ` · resumed at ${p.from.toLocaleString()}` : ""}</span>
         {p.leftMs != null && <span>about {shortDuration(p.leftMs)} left</span>}
       </div>
     </div>
@@ -89,6 +94,7 @@ export function RunCard({ runId }: { runId: string }) {
     return () => { alive = false; un.then((f) => f()).catch(() => { /* already gone */ }); };
   }, [runId]);
   const p = useRunProgress(run);
+  const transfers = useTransfers(runId);
   const live = !!run && !isTerminalRun(run.status);
   const [why, setWhy] = useState<string | null>(null);
   const failed = run?.status === "failed";
@@ -129,6 +135,7 @@ export function RunCard({ runId }: { runId: string }) {
       {live && p?.reason && <p className="mt-1 pl-4 text-xs text-fg-muted">{p.reason}</p>}
       <QueueHelp run={run} className="mt-2 pl-4" />
       {live && <RunProgressLine p={p} className="mt-2 pl-4" />}
+      {transfers.map((t) => <TransferRow key={t.id} t={t} className="mt-2 pl-4" />)}
       {live && !!p?.tail.length && (
         <div className="mt-2 pl-4 font-mono text-xs leading-5 text-fg-subtle" aria-label="Latest output">
           {p.tail.slice(-3).map((l, i) => <div key={i} className="truncate" title={l}>{l}</div>)}

@@ -8,7 +8,6 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   api, errText, isBuiltinAgent, type Chat, type ChatState, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider, type ResearchOverview,
 } from "../lib/api";
-import ContextChip from "./ContextChip";
 import EffortPicker from "./EffortPicker";
 import { Button, Dot, IconButton, Kbd, Status, Tooltip, cn, FOCUS_RING } from "./ui";
 import ApprovalBar, { type ToolPart } from "./ApprovalBar";
@@ -421,7 +420,6 @@ export default function Composer({
               builtin={builtin}
               pendingCount={pending.length}
             />
-            {builtin && <ContextChip projectId={chat.projectId} />}
             {remoteEnv && (
               <Tooltip content={`This project runs on ${backendLabel(remoteEnv)}. Nothing runs on this PC.`} className="hidden @2xl:inline-flex">
                 <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-subtle">
