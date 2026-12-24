@@ -17,7 +17,7 @@ import { AttachmentChip, splitAttachments } from "./Composer";
 import { MentionChip } from "./SlashMenu";
 import { splitMentions } from "../lib/mentions";
 import { isNothingNew } from "../lib/notify";
-import { failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
+import { editPairs, failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
 import { Dots } from "./StatusBadge";
 import { backendLabel } from "../lib/labels";
 import {
@@ -296,11 +296,14 @@ function stepInfo(part: ToolPart): StepInfo {
   }
   if (isEdit(n)) {
     const path = str("path", "file_path", "filePath");
-    const oldT = str("old_text", "old_string");
-    const newT = str("new_text", "new_string", "content");
-    const removed = linesOf(oldT), added = linesOf(newT);
-    const diff: DiffLine[] = [...removed.map((t) => ({ sign: "-" as const, text: t })), ...added.map((t) => ({ sign: "+" as const, text: t }))];
-    return { kind: "edit", path, detail: path, added: added.length, removed: removed.length, diff };
+    const pairs = editPairs(o);
+    if (!pairs.length) pairs.push({ old: "", new: str("content") });
+    const diff: DiffLine[] = pairs.flatMap((p) => [
+      ...linesOf(p.old).map((t) => ({ sign: "-" as const, text: t })),
+      ...linesOf(p.new).map((t) => ({ sign: "+" as const, text: t })),
+    ]);
+    const added = diff.filter((l) => l.sign === "+").length;
+    return { kind: "edit", path, detail: path, added, removed: diff.length - added, diff };
   }
   if (isRead(n)) {
     const path = str("path", "file_path", "filePath");

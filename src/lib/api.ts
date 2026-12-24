@@ -224,7 +224,7 @@ export interface LaunchInput {
   /** Id of a stopped run to continue from its last checkpoint and step. */
   resumeFrom?: string;
 }
-export interface RunCheckpoint { runId: string; path: string; step?: number | null }
+export interface RunCheckpoint { runId: string; path: string; step?: number | null; /** Saved in a run's own output folder. */ own: boolean }
 
 // ---------- resources (only the compute a run actually used) ----------
 

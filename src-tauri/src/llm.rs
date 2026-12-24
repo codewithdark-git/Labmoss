@@ -378,7 +378,16 @@ pub fn model_limits_for(st: &SharedState, provider: &Provider, model: &str) -> M
         Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
     };
-    limits_from(provider, model, ov)
+    let mut l = limits_from(provider, model, ov);
+    // What the server itself said beats our table, not the user's own number.
+    if ov.is_none() {
+        if let Some(n) = db::get_setting::<usize>(st, &learned_context_key(provider, model)) {
+            let (context_tokens, max_output_tokens) =
+                crate::llm_guard::apply_context_override((l.context_tokens, l.max_output_tokens), Some(n as f64));
+            l = ModelLimits { context_tokens, max_output_tokens };
+        }
+    }
+    l
 }
 
 fn limits_from(provider: &Provider, model: &str, override_ctx: Option<f64>) -> ModelLimits {
@@ -459,6 +468,24 @@ impl std::fmt::Display for ConnectionLost {
 }
 impl std::error::Error for ConnectionLost {}
 
+/// The conversation does not fit the model's window. The caller shortens it and asks again.
+#[derive(Debug)]
+pub struct TooLong {
+    pub over: crate::llm_repair::Overflow,
+    pub message: String,
+}
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for TooLong {}
+
+/// Setting that keeps the window a server named when it refused a request.
+fn learned_context_key(provider: &Provider, model: &str) -> String {
+    format!("llm.contextLearned.{}.{model}", provider.id)
+}
+
 /// A stream that broke before its end.
 #[derive(Debug)]
 struct Dropped(String);
@@ -538,6 +565,20 @@ pub async fn stream_chat_guarded_effort(
                 g::bump(endpoint, model, g::Counter::LeakedRepaired);
             }
         }
+        // Small slips in names and types are put right here instead of asking again.
+        if !tools.is_empty() {
+            let mut fixed = 0;
+            for tc in c.tool_calls.iter_mut() {
+                let notes = crate::llm_repair::repair_call(tc, tools);
+                if !notes.is_empty() {
+                    eprintln!("[llm] {model}: repaired {} ({})", tc.name, notes.join(", "));
+                    fixed += 1;
+                }
+            }
+            if fixed > 0 {
+                repairs.push("arguments");
+            }
+        }
         // (4) ids: non-empty, unique across this turn's history
         let mut used = g::history_call_ids(&msgs);
         g::normalize_ids(&mut c.tool_calls, &mut used);
@@ -558,7 +599,9 @@ pub async fn stream_chat_guarded_effort(
         };
 
         let will_reask_empty = empty && !empty_reasked;
-        let will_reask_schema = !errors.is_empty() && !schema_reasked;
+        // A call cut off by the output limit would be cut off again: the caller explains instead.
+        let cut = c.finish_reason.as_deref() == Some("length");
+        let will_reask_schema = !errors.is_empty() && !schema_reasked && !cut;
         if empty {
             g::bump(endpoint, model, g::Counter::EmptyStop);
             if will_reask_empty {
@@ -728,7 +771,7 @@ async fn stream_chat_effort(
     let mut reasoning_dropped = false;
     let mut use_tools = !tools.is_empty();
     let mut tools_unsupported = false;
-    let max_out = model_limits_for(st, provider, model).max_output_tokens;
+    let mut max_out = model_limits_for(st, provider, model).max_output_tokens;
     let mut token_param = if provider.base_url.contains("api.openai.com") {
         TokenParam::MaxCompletionTokens
     } else {
@@ -820,6 +863,25 @@ async fn stream_chat_effort(
                 t = resp.text() => t.unwrap_or_default(),
             };
             let code = status.as_u16();
+            // Asked first: these texts also name max_tokens, tools and functions, which the checks
+            // below would take for a missing feature.
+            if let Some(over) = crate::llm_repair::overflow(code, &text) {
+                if let Some(n) = over.limit {
+                    let _ = db::set_setting(st, &learned_context_key(provider, model), &n);
+                }
+                // Only the room asked for the answer is too much: ask for less.
+                if let Some(room) = over.room().map(|r| r as u32).filter(|r| *r < max_out && token_param != TokenParam::Omit) {
+                    max_out = room;
+                    continue;
+                }
+                let size = over.limit.map(|n| format!(" ({n} tokens)")).unwrap_or_default();
+                return Err(anyhow::Error::new(TooLong {
+                    over,
+                    message: format!(
+                        "This conversation no longer fits {model}'s context window{size}. Start a new chat, or pick a model with a larger window."
+                    ),
+                }));
+            }
             // 500 is often a real refusal, so it gets fewer tries than an overloaded server.
             if matches!(code, 429 | 502 | 503 | 504 | 520..=524 | 529) || (code == 500 && retries < 3) {
                 if code == 429 {

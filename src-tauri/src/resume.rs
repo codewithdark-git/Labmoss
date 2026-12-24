@@ -27,6 +27,9 @@ pub struct Checkpoint {
     pub path: PathBuf,
     /// Steps done when it was saved.
     pub step: Option<u64>,
+    /// It lies in a run's own output folder. Anything else in the project folder may have come from
+    /// somewhere else while the run was going, so the user confirms it: loading one can run code.
+    pub own: bool,
 }
 
 const EXT: &[&str] = &["pt", "pth", "ckpt", "safetensors", "bin", "pkl", "h5", "keras", "npz", "msgpack"];
@@ -128,17 +131,22 @@ fn pick(found: Vec<Found>, metrics: Option<&[MetricPoint]>) -> Option<(PathBuf, 
 pub fn find(st: &SharedState, run: &Run) -> Option<Checkpoint> {
     // Files downloaded from Kaggle carry the download's time, which says nothing about the step.
     let metrics = (run.backend == "local").then(|| compute::read_metrics(st, &run.id));
-    let mut found = scan(&crate::hf::outputs_dir(st, run), None);
+    let out = crate::hf::outputs_dir(st, run);
+    let mut found = scan(&out, None);
     if found.is_empty() && run.backend == "local" {
         let project = db::get_project(st, &run.project_id).ok()?;
         let window = (run.started_at?, run.ended_at.unwrap_or_else(db::now_ms) + 60_000);
         found = scan(Path::new(&project.path), Some(window));
     }
     match pick(found, metrics.as_deref()) {
-        Some((path, step)) => Some(Checkpoint { run_id: run.id.clone(), path, step }),
+        Some((path, step)) => Some(Checkpoint { run_id: run.id.clone(), own: path.starts_with(&out), path, step }),
         // Stopped again before it saved anything: the checkpoint it started from still counts.
         None => of(run)
-            .map(|(path, step)| Checkpoint { run_id: run.id.clone(), path: path.into(), step: Some(step) })
+            .map(|(path, step)| {
+                let path = PathBuf::from(path);
+                let own = out.parent().is_some_and(|runs| path.starts_with(runs));
+                Checkpoint { run_id: run.id.clone(), path, step: Some(step), own }
+            })
             .filter(|c| c.path.exists()),
     }
 }
@@ -161,7 +169,7 @@ fn supports(dir: &Path, command: &str) -> bool {
 
 /// What a script has to do, for the agent that will fix it.
 pub const HOW: &str = "The script must read LF_RESUME_FROM (checkpoint path) and LF_START_STEP (steps already done), load model, \
-optimizer and scheduler from it, and run the loop from that step to the SAME total: `for step in range(start + 1, total + 1)`. \
+optimizer and scheduler from it (torch.load with weights_only=True), and run the loop from that step to the SAME total: `for step in range(start + 1, total + 1)`. \
 With the Hugging Face Trainer: `trainer.train(resume_from_checkpoint=os.environ.get(\"LF_RESUME_FROM\"))`.";
 
 /// Check a resume before launch and return what the run's handle records.
@@ -173,7 +181,7 @@ pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &st
     if !run.is_terminal() {
         anyhow::bail!("run {from} is still running; stop it before resuming from it");
     }
-    if backend != "local" {
+    if backend != "local" || run.backend != "local" {
         anyhow::bail!("resuming works for runs on this PC only; the checkpoint is not sent to Kaggle");
     }
     let c = find(st, &run).ok_or_else(|| anyhow::anyhow!("run {from} left no checkpoint, so there is nothing to resume from"))?;
@@ -184,6 +192,11 @@ pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &st
         anyhow::bail!("not started: this script would load the checkpoint but count its steps from 0 again. {HOW}");
     }
     Ok(serde_json::json!({ "from": from, "path": c.path, "step": step }))
+}
+
+/// Resuming from this run loads a file that no run wrote to its own output folder.
+pub fn needs_ok(st: &SharedState, from: &str) -> bool {
+    compute::get_run(st, from).ok().and_then(|r| find(st, &r)).is_some_and(|c| !c.own)
 }
 
 /// (checkpoint path, step) recorded for a resumed run.

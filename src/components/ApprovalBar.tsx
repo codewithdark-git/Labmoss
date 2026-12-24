@@ -4,7 +4,8 @@
 // empty), Esc denies.
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { FilePen, FilePlus, FlaskConical, SquareTerminal, Users, Wrench } from "lucide-react";
-import { KAGGLE_ACCELERATORS, api, errText, type Part, type Project } from "../lib/api";
+import { KAGGLE_ACCELERATORS, api, errText, type Part, type Project, type RunCheckpoint } from "../lib/api";
+import { editPairs } from "../lib/steps";
 import { backendLabel } from "../lib/labels";
 import { Button, Collapse, ErrorNote, Kbd, cn, useDisclosure } from "./ui";
 import { DisclosureButton } from "./MessageView";
@@ -67,6 +68,23 @@ function launchPlan(o: Obj, project: Project | null) {
   return { backend, gpu, accelerator };
 }
 
+/** Which checkpoint file a resumed launch loads, and where it came from. */
+function ResumeNote({ from }: { from: string }) {
+  const [c, setC] = useState<RunCheckpoint | null | undefined>(undefined);
+  useEffect(() => {
+    let on = true;
+    api.runCheckpoint(from).then((v) => on && setC(v), () => on && setC(null));
+    return () => { on = false; };
+  }, [from]);
+  if (!c) return <span>Continues run {from}{c === null ? " (no checkpoint found)" : ""}</span>;
+  return (
+    <span className="break-all">
+      Continues run {from} from step {c.step}, loading <span className="font-mono">{c.path}</span>
+      {!c.own && <span className="text-warn"> · this file is not in the run's own output folder; allow it only if you know it</span>}
+    </span>
+  );
+}
+
 interface Described {
   icon: typeof Wrench; plain: string; risky?: boolean;
   /** Short sentence-case heading ("Run a shell command"). */
@@ -95,7 +113,7 @@ export function describeTool(part: ToolPart, project: Project | null): Described
       };
     }
     if (backend === "local") {
-      return { icon: FlaskConical, plain: `Run on this PC: ${cmd}`, title: "Launch a run on this PC", detail: cmd };
+      return { icon: FlaskConical, plain: `Run on this PC: ${cmd}`, title: "Launch a run on this PC", detail: cmd, meta: str(o, "resume_from") ? <ResumeNote from={str(o, "resume_from").trim()} /> : undefined };
     }
     const known = backendLabel(backend);
     const label = known !== backend ? known : backend.charAt(0).toUpperCase() + backend.slice(1);
@@ -118,14 +136,14 @@ export function describeTool(part: ToolPart, project: Project | null): Described
   }
   const path = str(o, "path", "file_path", "filePath");
   if (/edit|patch|replace/.test(name) && path) {
-    const oldT = str(o, "old_text", "old_string", "oldText");
-    const newT = typeof o.new_text === "string" ? o.new_text : typeof o.new_string === "string" ? o.new_string : str(o, "newText");
-    const d = lineDiff(oldT, newT as string);
-    const counts = oldT || newT
-      ? <span className="tabular font-mono"><span className="text-good">+{d.added.length}</span> <span className="text-danger">−{d.removed.length}</span></span>
+    const diffs = editPairs(o).map((p) => lineDiff(p.old, p.new));
+    const added = diffs.reduce((n, d) => n + d.added.length, 0);
+    const removed = diffs.reduce((n, d) => n + d.removed.length, 0);
+    const counts = diffs.length
+      ? <span className="tabular font-mono"><span className="text-good">+{added}</span> <span className="text-danger">−{removed}</span></span>
       : null;
     return {
-      icon: FilePen, plain: `Edit ${path} (+${d.added.length} −${d.removed.length})`,
+      icon: FilePen, plain: `Edit ${path} (+${added} −${removed})`,
       title: "Edit a file", detail: path, meta: counts,
     };
   }
@@ -152,16 +170,17 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
   const pre = "max-h-56 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-chrome px-3 py-2 font-mono text-xs leading-relaxed text-fg";
   if (typeof v === "string") return <pre className={pre}>{v || "(empty)"}</pre>;
   const name = part.name.toLowerCase();
-  const oldT = str(v, "old_text", "old_string", "oldText");
-  const newT = str(v, "new_text", "new_string", "newText");
-  if (/edit|patch|replace/.test(name) && (oldT || newT)) {
-    const d = lineDiff(oldT, newT);
+  const pairs = /edit|patch|replace/.test(name) ? editPairs(v) : [];
+  if (pairs.length) {
     return (
       <div className={cn(pre, "whitespace-pre")}>
+        {pairs.map((p, n) => { const d = lineDiff(p.old, p.new); return (
+        <div key={n} className={cn(n > 0 && "mt-2 border-t border-border pt-2")}>
         {d.before.map((l, i) => <div key={`b${i}`} className="text-fg-subtle">{"  "}{l}</div>)}
         {d.removed.map((l, i) => <div key={`r${i}`} className="-mx-3 bg-danger/10 px-3 text-fg-muted"><span className="select-none text-danger">- </span>{l}</div>)}
         {d.added.map((l, i) => <div key={`a${i}`} className="-mx-3 bg-good/10 px-3 text-fg"><span className="select-none text-good">+ </span>{l}</div>)}
         {d.after.map((l, i) => <div key={`f${i}`} className="text-fg-subtle">{"  "}{l}</div>)}
+        </div>); })}
       </div>
     );
   }
@@ -181,6 +200,7 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
     if (hub.length) {
       rows.push(["Upload", `If ${hub.length === 1 ? `${hub[0]} is` : `any of ${hub.join(", ")} is`} private on Hugging Face, a private copy is uploaded to your Kaggle account`]);
     }
+    if (str(v, "resume_from")) rows.push(["Resumes", str(v, "resume_from")]);
     if (str(v, "note")) rows.push(["Note", str(v, "note")]);
     return (
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg bg-chrome px-3 py-2 text-xs leading-relaxed">

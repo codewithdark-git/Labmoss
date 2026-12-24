@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Part } from "../src/lib/api.ts";
-import { failedSteps, groupLabel, outputTail, segments, workSpan } from "../src/lib/steps.ts";
+import { editPairs, failedSteps, groupLabel, outputTail, segments, workSpan } from "../src/lib/steps.ts";
 
 const text = (t: string): Part => ({ type: "text", text: t });
 const tool = (name: string, input: object = {}, extra: Partial<Extract<Part, { type: "tool" }>> = {}): Part =>
@@ -57,4 +57,12 @@ test("failures, live output and duration", () => {
   assert.deepEqual(outputTail(undefined), []);
   assert.equal(workSpan([tool("run_shell", {}, { endedAt: 5000 }), tool("run_shell", {}, { endedAt: 9000 })], 1000), 8000);
   assert.equal(workSpan([text("x")], 1000), null);
+});
+
+test("edit calls read the same in every shape", () => {
+  const one = [{ old: "a", new: "b" }];
+  assert.deepEqual(editPairs({ path: "x", edits: [{ old_text: "a", new_text: "b" }] }), one);
+  assert.deepEqual(editPairs({ path: "x", old_text: "a", new_text: "b" }), one);
+  assert.deepEqual(editPairs({ old_string: "a", new_string: "b" }), one);
+  assert.deepEqual(editPairs({ path: "x", content: "all" }), []);
 });

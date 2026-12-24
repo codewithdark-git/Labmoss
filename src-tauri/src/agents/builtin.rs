@@ -28,6 +28,13 @@ const MAX_STEPS: usize = 40;
 const LOOP_GUARD_REPEATS: usize = 3;
 /// Hard ceiling on model calls per turn, including steps not counted against MAX_STEPS.
 const MAX_ITERATIONS: usize = MAX_STEPS + 20;
+/// Times one turn may shorten the chat after the model said it is too long.
+const MAX_SHORTEN: usize = 2;
+/// Times one turn continues a cut-off answer by itself.
+const MAX_CONTINUES: usize = 2;
+/// Tool calls cut off by the output limit in a row before the turn ends.
+const MAX_CUT_CALLS: usize = 3;
+const CUT_CALL: &str = "Not run: your reply hit the output limit, so this call is incomplete. Send it again in smaller parts. For a long file, write a short first version with write_file, then add the rest with edit_file.";
 /// Tokens kept free besides max_output_tokens (estimate error, provider overhead).
 const SAFETY_TOKENS: usize = 2_000;
 /// Tool outputs from this many most recent turns stay verbatim in history.
@@ -185,7 +192,8 @@ const ML_EXECUTE: &str = r#"3. Inspect every dataset with inspect_dataset before
    the user has connected Hugging Face. End with the metrics, the Hub link and the next step.
 "#;
 
-/// The safety rules alone (steps 3, 4, the smoke test of 5, and 7), for quick turns.
+/// The safety rules alone (steps 3, 4, the smoke test of 5, and 7), for quick turns. Names only
+/// tools in [`LEAN_TOOLS`].
 const ML_SAFETY: &str = r#"- Check a dataset's real split and column names (inspect_dataset) before writing code for it.
 - Scripts fail fast (assert columns and files exist), save outputs under $LF_OUT and print metrics as ::lf:: JSON lines.
 - Smoke-test (1-2 steps, tiny subset) before any long or GPU run, then launch exactly the tested file.
@@ -237,7 +245,7 @@ const TOOL_GUIDANCE_TEMPLATE: &str = r#"
 Tools (all paths are relative to the project folder; you cannot touch files outside it):
 - search_files finds text or a regex in project files (path:line: text); list_files / read_file inspect the project before
   changing it. read_file returns numbered lines: read the ranges you need, not whole large files.
-- write_file creates or overwrites a whole file; edit_file replaces one exact, unique snippet (include enough context).
+- write_file creates or overwrites a whole file; edit_file changes snippets: put all changes to one file in one call.
 {SHELL}- launch_run starts a tracked experiment run (immutable snapshot of the project) on local or kaggle; run_status inspects it.
 - wait_for_run parks this chat on a live run: Labmoss starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
@@ -492,7 +500,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         system.push('\n');
     }
     // Budget: everything sent must leave room for the completion and a safety margin.
-    let window = limits
+    let mut window = limits
         .context_tokens
         .saturating_sub(limits.max_output_tokens as usize)
         .saturating_sub(SAFETY_TOKENS);
@@ -531,6 +539,14 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let mut recent_calls: Vec<String> = Vec::new();
     // Consecutive throttled run_status answers (reset by any other run_status answer).
     let mut throttled_streak = 0usize;
+    // Where this turn starts: older messages may be dropped when the model says the chat is too long.
+    let mut turn_start = messages.len() - 1;
+    let mut shortened = 0usize;
+    // Replies cut off by the output limit: text continued by itself, and tool calls in a row.
+    let mut continued = 0usize;
+    let mut cut_calls = 0usize;
+    // The step limit is reached: one last request without tools, for a summary.
+    let mut closing = false;
 
     loop {
         if cancel.is_cancelled() {
@@ -555,7 +571,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
         }
         fit_messages(&mut messages, window.saturating_sub(schema_tokens));
-        let tool_slice: &[Value] = if tools_enabled && parked.is_none() { &schemas } else { &[] };
+        let tool_slice: &[Value] = if tools_enabled && parked.is_none() && !closing { &schemas } else { &[] };
         let sink = &mut ctx.sink;
         let mark = sink.mark();
         let mut waiting = false;
@@ -598,6 +614,21 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 if cancel.is_cancelled() {
                     return Ok(stopped(&mut ctx));
                 }
+                if let Some(over) = e.downcast_ref::<llm::TooLong>().map(|t| t.over).filter(|_| shortened < MAX_SHORTEN) {
+                    shortened += 1;
+                    let now = messages.iter().map(msg_tokens).sum::<usize>() + schema_tokens;
+                    window = shorter_window(now, over, limits.max_output_tokens as usize).min(window);
+                    let goal = window.saturating_sub(schema_tokens);
+                    let mut changed = fit_messages(&mut messages, goal);
+                    let dropped = drop_oldest(&mut messages, turn_start, goal);
+                    turn_start -= dropped;
+                    changed += dropped;
+                    if changed > 0 {
+                        eprintln!("[agent] chat {chat_id}: too long for {model}; shortened {changed} older messages");
+                        chats::emit_status(&app, &st, &chat_id, "thinking", "Shortening older messages to fit the model");
+                        continue;
+                    }
+                }
                 let msg = format!("{e:#}");
                 // Its name promised sight, but the endpoint takes no pictures: go on without them.
                 if crate::vision::any(&messages) && crate::vision::may_be_refusal(&msg) {
@@ -615,6 +646,22 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             tools_enabled = false;
         }
 
+        let cut = completion.finish_reason.as_deref() == Some("length");
+        if closing {
+            ctx.sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.is_empty()));
+            ctx.sink.msg.parts.push(Part::Text {
+                text: format!("Reached the limit of {step_limit} tool steps for one turn at this effort level. Send \"continue\" to keep going, or raise the effort."),
+            });
+            ctx.sink.flush(true);
+            return Ok(TurnOutcome::default());
+        }
+        if completion.tool_calls.is_empty() && cut && continued < MAX_CONTINUES && !completion.content.trim().is_empty() {
+            continued += 1;
+            messages.push(json!({"role": "assistant", "content": completion.content}));
+            messages.push(json!({"role": "user", "content": "[Labmoss] Your reply was cut off by the output limit. Continue exactly where it stopped. Do not repeat anything."}));
+            continue;
+        }
+
         if completion.tool_calls.is_empty() {
             if is_notice && finalize_notice_reply(&mut ctx.sink.msg.parts, &completion.content) {
                 ctx.sink.flush(true);
@@ -622,7 +669,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             if completion.content.trim().is_empty() && completion.reasoning.trim().is_empty() {
                 ctx.sink.text_delta("(The model returned an empty response. Try rephrasing, or pick a different model.)");
-            } else if completion.finish_reason.as_deref() == Some("length") {
+            } else if cut {
                 ctx.sink.text_delta("\n\n_(Output was cut off by the model's length limit. Say \"continue\" to resume.)_");
             }
             if tools_note {
@@ -659,6 +706,26 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             .collect();
         let content = if completion.content.trim().is_empty() { Value::Null } else { Value::String(completion.content.clone()) };
         messages.push(json!({"role": "assistant", "content": content, "tool_calls": calls_json}));
+
+        // A reply cut off inside a call: half a file or half a command must never run.
+        if cut && tool_calls.iter().any(|c| !is_json_object(&c.arguments)) {
+            cut_calls += 1;
+            for call in &tool_calls {
+                ctx.sink.tool_start(&call.id, &call.name, &call.arguments);
+                ctx.sink.tool_update(&call.id, "error", Some(CUT_CALL));
+                push_tool_result(&mut messages, &call.id, &call.name, CUT_CALL);
+            }
+            if cut_calls >= MAX_CUT_CALLS {
+                ctx.sink.msg.parts.push(Part::Text {
+                    text: format!("{model} reached its output limit {cut_calls} times in a row before finishing a step, so nothing was run. Ask for a smaller piece of work, or pick a model with a larger output limit."),
+                });
+                ctx.sink.flush(true);
+                return Ok(TurnOutcome::default());
+            }
+            steps += 1;
+            continue;
+        }
+        cut_calls = 0;
 
         // A step made only of throttled run_status calls is not counted against MAX_STEPS.
         let mut counted = false;
@@ -828,11 +895,13 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
         }
         if parked.is_none() && (steps >= step_limit || iterations >= step_limit + (MAX_ITERATIONS - MAX_STEPS)) {
-            ctx.sink.msg.parts.push(Part::Text {
-                text: format!("Reached the limit of {step_limit} tool steps for one turn at this effort level. Send another message (e.g. \"continue\") to keep going, or raise the effort."),
-            });
-            ctx.sink.flush(true);
-            return Ok(TurnOutcome::default());
+            closing = true;
+            push_merged(
+                &mut messages,
+                "user",
+                "[Labmoss] This was the last step of this turn and tools are off now. In a few sentences: what you did, what is left, and what to do next. Include run ids."
+                    .into(),
+            );
         }
     }
 }
@@ -937,7 +1006,7 @@ fn lean_tools(effort: &str, autoresearch: bool) -> bool {
 /// Tools sent at Low effort.
 const LEAN_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_files", "write_file", "edit_file", "run_shell", "run_status", "web_search", "fetch_url",
-    "update_plan", "launch_run", "wait_for_run", "stop_run", "use_skill", "propose_plan",
+    "update_plan", "launch_run", "wait_for_run", "stop_run", "use_skill", "propose_plan", "inspect_dataset",
 ];
 
 /// The tool list for one step: [`schemas_for`], cut to [`LEAN_TOOLS`] when `lean`.
@@ -1041,6 +1110,13 @@ pub(crate) async fn guarded(
     // chat of this project) since the last local run that actually ran.
     if !ask && mode == Perm::Auto && name == "launch_run" && effective_backend(args, &g.project) == "local" {
         ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
+    }
+    // Loading a checkpoint can run code, so one that no run saved to its own folder is confirmed.
+    if !ask && mode != Perm::Yolo && name == "launch_run" {
+        if let Some(from) = arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            let st = g.st.clone();
+            ask = tokio::task::spawn_blocking(move || crate::resume::needs_ok(&st, &from)).await.unwrap_or(true);
+        }
     }
     // Private Hub data for a Kaggle run is copied to the user's Kaggle account: ask once per dataset.
     if !ask && mode != Perm::Yolo && name == "launch_run" && effective_backend(args, &g.project) == "kaggle" {
@@ -1572,6 +1648,35 @@ fn push_tool_result(messages: &mut Vec<Value>, id: &str, name: &str, content: &s
     messages.push(json!({"role": "tool", "tool_call_id": id, "name": name, "content": cap_output(content)}));
 }
 
+fn is_json_object(s: &str) -> bool {
+    s.trim().is_empty() || serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object() || v.is_null())
+}
+
+/// The budget to shrink to after the server said "too long", in our own estimated tokens. When it
+/// named its count, that corrects our estimate, which is rough for code and other languages.
+fn shorter_window(now: usize, over: crate::llm_repair::Overflow, max_out: usize) -> usize {
+    let goal = match (over.limit, over.prompt) {
+        (Some(l), Some(p)) if p > 0 => (now as u128 * l.saturating_sub(max_out).max(l / 4) as u128 / p as u128) as usize,
+        (Some(l), _) => now.min(l.saturating_sub(max_out).max(l / 4)),
+        _ => now,
+    };
+    goal.min(now) * 4 / 5
+}
+
+/// Drop whole older exchanges, oldest first, until the request fits. Stops at `turn_start` (this
+/// turn's message) and always cuts before a user message, so a tool result never loses its call.
+fn drop_oldest(messages: &mut Vec<Value>, turn_start: usize, budget: usize) -> usize {
+    let mut total: usize = messages.iter().map(msg_tokens).sum();
+    let mut cut = 1;
+    while total > budget && cut < turn_start {
+        let next = (cut + 1..=turn_start).find(|&i| i == turn_start || messages[i]["role"] == "user").unwrap_or(turn_start);
+        total -= messages[cut..next].iter().map(msg_tokens).sum::<usize>();
+        cut = next;
+    }
+    messages.drain(1..cut);
+    cut - 1
+}
+
 /// Append a message, merging into the previous one if it has the same role
 /// (some providers require strictly alternating user/assistant turns).
 fn push_merged(messages: &mut Vec<Value>, role: &str, text: String) {
@@ -2090,12 +2195,15 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "path": {"type": "string", "description": "File path relative to the project root"},
               "content": {"type": "string", "description": "Full file content"}
           }, "required": ["path", "content"]})),
-        f("edit_file", "Replace one exact occurrence of old_text with new_text in a project file. old_text must match exactly once.",
+        f("edit_file", "Change parts of a project file. Give every change to the file as one entry in edits: all are applied together, or none. Returns a short diff.",
           json!({"type": "object", "properties": {
               "path": {"type": "string"},
-              "old_text": {"type": "string", "description": "Exact text to replace (must be unique in the file)"},
-              "new_text": {"type": "string", "description": "Replacement text"}
-          }, "required": ["path", "old_text", "new_text"]})),
+              "edits": {"type": "array", "description": "Changes, each found in the file as it is now; they must not overlap", "items": {"type": "object", "properties": {
+                  "old_text": {"type": "string", "description": "Text to replace, copied from the file with enough lines to be unique"},
+                  "new_text": {"type": "string", "description": "Replacement text"},
+                  "replace_all": {"type": "boolean", "description": "Change every place old_text appears (default false)"}
+              }, "required": ["old_text", "new_text"]}}
+          }, "required": ["path", "edits"]})),
         f("run_shell", "Run a Windows command (cmd.exe or PowerShell) in the project folder and return its combined stdout/stderr and exit code.",
           json!({"type": "object", "properties": {
               "command": {"type": "string", "description": "Command line; several lines run in order and stop at the first failure in cmd"},
@@ -3211,43 +3319,31 @@ impl Fs {
     }
 
     fn edit_file(&self, args: &Value) -> Result<String, String> {
+        use crate::agents::edit::{apply, Edit, Level};
         let path = self.resolve(require(args, "path")?)?;
-        let old = require(args, "old_text")?;
-        let new = require(args, "new_text")?;
-        if old.is_empty() {
-            return Err("old_text is empty. Use write_file to create a file.".into());
-        }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read \"{}\" as UTF-8 text: {e}", self.rel(&path)))?;
-        let mut old_s = old.to_string();
-        let mut new_s = new.to_string();
-        let mut count = text.matches(&old_s).count();
-        // Tolerate LF-vs-CRLF differences.
-        if count == 0 && text.contains("\r\n") && !old.contains("\r\n") {
-            let alt = old.replace('\n', "\r\n");
-            let c = text.matches(&alt).count();
-            if c > 0 {
-                old_s = alt;
-                new_s = new.replace("\r\n", "\n").replace('\n', "\r\n");
-                count = c;
-            }
-        }
-        match count {
-            0 => Err(format!(
-                "old_text was not found in \"{}\". Read the file again and copy the exact text (whitespace matters).",
-                self.rel(&path)
-            )),
-            1 => {
-                let updated = text.replacen(&old_s, &new_s, 1);
-                std::fs::write(&path, &updated).map_err(|e| format!("Cannot write \"{}\": {e}", self.rel(&path)))?;
-                let line = text[..text.find(&old_s).unwrap_or(0)].matches('\n').count() + 1;
-                Ok(format!("Edited {} at line {line} (-{} / +{} lines).", self.rel(&path), old_s.lines().count(), new_s.lines().count()))
-            }
-            n => Err(format!(
-                "old_text matches {n} places in \"{}\". Include more surrounding lines so it is unique.",
-                self.rel(&path)
-            )),
-        }
+        let rel = self.rel(&path);
+        let list = args["edits"].as_array().filter(|l| !l.is_empty()).ok_or("edits is required: a list of {old_text, new_text}.")?;
+        let edits = list
+            .iter()
+            .map(|e| {
+                Ok(Edit {
+                    old: require(e, "old_text")?.to_string(),
+                    new: require(e, "new_text")?.to_string(),
+                    all: arg_bool(e, "replace_all").unwrap_or(false),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read \"{rel}\" as UTF-8 text: {e}"))?;
+        let done = apply(&text, &edits).map_err(|e| format!("{rel}: {e}"))?;
+        std::fs::write(&path, &done.text).map_err(|e| format!("Cannot write \"{rel}\": {e}"))?;
+        let how = match done.level {
+            Level::Exact => "",
+            Level::Characters => " Matched after ignoring quote, dash and space styles.",
+            Level::TrailingSpace => " Matched after ignoring spaces at line ends.",
+            Level::Indent => " Matched at another indentation; new_text was moved to fit. Check it.",
+        };
+        let places = if done.places == 1 { "1 place".to_string() } else { format!("{} places", done.places) };
+        Ok(format!("Edited {rel} in {places}.{how}\n{}", done.diff))
     }
 
     /// search_files: a regex over the project's text files, like grep. Skips the tool folders of
@@ -3660,6 +3756,40 @@ mod tests {
         assert_eq!(n, 2, "the newest results are protected");
         assert!(is_stub(msgs[3]["content"].as_str().unwrap()));
         assert_eq!(msgs[13]["content"], big);
+    }
+
+    #[test]
+    fn oldest_exchanges_go_first_and_pairs_stay_whole() {
+        let long = "x".repeat(700);
+        let mut m = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": long}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "a", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": long}),
+            json!({"role": "user", "content": "second"}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": "now"}),
+        ];
+        assert_eq!(drop_oldest(&mut m.clone(), 6, 100_000), 0);
+        assert_eq!(drop_oldest(&mut m, 6, 200), 3);
+        assert_eq!(m[1]["content"], "second");
+        // This turn's own message always stays.
+        assert_eq!(drop_oldest(&mut m, 3, 0), 2);
+        assert_eq!((m.len(), m[1]["content"].as_str()), (2, Some("now")));
+    }
+
+    #[test]
+    fn shorter_window_uses_the_servers_count() {
+        let o = |limit, prompt| crate::llm_repair::Overflow { limit, prompt };
+        // We guessed 30k, the server counted 40k against 32k with 4k for the answer.
+        assert_eq!(shorter_window(30_000, o(Some(32_000), Some(40_000)), 4_000), 16_800);
+        assert_eq!(shorter_window(30_000, o(None, None), 4_000), 24_000);
+        assert_eq!(shorter_window(3_000, o(Some(4_096), None), 4_096), 819);
+    }
+
+    #[test]
+    fn lean_prompt_names_only_lean_tools() {
+        assert!(ML_SAFETY.contains("inspect_dataset") && LEAN_TOOLS.contains(&"inspect_dataset"));
     }
 
     #[test]

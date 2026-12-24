@@ -1,6 +1,7 @@
 //! Agents: the built-in research agent (OpenAI-compatible providers) and
 //! adapters for local agent CLIs (Claude Code, Codex, Pi, OpenCode).
 pub mod builtin;
+pub mod edit;
 pub mod external;
 pub mod research;
 pub mod skills;
@@ -30,7 +31,7 @@ How to work:
 - Make training/eval scripts print metrics as single lines:  ::lf:: {{"step": 10, "of": 1000, "loss": 1.23, "acc": 0.5}}  ("of" is the total number of steps; it gives the user a progress bar and the time left)
   Labmoss parses these into charts. Print one line per step or eval.
 - Every training script must be able to continue after a stop. Save model, optimizer, scheduler and the step together to
-  $LF_OUT, with the step in the name (step_1000.pt). When LF_RESUME_FROM is set, load that checkpoint and start at
+  $LF_OUT, with the step in the name (step_1000.pt). When LF_RESUME_FROM is set, load it (torch.load with weights_only=True) and start at
   LF_START_STEP (steps already done): `for step in range(start + 1, total + 1)`. The total stays the same: 2000 steps
   stopped at 1000 means 1000 more, never 2000 more. Print the real step number, not one counted from the restart.
   With the Hugging Face Trainer pass resume_from_checkpoint to trainer.train().

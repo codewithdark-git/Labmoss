@@ -15,6 +15,7 @@ mod kaggle_auth;
 pub mod lit;
 pub mod llm;
 pub mod llm_guard;
+pub mod llm_repair;
 pub mod model_check;
 pub mod resume;
 pub mod outbox;
