@@ -221,7 +221,10 @@ export interface LaunchInput {
   projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean;
   /** Kaggle accelerator id; defaults to the project's, then NvidiaTeslaT4. */
   accelerator?: string; note?: string;
+  /** Id of a stopped run to continue from its last checkpoint and step. */
+  resumeFrom?: string;
 }
+export interface RunCheckpoint { runId: string; path: string; step?: number | null }
 
 // ---------- resources (only the compute a run actually used) ----------
 
@@ -365,6 +368,7 @@ export const api = {
   getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
   getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
   runProgress: (id: string) => invoke<RunProgress>("run_progress", { id }),
+  runCheckpoint: (id: string) => invoke<RunCheckpoint | null>("run_checkpoint", { id }),
   runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
   /** Stop a Kaggle run and launch it again on another accelerator; null = CPU. */
   moveRun: (id: string, accelerator: string | null) => invoke<Run>("move_run", { id, accelerator }),

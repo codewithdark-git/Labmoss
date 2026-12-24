@@ -155,7 +155,7 @@ pub fn valid_repo_id(r: &str) -> bool {
 }
 
 /// Where a run's outputs (files the script wrote to $LF_OUT) are on this PC.
-fn outputs_dir(st: &SharedState, run: &Run) -> PathBuf {
+pub(crate) fn outputs_dir(st: &SharedState, run: &Run) -> PathBuf {
     let dir = compute::run_dir(st, &run.id);
     match run.backend.as_str() {
         "kaggle" => dir.join("kaggle").join("output").join("lf_out"),

@@ -9,7 +9,7 @@
 // (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, agent, data, recover, subagents, kaggle, queue, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
@@ -30,7 +30,7 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
 const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
 const HF_PRIVATE = opt("--hf-private");
@@ -253,6 +253,70 @@ if (ONLY.includes("local")) {
     await expectSuccess(r.id);
     assert(!existsSync(join(DATA_DIR, "runs", r.id, "snapshot.zip")), "a plain run should not copy the code");
     localRunId = r.id;
+  });
+}
+
+// A stopped training continues at its step: 2000 steps stopped near 1000 train the rest only.
+if (ONLY.includes("resume")) {
+  const { dir } = makeProject("resume");
+  const script = (start) => `import glob, json, os, time
+out, total = os.environ["LF_OUT"], 2000
+start, trained = 0, 0
+ckpt = ${start}
+if ckpt:
+    state = json.load(open(ckpt))
+    trained = state["trained"]
+    if os.environ.get("LF_RESUME_FROM"):
+        start = int(os.environ["LF_START_STEP"])
+for step in range(start + 1, total + 1):
+    trained += 1
+    time.sleep(0.004)
+    if step % 10 == 0:
+        print("::lf::", json.dumps({"step": step, "of": total, "loss": 1 / step}), flush=True)
+    if step % 100 == 0:
+        json.dump({"trained": trained}, open(os.path.join(out, f"step_{step}.pt"), "w"))
+print("steps trained in all:", trained, flush=True)
+`;
+  const good = script('os.environ.get("LF_RESUME_FROM")');
+  // Finds its own checkpoint and never looks at the step: the bug from 0.5.1.
+  const bad = script('(sorted(glob.glob("last/*.pt")) or [None])[-1]').replace(/    if os\.environ[^\n]*\n[^\n]*\n/, "");
+  const p = await newProject("resume", dir, "local");
+  const go = (extra = {}) => invoke("launch_run", { input: { projectId: p.id, backend: "local", command: "python train.py", gpu: false, ...extra } });
+  /** Start train.py and stop it after `at` steps; returns the stopped run. */
+  const stopAt = async (at, extra) => {
+    const r = await go(extra);
+    for (let i = 0; i < 300; i++) {
+      await new Promise((s) => setTimeout(s, 200));
+      if (((await invoke("run_progress", { id: r.id })).step ?? 0) >= at) break;
+    }
+    await invoke("cancel_run", { id: r.id });
+    return waitRun(r.id);
+  };
+  await check("resume", "a script that ignores the step is refused before it runs", async () => {
+    writeFileSync(join(dir, "train.py"), bad);
+    const r = await stopAt(300);
+    const err = await go({ resumeFrom: r.id }).then(() => "", (e) => String(e.message));
+    assert(/count its steps from 0/.test(err), `not refused: ${err}`);
+  });
+  await check("resume", "a run stopped near step 1000 of 2000 trains only the rest", async () => {
+    writeFileSync(join(dir, "train.py"), good);
+    const r = await stopAt(1000);
+    const c = await invoke("run_checkpoint", { id: r.id });
+    assert(c && c.step >= 900 && c.step < 2000, `checkpoint: ${JSON.stringify(c)}`);
+    const next = await waitRun((await go({ resumeFrom: r.id })).id);
+    const log = await runLog(next.id);
+    assert(next.status === "succeeded", `status ${next.status}\n${log.slice(-600)}`);
+    assert(log.includes("steps trained in all: 2000"), `wrong number of steps:\n${log.slice(-300)}`);
+    const steps = (await invoke("get_run_metrics", { id: next.id })).map((m) => m.step);
+    assert(Math.min(...steps) === c.step + 10, `first step ${Math.min(...steps)}, checkpoint ${c.step}`);
+    return `resumed at ${c.step}, ran ${2000 - c.step} more, 2000 in all`;
+  });
+  await check("resume", "a resumed run that starts over is reported at its first step", async () => {
+    writeFileSync(join(dir, "train.py"), good);
+    const r = await stopAt(1000);
+    writeFileSync(join(dir, "train.py"), good.replace('start = int(os.environ["LF_START_STEP"])', "start = 0"));
+    const again = await stopAt(50, { resumeFrom: r.id });
+    assert((await runLog(again.id)).includes("counts from step 10 again"), "no warning in the log");
   });
 }
 

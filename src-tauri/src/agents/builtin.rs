@@ -1316,6 +1316,7 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         note: arg_str(args, "note").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         shell: arg_str(args, "shell").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         datasets: str_list(args, "datasets"),
+        resume_from: arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
     };
     let backend = effective_backend(args, project);
     if backend == "kaggle" {
@@ -1330,7 +1331,14 @@ async fn relaunch_violation(st: &SharedState, project: &Project, chat_id: &str, 
     let backend = effective_backend(args, project);
     let (st, project, chat_id) = (st.clone(), project.clone(), chat_id.to_string());
     let changed = arg_str(args, "changed").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let fresh = arg_bool(args, "fresh") == Some(true);
     tokio::task::spawn_blocking(move || {
+        let command = input.command.as_deref().unwrap_or(&project.run_command);
+        if backend == "local" && !fresh && input.resume_from.is_none() {
+            if let Some(why) = crate::resume::forgotten(&st, &project.id, command) {
+                return Some(why);
+            }
+        }
         let gpu = compute::effective_gpu(&input, &project, &backend);
         crate::failure::check_relaunch(
             &st,
@@ -2134,6 +2142,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "gpu": {"type": "boolean", "description": "Kaggle: request a GPU (default: the project setting; uses the user's weekly quota). This PC: GPU runs go one at a time and later ones wait; false hides the GPU and starts at once (default true)."},
               "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "This PC only: force a shell (default: picked from the command's syntax)"},
               "datasets": {"type": "array", "items": {"type": "string"}, "description": "Datasets the run uses: kaggle:owner/name, competition:name or hf:owner/name. On Kaggle they are attached under /kaggle/input."},
+              "resume_from": {"type": "string", "description": "Run id of a stopped run on this PC: continue from its last checkpoint and step instead of from 0. The script gets LF_RESUME_FROM and LF_START_STEP."},
+              "fresh": {"type": "boolean", "description": "Train from step 0 although a stopped run of the same script left a checkpoint"},
               "changed": {"type": "string", "description": "Only after a failed run with the same command and code: what you fixed outside the code, e.g. installed einops"},
               "accelerator": {"type": "string", "enum": ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"], "description": "Kaggle GPU type; giving one turns the GPU on unless gpu is false (default: the project setting, else NvidiaTeslaT4 = 2x T4)"}
           }})),

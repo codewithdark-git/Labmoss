@@ -241,7 +241,9 @@ pub fn notice_title(n: &Notice) -> String {
             t
         }
         "attention" => {
-            if p_str(p, "backend") == Some("kaggle") || n.run_id.is_some() {
+            if let Some(t) = p_str(p, "title") {
+                t.to_string()
+            } else if p_str(p, "backend") == Some("kaggle") || n.run_id.is_some() {
                 "Kaggle needs attention".into()
             } else {
                 "Needs attention".into()

@@ -395,6 +395,7 @@ pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
             );
         }
         let _ = app.emit("run://update", &r);
+        crate::resume::watch(app, st, &r, &points);
     }
     let _ = app.emit("run://log", serde_json::json!({ "runId": run_id }));
 }
@@ -619,6 +620,9 @@ pub struct LaunchInput {
     /// Kaggle runs get them attached.
     #[serde(default)]
     pub datasets: Vec<String>,
+    /// Continue this stopped run from its last checkpoint and step (see resume.rs).
+    #[serde(default)]
+    pub resume_from: Option<String>,
 }
 
 /// Kaggle accelerator ids Labmoss offers (mirrors KAGGLE_ACCELERATORS in src/lib/api.ts).
@@ -711,6 +715,10 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     let data = crate::datasets::normalize(&input.datasets)?;
     if !data.is_empty() {
         handle["datasets"] = serde_json::json!(data);
+    }
+    if let Some(from) = input.resume_from.clone().filter(|s| !s.trim().is_empty()) {
+        let (s, p, b, c) = (st.clone(), project.clone(), backend.clone(), command.clone());
+        handle["resume"] = tokio::task::spawn_blocking(move || crate::resume::prepare(&s, &p, from.trim(), &b, &c)).await??;
     }
     // What the code looked like, so a failed launch is not repeated unchanged (see failure.rs).
     let dir = PathBuf::from(&project.path);
@@ -822,6 +830,7 @@ pub async fn move_run(app: AppHandle, st: SharedState, id: &str, accelerator: Op
         note: run_label(&run),
         shell: None,
         datasets,
+        resume_from: None,
     })
     .await
 }

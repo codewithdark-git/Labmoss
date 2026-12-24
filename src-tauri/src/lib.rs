@@ -16,6 +16,7 @@ pub mod lit;
 pub mod llm;
 pub mod llm_guard;
 pub mod model_check;
+pub mod resume;
 pub mod outbox;
 pub mod papers;
 pub mod scholar;
@@ -116,6 +117,7 @@ pub fn run() {
             commands::get_run,
             commands::get_run_log,
             commands::get_run_metrics,
+            resume::run_checkpoint,
             commands::cancel_run,
             commands::move_run,
             commands::abandon_run,

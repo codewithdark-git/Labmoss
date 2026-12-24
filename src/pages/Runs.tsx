@@ -4,10 +4,10 @@ import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
-  ArrowDown, Ban, Check, Copy, ExternalLink, FolderOpen, MessagesSquare, MoreHorizontal, Plus, Search, Square, Trash2, TriangleAlert, UploadCloud, X,
+  ArrowDown, Ban, Check, Copy, ExternalLink, FolderOpen, MessagesSquare, MoreHorizontal, Play, Plus, Search, Square, Trash2, TriangleAlert, UploadCloud, X,
 } from "lucide-react";
 import {
-  api, errText, events, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunStatus as RunState,
+  api, errText, events, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunCheckpoint, type RunStatus as RunState,
 } from "../lib/api";
 import { useApp } from "../lib/store";
 import { BACKEND_LABEL, backendLabel } from "../lib/labels";
@@ -553,6 +553,24 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
     try { await fn(); } catch (e) { setError(errText(e)); } finally { setBusy(null); }
   };
 
+  // A stopped run on this PC that saved a checkpoint can go on from its step.
+  const [checkpoint, setCheckpoint] = useState<RunCheckpoint | null>(null);
+  const canResume = !live && run.backend === "local" && run.status !== "succeeded";
+  useEffect(() => {
+    let alive = true;
+    setCheckpoint(null);
+    if (canResume) api.runCheckpoint(run.id).then((c) => { if (alive) setCheckpoint(c); }).catch(() => { /* no button */ });
+    return () => { alive = false; };
+  }, [run.id, canResume]);
+  const resume = () => act("resume", async () => {
+    const next = await api.launchRun({
+      projectId: run.projectId, backend: "local", command: run.command, gpu: run.gpu,
+      chatId: run.chatId ?? undefined, note: title || undefined, resumeFrom: run.id,
+    });
+    onChanged(next);
+    useApp.getState().openRun(next.id);
+  });
+
   const openFolder = () => act("folder", async () => {
     const p = await api.runDirPath(run.id);
     await openPath(p);
@@ -603,6 +621,13 @@ function RunDetail({ run, onDeleted, onChanged }: { run: Run; onDeleted: (id: st
                 <Button size="sm" variant="danger" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
                   {busy !== "cancel" && <Square className="size-3.5 fill-current" />} Stop run
                 </Button>
+              )}
+              {checkpoint?.step != null && (
+                <Tooltip content={`Trains only the steps that are left. Checkpoint: ${checkpoint.path}`} side="bottom" align="end">
+                  <Button size="sm" loading={busy === "resume"} disabled={!!busy} onClick={() => void resume()}>
+                    {busy !== "resume" && <Play className="size-3.5" />} Resume from step {checkpoint.step.toLocaleString()}
+                  </Button>
+                </Tooltip>
               )}
               {run.externalUrl && (
                 <Button size="sm" onClick={openExternal}>
