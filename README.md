@@ -50,10 +50,14 @@
 - **Plan mode** reads files, papers, the web and read-only commands, then proposes a plan card with **Run this plan** and **Revise**.
 - **Attach files** with **+**, by dropping or pasting them. They are copied into the project's `inputs/` folder.
 - The agent reads PDFs page by page, sees a compact map of the project at the start of every turn (**Context** shows it), and can stop a run on request, on Kaggle too.
+- **Write to the agent while it works.** It reads your message before its next step.
+- **Undo file changes** under an answer puts the files the agent edited back as they were.
+- The side panel shows how full the model's context window is, and what fills it.
+- Request limits and lost connections do not end the work: Labmoss waits, tries again and goes on.
 - Agent output stays compact: the answer first, and the steps folded into one line ("Worked for 2m · 9 steps") that expands.
 - Long runs park the chat; the result arrives as a short report, once, without polling.
-- **Effort** (Low, Medium, High, XHigh, Ultra) sets how many steps the agent may take; Ultra combines the ML Intern, AutoResearch and the research memory.
-- **ML Intern**: an agent persona for ML work that looks up papers, Hub models and datasets before writing training code, smoke-tests first, then launches the real run.
+- **Effort** (Low, Medium, High, XHigh, Ultra) sets how many steps the agent may take; Ultra adds AutoResearch and the research memory.
+- **One agent** for the whole job: it looks up papers, models and datasets, smoke-tests first, then launches the real run.
 - Each step shows in plain language with its duration, plus the agent's live plan and any sub-agent's progress.
 
 ### Literature
@@ -68,6 +72,15 @@
 ### Skills and sub-agents
 - Skills are `SKILL.md` playbooks (Agent Skills format). Five come bundled; create your own or install one from GitHub, globally or per project.
 - Type **/** in the message box to pick a skill or an agent.
+- Install more from a terminal. The command shows what it installs and asks first:
+
+  ```bash
+  npx labmoss debug-training            # from the Labmoss library
+  npx labmoss owner/repo                # from any GitHub repository
+  npx labmoss list
+  ```
+
+  The [library](library/README.md) has skills, agents and plugins for ML work. See [cli/README.md](cli/README.md) for every option.
 - The agent can hand a self-contained task to a sub-agent (researcher, explorer, reviewer, or your own) and gets back only the answer. Each one can have its own model, or run on an agent you have installed (Claude Code, Codex, OpenCode, Pi), held to the tools you gave it.
 
 ### Hugging Face
@@ -77,6 +90,10 @@
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.
 - **Resources in the side panel:** CPU and memory of the run's own process on this PC, or per-GPU utilization, memory, power and temperature on Kaggle (sampled with `nvidia-smi` every 5 s).
 - Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue. They are sent one at a time, and after 30 minutes in the queue Labmoss offers another accelerator or a CPU.
+- **Ask about a run while it trains** (Ctrl+Shift+A). The side chat reads the run's log, numbers and script; it cannot start or change anything.
+- **Problems are named early:** a loss that is NaN, climbs or no longer improves, overfitting, an idle GPU, with what to do about each.
+- **A stopped local run continues at its last checkpoint,** and a script that would start over is refused before it runs.
+- Downloads and uploads show how much is done, the speed and the time left.
 - Failed runs show what went wrong, the line of the log that says so, and what to do.
 
 ### Settings
@@ -100,7 +117,8 @@ To use Kaggle, install the CLI (`pip install kaggle`) and paste your API token i
 `npm run e2e` drives a running dev app through its own commands, so Kaggle and Hugging Face calls use the tokens saved in the app. It covers:
 
 - credentials and the Kaggle quota;
-- a local run;
+- a local run, and continuing a stopped one;
+- watching, asking about and steering work while it runs, and undoing an answer's edits;
 - small and large Kaggle runs, including the code-dataset path for projects over Kaggle's 1 MB notebook limit, plus queue timing;
 - stopping a Kaggle run;
 - file uploads, the viewer and the project map;

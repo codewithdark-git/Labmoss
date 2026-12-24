@@ -36,25 +36,51 @@ pub async fn syntax(st: &SharedState, path: &Path) -> Option<String> {
 
 const KEEP_OUTPUTS: usize = 30;
 
+/// A real folder or file, not a link or a Windows junction.
+fn plain(p: &Path, folder: bool) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0 {
+        return false;
+    }
+    if folder { m.is_dir() } else { m.is_file() }
+}
+
+/// "<time>-<4 hex digits>.txt": only files this module made are ever deleted.
+fn is_ours(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".txt")).and_then(|n| n.split_once('-')).is_some_and(|(t, h)| {
+        t.len() >= 13 && t.bytes().all(|b| b.is_ascii_digit()) && h.len() == 4 && h.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
 /// Save a long output in the project's own Labmoss folder. Returns the path to read it by.
 pub fn keep_output(labmoss_dir: &Path, project: &Path, text: &str) -> Option<String> {
+    use std::io::Write;
     let dir = labmoss_dir.join("output");
-    std::fs::create_dir_all(&dir).ok()?;
-    // A linked folder could lead out of the project.
-    if !dir.canonicalize().ok()?.starts_with(project.canonicalize().ok()?) {
+    // One level at a time, and each a real folder: a link could lead out of the project.
+    for d in [labmoss_dir, dir.as_path()] {
+        match std::fs::symlink_metadata(d) {
+            Ok(_) => {}
+            Err(_) => std::fs::create_dir(d).ok()?,
+        }
+        if !plain(d, true) {
+            return None;
+        }
+    }
+    let real = project.canonicalize().ok()?.join(labmoss_dir.file_name()?).join("output");
+    if dir.canonicalize().ok()? != real {
         return None;
     }
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(&ignore, "*\n").ok()?;
-    }
-    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "txt")).collect();
+    // create_new never follows or overwrites what is there.
+    let create = |p: &Path, text: &str| std::fs::OpenOptions::new().write(true).create_new(true).open(p).and_then(|mut f| f.write_all(text.as_bytes()));
+    let _ = create(&dir.join(".gitignore"), "*\n");
+    let mut old: Vec<PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| is_ours(p) && plain(p, false)).collect();
     old.sort();
     for p in old.iter().take(old.len().saturating_sub(KEEP_OUTPUTS - 1)) {
         let _ = std::fs::remove_file(p);
     }
     let file = dir.join(format!("{}-{}.txt", crate::db::now_ms(), &uuid::Uuid::new_v4().simple().to_string()[..4]));
-    std::fs::write(&file, text).ok()?;
+    create(&file, text).ok()?;
     Some(file.strip_prefix(project).ok()?.display().to_string().replace('\\', "/"))
 }
 
@@ -91,6 +117,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(p.join(&last)).unwrap(), format!("text {}", KEEP_OUTPUTS + 2));
         let n = std::fs::read_dir(p.join(".labmoss/output")).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "txt")).count();
         assert_eq!(n, KEEP_OUTPUTS);
+        assert!(is_ours(Path::new("1798000000000-0af3.txt")) && !is_ours(Path::new("notes.txt")) && !is_ours(Path::new("2026-12-24.txt")));
+        // A junction in place of the folder is not written through.
+        let (q, out) = (p.join("q"), p.join("elsewhere"));
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(q.join(".labmoss")).arg(&out).output().unwrap();
+            assert!(made.status.success());
+            assert!(keep_output(&q.join(".labmoss"), &q, "x").is_none());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+            let _ = std::fs::remove_dir(q.join(".labmoss"));
+        }
         let _ = std::fs::remove_dir_all(&p);
     }
 

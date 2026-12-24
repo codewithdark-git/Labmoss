@@ -1100,7 +1100,7 @@ fn schemas_for_turn(project: &Project, plan: bool, lean: bool) -> Vec<Value> {
 static EDITED_SINCE_LOCAL_LAUNCH: Lazy<Mutex<HashMap<String, bool>>> = Lazy::new(Default::default);
 
 /// Record an edit (true) or a local launch that ran (false) for the Auto local-launch rule.
-fn note_project_edit(project_id: &str, edited: bool) {
+pub(crate) fn note_project_edit(project_id: &str, edited: bool) {
     if let Ok(mut m) = EDITED_SINCE_LOCAL_LAUNCH.lock() {
         m.insert(project_id.to_string(), edited);
     }
@@ -1220,6 +1220,10 @@ pub(crate) async fn guarded(
         }
         None => None,
     };
+    // Before it is written, so an edit counts even when the turn is stopped during or right after it.
+    if changing.is_some() {
+        note_project_edit(&g.project.id, true);
+    }
     let mut result = {
         let mut live = tools.live.subscribe();
         let run = crate::resume::CONFIRMED.scope(foreign, tools.execute(name, args, cancel));
@@ -1242,11 +1246,20 @@ pub(crate) async fn guarded(
                 eprintln!("[agent] could not keep the old version for undo: {e}");
             }
         }
-        if let Some(problem) = crate::agents::after_edit::syntax(&g.st, path).await {
+        let problem = tokio::select! {
+            p = crate::agents::after_edit::syntax(&g.st, path) => p,
+            _ = cancel.cancelled() => None,
+        };
+        if let Some(problem) = problem {
             said.push_str(&format!("\n{problem}"));
         }
     }
     if cancel.is_cancelled() {
+        // The file is written: say so, or the chat would hide a change.
+        if let (true, Ok(said)) = (changing.is_some(), &result) {
+            sink.tool_update(id, "done", Some(said));
+            return None;
+        }
         sink.tool_update(id, "error", Some("Cancelled by user"));
         return None;
     }

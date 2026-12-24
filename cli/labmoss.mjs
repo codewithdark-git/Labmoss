@@ -103,10 +103,11 @@ export function discover(paths, base = "") {
   return items;
 }
 
-async function download(url, what) {
+async function download(url, what, accept) {
+  what = clean(what);
   let r;
   try {
-    r = await fetch(url, { headers: { "User-Agent": "labmoss-cli" }, signal: AbortSignal.timeout(30_000) });
+    r = await fetch(url, { headers: { "User-Agent": "labmoss-cli", ...(accept && { Accept: accept }) }, signal: AbortSignal.timeout(30_000) });
   } catch (e) {
     fail(`Could not reach ${new URL(url).host} (${e.cause?.code ?? e.name}). Check the connection and try again.`);
   }
@@ -116,16 +117,30 @@ async function download(url, what) {
   return r;
 }
 
+/** The body, given up as soon as it is larger than allowed, whatever size was announced. */
+async function body(r, max, what) {
+  const parts = [];
+  let n = 0;
+  for await (const chunk of r.body ?? []) {
+    n += chunk.length;
+    if (n > max) fail(`${clean(what)} is larger than ${max / MAX_BYTES} MB.`);
+    parts.push(chunk);
+  }
+  return Buffer.concat(parts);
+}
+
 async function openGithub(s) {
   const where = `${s.owner}/${s.repo}`;
-  const tree = await (await download(`https://api.github.com/repos/${where}/git/trees/${encodeURIComponent(s.ref)}?recursive=1`, where)).json();
+  // One commit for the list and every file, so nothing can change in between.
+  const sha = (await body(await download(`https://api.github.com/repos/${where}/commits/${encodeURIComponent(s.ref)}`, where, "application/vnd.github.sha"), MAX_BYTES, where)).toString().trim();
+  if (!/^[0-9a-f]{40,64}$/.test(sha)) fail(`GitHub gave no commit for ${where}.`);
+  const tree = JSON.parse((await body(await download(`https://api.github.com/repos/${where}/git/trees/${sha}?recursive=1`, where), 20 * MAX_BYTES, where)).toString());
   const files = new Map((tree.tree ?? []).filter((f) => f.type === "blob" && f.mode !== "120000").map((f) => [f.path, f.size ?? 0]));
-  // GitHub names the tree it listed; the files are read from the same branch or commit.
-  const url = (p) => `https://raw.githubusercontent.com/${where}/${encodeURIComponent(s.ref)}/${p.split("/").map(encodeURIComponent).join("/")}`;
+  const url = (p) => `https://raw.githubusercontent.com/${where}/${sha}/${p.split("/").map(encodeURIComponent).join("/")}`;
   return {
-    from: `github.com/${where}${s.path ? `/${s.path}` : ""}`,
+    from: `github.com/${where}${s.path ? `/${s.path}` : ""} (commit ${sha.slice(0, 7)})`, folder: (s.path || s.repo).split("/").pop(),
     paths: [...files.keys()], base: s.path, size: (p) => files.get(p) ?? 0,
-    read: async (p) => Buffer.from(await (await download(url(p), p)).arrayBuffer()),
+    read: async (p) => body(await download(url(p), p), MAX_BYTES, p),
   };
 }
 
@@ -143,16 +158,18 @@ async function openFolder(root) {
     }
   };
   await walk(root);
-  return { from: root, paths: [...sizes.keys()], base: "", size: (p) => sizes.get(p) ?? 0, read: (p) => readFile(join(root, ...p.split("/"))) };
+  return { from: root, folder: basename(root), paths: [...sizes.keys()], base: "", size: (p) => sizes.get(p) ?? 0, read: (p) => readFile(join(root, ...p.split("/"))) };
 }
 
 /** Load an item completely, checked, before anything is written. */
 async function load(src, item) {
+  const big = item.files.find((f) => src.size(f) > MAX_BYTES);
+  if (big) fail(`${clean(big)} is larger than 1 MB.`);
   const text = (await src.read(item.main)).toString("utf8");
   const { meta, body } = frontMatter(text);
-  const name = clean(meta.name || posix.basename(item.kind === "skill" ? item.dir || src.from.split(/[\\/]/).pop() : item.main, ".md"), 80).toLowerCase().replace(/[\s_]+/g, "-");
+  const name = clean(meta.name || posix.basename(item.kind === "skill" ? item.dir || src.folder || "" : item.main, ".md"), 80).toLowerCase().replace(/[\s_]+/g, "-");
   if (!validName(name)) fail(`"${clean(name)}" is not a valid name (lowercase letters, digits and dashes).`);
-  if (!clean(meta.description)) fail(`${item.main} has no description, so the agent would not know when to use it.`);
+  if (!clean(meta.description)) fail(`${clean(item.main)} has no description, so the agent would not know when to use it.`);
   if (item.kind === "agent") {
     if (BUILTIN_AGENTS.includes(name)) fail(`Labmoss already has its own agent called "${name}".`);
     const tools = mapTools(meta.tools);
@@ -164,9 +181,13 @@ async function load(src, item) {
   for (const f of item.files) {
     const rel = item.dir ? f.slice(item.dir.length + 1) : f;
     if (!safePath(rel)) fail(`The skill ${name} has a file with a name that is not allowed: ${clean(rel)}`);
-    if (src.size(f) > MAX_BYTES) fail(`${clean(f)} is larger than 1 MB.`);
-    content.push([rel, f === item.main ? Buffer.from(text) : await src.read(f)]);
+    // Windows would write both to one file.
+    if (content.some(([other]) => other.toLowerCase() === rel.toLowerCase())) fail(`The skill ${name} has two files called ${clean(rel)}.`);
+    // Written anew from what was checked and shown, so the app cannot read another name or description from it.
+    const head = `---\nname: ${name}\ndescription: ${clean(meta.description, 1000)}\n---\n\n`;
+    content.push([rel, f === item.main ? Buffer.from(`${head}${body.trim()}\n`) : await src.read(f)]);
   }
+  if (!body.trim()) fail(`The skill ${name} has no instructions.`);
   return { ...item, name, description: meta.description, content };
 }
 
@@ -209,6 +230,7 @@ async function write(item, dirs) {
   await rm(old, { recursive: true, force: true });
 }
 
+/** What the file asks for. The app gives a new agent no more than this: choices made for another one do not carry over. */
 const access = (tools) => (tools.includes("run_shell") ? "can run commands" : tools.some((t) => /^(write|edit)_file$/.test(t)) ? "can edit files" : "read-only");
 
 async function ask(question) {
@@ -223,7 +245,7 @@ async function libraryPlaces(name) {
   const hit = [`plugins/${name}`, `skills/${name}`, `agents/${name}.md`].map((p) => root + p).find((p) => src.paths.some((f) => f === p || f.startsWith(`${p}/`)));
   if (!hit) {
     const names = [...new Set(src.paths.filter((p) => p.startsWith(root)).map((p) => /^(?:plugins|skills|agents)\/([^/]+?)(?:\.md)?(?:\/|$)/.exec(p.slice(root.length))?.[1]).filter(Boolean))].sort();
-    fail(`"${name}" is not in the Labmoss library. It has: ${names.join(", ") || "nothing yet"}.\nFor something on GitHub use owner/repo.`);
+    fail(`"${name}" is not in the Labmoss library. It has: ${clean(names.join(", "), 2000) || "nothing yet"}.\nFor something on GitHub use owner/repo.`);
   }
   return { ...src, base: hit, from: `the Labmoss library (${hit})` };
 }
@@ -324,7 +346,8 @@ export async function main(argv) {
 const direct = process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
 if (direct) {
   main(process.argv.slice(2)).catch((e) => {
-    console.error(e instanceof Problem ? e.message : `Something went wrong: ${e.message}`);
+    const text = e instanceof Problem ? e.message : `Something went wrong: ${e.message}`;
+    console.error(text.split("\n").map((l) => (/^ *$/.test(l) ? "" : l.match(/^ */)[0] + clean(l, 3000))).join("\n"));
     process.exitCode = 1;
   });
 }

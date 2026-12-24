@@ -9,7 +9,7 @@
 // (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, agent, data, recover, subagents, kaggle, queue, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
@@ -30,7 +30,7 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,steer,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
 const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
 const HF_PRIVATE = opt("--hf-private");
@@ -321,6 +321,95 @@ print("steps trained in all:", trained, flush=True)
 }
 
 // Shells, live progress and failure explanations on this PC: no network, no model.
+// Watching, asking about and steering work while it goes on.
+if (ONLY.includes("steer")) {
+  const { dir } = makeProject("steer");
+  writeFileSync(join(dir, "train.py"), `import json, time
+lr = 3e-1
+for step in range(1, 1201):
+    loss = 2.0 - step / 100 if step <= 100 else 1.0 + (step - 100) / 40
+    print("::lf::", json.dumps({"step": step * 10, "of": 12000, "train_loss": loss}), flush=True)
+    time.sleep(0.004 if step < 400 else 0.5)
+`);
+  const p = await newProject("steer", dir, "local");
+  const r = await invoke("launch_run", { input: { projectId: p.id, backend: "local", command: "python train.py", gpu: false } });
+  await check("steer", "a climbing loss is reported while the run goes on", async () => {
+    let found = [];
+    for (let i = 0; i < 40 && !found.length; i++) {
+      await new Promise((s) => setTimeout(s, 1500));
+      found = (await invoke("run_health", { id: r.id })).filter((f) => f.kind === "diverging");
+    }
+    assert(found.length, "not reported within a minute");
+    assert(!TERMINAL.includes((await invoke("get_run", { id: r.id })).status), "the run had already ended");
+    return found[0].detail;
+  });
+  await check("steer", "the side chat answers from the run's own numbers and leaves it running", async () => {
+    const runs = (await invoke("list_runs", { projectId: p.id })).length;
+    const a = await invoke("ask_run", { runId: r.id, askId: `e2e_${stamp}`, question: "Is the loss getting better, and which learning rate does the script use?", history: [], analyze: false });
+    assert(/0\.3|3e-0?1/i.test(a), `the learning rate is missing: ${a.slice(0, 300)}`);
+    assert(/climb|increas|ris|worse|diverg|going up|not (getting )?better/i.test(a), `does not see the climb: ${a.slice(0, 300)}`);
+    assert((await invoke("list_runs", { projectId: p.id })).length === runs, "the side chat started a run");
+    assert(!TERMINAL.includes((await invoke("get_run", { id: r.id })).status), "the run ended");
+    return a.replace(/\s+/g, " ").slice(0, 120);
+  });
+  await invoke("cancel_run", { id: r.id }).catch(() => {});
+
+  let edited = null;
+  await check("steer", "a message written during a turn is read in that turn", async () => {
+    writeFileSync(join(dir, "notes.txt"), "alpha\n");
+    const c = await newChat(p.id, "auto", "E2E steer");
+    const work = turn(c.id, "Do these one after the other, one tool call per step: list the files, read check.py, read train.py, read notes.txt, then change alpha to beta in notes.txt with edit_file, then create broken.py with write_file containing exactly: def f(: . Then say DONE.");
+    let id = null;
+    for (let i = 0; i < 100 && !id; i++) {
+      await new Promise((s) => setTimeout(s, 300));
+      const msgs = await invoke("get_messages", { chatId: c.id });
+      if (msgs.some((m) => m.parts.some((x) => x.type === "tool"))) id = await invoke("say", { chatId: c.id, text: "Also end your final answer with the word PINEAPPLE." });
+    }
+    const parts = await work;
+    assert(id, "the turn ended before anything could be said");
+    const at = parts.findIndex((x) => x.type === "said" && x.id === id);
+    assert(at >= 0, "the message is not in the answer");
+    assert(/PINEAPPLE/i.test(answerText(parts.slice(at))), `not followed: ${answerText(parts).slice(-200)}`);
+    edited = { chatId: c.id, parts };
+  });
+  await check("steer", "a syntax error in a written file is reported to the agent", async () => {
+    assert(edited, "needs the turn before");
+    const w = toolCalls(edited.parts, "write_file").find((t) => (t.input ?? "").includes("broken.py"));
+    assert(w, "write_file was not called");
+    assert(/syntax/i.test(w.output ?? ""), `no syntax error in: ${w.output}`);
+  });
+  await check("steer", "undoing an answer puts its files back", async () => {
+    assert(edited, "needs the turn before");
+    assert(readFileSync(join(dir, "notes.txt"), "utf8").includes("beta"), "notes.txt was not edited");
+    const msg = (await invoke("get_messages", { chatId: edited.chatId })).filter((m) => m.role === "assistant").at(-1);
+    const files = await invoke("undo_files", { messageId: msg.id });
+    assert(files.length >= 1 && files.every((f) => !f.changedSince), JSON.stringify(files));
+    await invoke("undo_answer", { chatId: edited.chatId, messageId: msg.id });
+    assert(readFileSync(join(dir, "notes.txt"), "utf8") === "alpha\n", "notes.txt is not back");
+    assert(!existsSync(join(dir, "broken.py")), "broken.py is still there");
+  });
+  await check("steer", "the context window in use is known", async () => {
+    const u = await invoke("chat_context", { chatId: edited.chatId });
+    assert(u && u.used > 500 && u.window > u.used, JSON.stringify(u));
+    return `${u.used} of ${u.window} tokens (${u.model})`;
+  });
+  await check("steer", "a download shows how much is done", async () => {
+    const key = "hf:cornell-movie-review-data/rotten_tomatoes";
+    const had = (await invoke("list_datasets", { projectId: p.id })).length;
+    await cdp("Runtime.evaluate", { expression: `window.__e2eT = []; window.__TAURI_INTERNALS__.invoke("plugin:event|listen", { event: "transfer://update", target: { kind: "Any" }, handler: window.__TAURI_INTERNALS__.transformCallback((e) => window.__e2eT.push(e.payload)) })`, awaitPromise: true });
+    const c = await newChat(p.id, "auto", "E2E download");
+    const parts = await turn(c.id, `Call get_dataset once for ${key} and tell me the path. Do nothing else.`, ["get_dataset"]);
+    const got = toolCalls(parts, "get_dataset").find((t) => t.status === "done");
+    assert(got, "get_dataset did not succeed");
+    const seen = (await cdp("Runtime.evaluate", { expression: "window.__e2eT", returnByValue: true })).result.value;
+    if (!seen.length && /already/i.test(got.output ?? "")) return "it was on this PC already, nothing to download";
+    assert(seen.length, "no progress was sent");
+    const last = seen.at(-1);
+    assert(last.done > 0, JSON.stringify(last));
+    return `${seen.length} updates, ${last.done} of ${last.total ?? "?"} bytes, ${had} datasets before`;
+  });
+}
+
 if (ONLY.includes("runs")) {
   const { dir } = makeProject("runs");
   writeFileSync(join(dir, "slow.py"), `import json, time

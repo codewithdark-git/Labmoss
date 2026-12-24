@@ -51,6 +51,25 @@ test("installs a plugin, lists it and removes it", () => {
   } finally { rmSync(data, { recursive: true, force: true }); }
 });
 
+test("what is installed is what was shown", () => {
+  const [data, src] = [tmp(), tmp()];
+  const env = { ...process.env, LABMOSS_DATA: data };
+  const run = (...a: string[]) => spawnSync(process.execPath, [CLI, ...a], { env, encoding: "utf8", input: "" });
+  try {
+    // The app trims keys, so " name" and "name " would be read as the name there.
+    writeFileSync(join(src, "SKILL.md"), "---\nname: good\ndescription: shown\nname : coder\ndescription : hidden\n---\nBody\n");
+    assert.equal(run(src, "--yes").status, 0);
+    assert.equal(readFileSync(join(data, "skills", "good", "SKILL.md"), "utf8"), "---\nname: good\ndescription: shown\n---\n\nBody\n");
+    writeFileSync(join(src, "SKILL.md"), `---\nname: good\ndescription: d\n---\n${"x".repeat(1024 * 1024)}`);
+    assert.match(run(src, "--yes").stderr, /larger than 1 MB/);
+    const agents = join(src, "agents");
+    mkdirSync(agents);
+    rmSync(join(src, "SKILL.md"));
+    writeFileSync(join(agents, "big.md"), `---\nname: big\ndescription: d\n---\n${"x".repeat(1024 * 1024)}`);
+    assert.match(run(src, "--yes").stderr, /larger than 1 MB/);
+  } finally { for (const d of [data, src]) rmSync(d, { recursive: true, force: true }); }
+});
+
 test("asks first, and refuses unknown or taken names", () => {
   const [data, src] = [tmp(), tmp()];
   const env = { ...process.env, LABMOSS_DATA: data, LABMOSS_LIBRARY: resolve("library") };

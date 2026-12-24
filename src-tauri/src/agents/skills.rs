@@ -105,10 +105,47 @@ pub struct RoleConfig {
     pub model: Option<String>,
     /// None = the tools of the definition.
     pub tools: Option<Vec<String>>,
+    /// The user's agent file these choices were made for. Another file with the same name does not get them.
+    pub made_for: Option<String>,
 }
 
 const ROLES: &str = "agents.roles";
 const RENAMED: &str = "names.renamed";
+
+fn fingerprint(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.replace("\r\n", "\n").as_bytes()))
+}
+
+/// The fingerprint of an agent's file; None for the built-in ones.
+fn made_for(a: &AgentDef) -> Option<String> {
+    (!a.builtin).then(|| std::fs::read_to_string(&a.path).map(|t| fingerprint(&t)).unwrap_or_default())
+}
+
+/// Whether choices saved for an agent's name are for this very agent.
+fn role_fits(r: &RoleConfig, a: &AgentDef) -> bool {
+    a.builtin || (r.made_for.is_some() && r.made_for == made_for(a))
+}
+
+/// Choices from before 0.6 do not name their agent file: tie them to the one that is there now, once.
+fn bind_roles(st: &AppState) {
+    const DONE: &str = "agents.rolesBound";
+    if db::get_setting::<bool>(st, DONE).unwrap_or(false) {
+        return;
+    }
+    let mut roles: BTreeMap<String, RoleConfig> = db::get_setting(st, ROLES).unwrap_or_default();
+    let agents = agent_defs(st);
+    roles.retain(|name, r| match agents.iter().find(|a| &a.name == name) {
+        Some(a) => {
+            r.made_for = made_for(a);
+            true
+        }
+        None => false,
+    });
+    if db::set_setting(st, ROLES, &roles).is_ok() {
+        let _ = db::set_setting(st, DONE, &true);
+    }
+}
 
 /// Parse `---\nkey: value\n---\nbody`. Values may be quoted; multi-line values are not supported
 /// beyond `>`/`|` folded single paragraphs.
@@ -226,6 +263,7 @@ fn set_front_name(text: &str, name: &str) -> String {
 /// Older versions allowed a skill and an agent with one name (and a new built-in agent can take the name of
 /// one of the user's). The user's item gets a free name; the Skills page says so.
 pub fn unique_names(st: &AppState) {
+    bind_roles(st);
     let builtin: HashSet<String> = builtin_agents().into_iter().map(|a| a.name).collect();
     let mut skills: HashSet<String> = list(st, None).into_iter().map(|s| s.name).collect();
     let mut notes: Vec<String> = db::get_setting(st, RENAMED).unwrap_or_default();
@@ -543,7 +581,7 @@ pub fn agent_defs(st: &AppState) -> Vec<AgentDef> {
     }
     let roles: BTreeMap<String, RoleConfig> = db::get_setting(st, ROLES).unwrap_or_default();
     for a in v.iter_mut() {
-        if let Some(r) = roles.get(&a.name) {
+        if let Some(r) = roles.get(&a.name).filter(|r| role_fits(r, a)) {
             a.runs_on = r.runs_on.clone();
             a.provider_id = r.provider_id.clone();
             a.model = r.model.clone();
@@ -791,6 +829,16 @@ pub fn save_agent_def(state: State<'_, SharedState>, name: String, description: 
     );
     let dir = agents_dir(st);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // The user edits the agent here, so the choices made for it stay with it.
+    let mut roles: BTreeMap<String, RoleConfig> = db::get_setting(st, ROLES).unwrap_or_default();
+    let had = agent_defs(st).into_iter().find(|a| a.name == name);
+    if let Some(mut r) = roles.remove(&name) {
+        if had.is_some_and(|a| role_fits(&r, &a)) {
+            r.made_for = Some(fingerprint(&text));
+            roles.insert(name.clone(), r);
+        }
+        db::set_setting(st, ROLES, &roles).map_err(|e| e.to_string())?;
+    }
     std::fs::write(dir.join(format!("{name}.md")), text).map_err(|e| e.to_string())?;
     agent_defs(st).into_iter().find(|a| a.name == name).ok_or_else(|| "saved, but could not read it back".into())
 }
@@ -808,6 +856,7 @@ pub fn save_agent_role(state: State<'_, SharedState>, name: String, config: Role
         provider_id: some(config.provider_id),
         model: some(config.model),
         tools: config.tools.map(|t| t.into_iter().filter(|t| SUB_TOOLS.contains(&t.as_str())).collect()),
+        made_for: None,
     };
     if let Some(r) = &c.runs_on {
         crate::agents::external::known(r)?;
@@ -833,6 +882,7 @@ pub fn save_agent_role(state: State<'_, SharedState>, name: String, config: Role
     if c == RoleConfig::default() {
         roles.remove(&name);
     } else {
+        c.made_for = agent_defs(st).iter().find(|a| a.name == name).and_then(made_for);
         roles.insert(name.clone(), c);
     }
     db::set_setting(st, ROLES, &roles).map_err(|e| e.to_string())?;
@@ -853,7 +903,13 @@ pub fn delete_agent_def(state: State<'_, SharedState>, name: String) -> CmdResul
     if !valid_name(&name) {
         return Err("bad name".into());
     }
-    std::fs::remove_file(agents_dir(state.inner()).join(format!("{name}.md"))).map_err(|e| e.to_string())
+    let st = state.inner();
+    std::fs::remove_file(agents_dir(st).join(format!("{name}.md"))).map_err(|e| e.to_string())?;
+    let mut roles: BTreeMap<String, RoleConfig> = db::get_setting(st, ROLES).unwrap_or_default();
+    if roles.remove(&name).is_some() {
+        db::set_setting(st, ROLES, &roles).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -867,6 +923,21 @@ mod tests {
         for bad in ["", "../x", "a/../../x", "./x", "/etc/passwd", "a//b", "C:/Windows/x", "C:x", "a\\..\\x", "\\\\srv\\share\\x"] {
             assert!(!safe_rel_path(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn choices_stay_with_the_agent_they_were_made_for() {
+        let p = std::env::temp_dir().join(format!("lf-role-{}.md", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&p, "one\n").unwrap();
+        let mut a = builtin_agents().remove(0);
+        assert!(role_fits(&RoleConfig::default(), &a));
+        (a.builtin, a.path) = (false, p.display().to_string());
+        let r = RoleConfig { made_for: Some(fingerprint("one\r\n")), ..Default::default() };
+        assert!(role_fits(&r, &a));
+        assert!(!role_fits(&RoleConfig::default(), &a));
+        std::fs::write(&p, "another agent with this name").unwrap();
+        assert!(!role_fits(&r, &a));
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
