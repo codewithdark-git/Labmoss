@@ -262,6 +262,10 @@ async fn fetch_models(st: &SharedState, p: &Provider) -> Result<Vec<String>, Str
     } else {
         return Err(format!("Unexpected /models response (no data[] list): {}", short(&body, 200)));
     };
+    let windows: serde_json::Map<String, Value> = list.iter().filter_map(listed_window).collect();
+    if !windows.is_empty() {
+        let _ = db::set_setting(st, &listed_context_key(p), &windows);
+    }
     let mut models: Vec<String> = list
         .iter()
         .filter_map(|m| match m {
@@ -278,6 +282,23 @@ async fn fetch_models(st: &SharedState, p: &Provider) -> Result<Vec<String>, Str
     models.sort_by_key(|a| a.to_lowercase());
     models.dedup();
     Ok(models)
+}
+
+/// Setting that keeps the windows a provider's model list names.
+fn listed_context_key(p: &Provider) -> String {
+    format!("llm.contextListed.{}", p.id)
+}
+
+/// (model id, context window) when the model list says it. OpenRouter, vLLM, LM Studio, Groq and
+/// Mistral each have their own name for it.
+fn listed_window(m: &Value) -> Option<(String, Value)> {
+    let id = m.get("id").or_else(|| m.get("name")).or_else(|| m.get("model"))?.as_str()?;
+    let n = ["context_length", "context_window", "max_model_len", "max_context_length", "loaded_context_length"]
+        .iter()
+        .filter_map(|k| m.get(*k).and_then(|v| v.as_u64()))
+        .filter(|n| (1024..=20_000_000).contains(n))
+        .min()?;
+    Some((id.to_string(), Value::from(n)))
 }
 
 fn describe_reqwest_error(e: &reqwest::Error, base: &str) -> String {
@@ -381,7 +402,8 @@ pub fn model_limits_for(st: &SharedState, provider: &Provider, model: &str) -> M
     let mut l = limits_from(provider, model, ov);
     // What the server itself said beats our table, not the user's own number.
     if ov.is_none() {
-        if let Some(n) = db::get_setting::<usize>(st, &learned_context_key(provider, model)) {
+        let listed = || db::get_setting::<serde_json::Map<String, Value>>(st, &listed_context_key(provider))?.get(model)?.as_u64().map(|n| n as usize);
+        if let Some(n) = db::get_setting::<usize>(st, &learned_context_key(provider, model)).or_else(listed) {
             let (context_tokens, max_output_tokens) =
                 crate::llm_guard::apply_context_override((l.context_tokens, l.max_output_tokens), Some(n as f64));
             l = ModelLimits { context_tokens, max_output_tokens };
@@ -1306,6 +1328,15 @@ impl SseParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_lists_name_their_window() {
+        let w = |v: Value| listed_window(&v).map(|(id, n)| (id, n.as_u64().unwrap()));
+        assert_eq!(w(json!({"id": "a", "context_length": 131072})), Some(("a".into(), 131072)));
+        assert_eq!(w(json!({"id": "b", "max_model_len": 32768, "max_context_length": 65536})), Some(("b".into(), 32768)));
+        assert_eq!(w(json!({"id": "c", "context_length": 0})), None);
+        assert_eq!(w(json!({"id": "d"})), None);
+    }
 
     #[test]
     fn base_url_rules() {

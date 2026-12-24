@@ -34,6 +34,7 @@ pub mod state;
 pub mod system;
 pub mod term;
 pub mod transfers;
+pub mod undo;
 pub mod vision;
 
 use std::sync::{Arc, Mutex};
@@ -116,6 +117,9 @@ pub fn run() {
             transfers::list_transfers,
             resume::resume_source,
             health::run_health,
+            undo::undo_files,
+            undo::undo_answer,
+            commands::say,
             run_chat::ask_run,
             run_chat::stop_ask,
             compute::quota::get_kaggle_quota,

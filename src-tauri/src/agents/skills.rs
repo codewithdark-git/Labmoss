@@ -156,7 +156,7 @@ fn agents_dir(st: &AppState) -> PathBuf {
     st.data_dir.join("agents")
 }
 
-fn project_dir(project: &Project) -> PathBuf {
+pub(crate) fn project_dir(project: &Project) -> PathBuf {
     let dir = |name: &str| PathBuf::from(&project.path).join(name).join("skills");
     // Projects from before the rename keep their folder.
     if dir(".labforge").is_dir() && !dir(".labmoss").is_dir() {

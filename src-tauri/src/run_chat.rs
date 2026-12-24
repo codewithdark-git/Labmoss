@@ -48,9 +48,19 @@ fn messages(record: &str, history: &[Turn], question: &str) -> Vec<Value> {
     m
 }
 
+/// A plain path below a folder: no drive, network share, root or `..`.
+fn inside(name: &str) -> bool {
+    use std::path::Component;
+    std::path::Path::new(name).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) && !name.contains(':')
+}
+
 /// The run's script as it was launched, so causes can be named. Blocking.
 fn script(st: &SharedState, run: &crate::compute::Run) -> Option<String> {
     let name = crate::resume::script(&run.command)?;
+    // Checked before the disk is touched: even looking up a network path would contact that machine.
+    if !inside(&name) {
+        return None;
+    }
     let project = crate::db::get_project(st, &run.project_id).ok()?;
     let root = std::fs::canonicalize(&project.path).ok()?;
     let p = std::fs::canonicalize(root.join(&name)).ok().filter(|p| p.starts_with(&root))?;
@@ -135,6 +145,14 @@ pub fn stop_ask(ask_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_scripts_inside_the_project_are_read() {
+        assert!(inside("src/train.py") && inside("./train.py"));
+        for p in ["//host/share/x.py", r"\\host\share\x.py", "../x.py", "/x.py", "c:/x.py", "c:x.py", "a/../../x.py"] {
+            assert!(!inside(p), "{p}");
+        }
+    }
 
     #[test]
     fn history_is_cut_and_starts_with_a_question() {

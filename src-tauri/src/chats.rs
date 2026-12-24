@@ -99,10 +99,14 @@ impl TurnOrigin {
 
 /// Keep head and tail of long tool output.
 pub fn cap_output(s: &str) -> String {
-    if s.len() <= MAX_TOOL_OUTPUT {
+    cap_to(s, MAX_TOOL_OUTPUT)
+}
+
+pub fn cap_to(s: &str, max: usize) -> String {
+    if s.len() <= max {
         return s.to_string();
     }
-    let half = MAX_TOOL_OUTPUT / 2;
+    let half = max / 2;
     let mut head_end = half;
     while !s.is_char_boundary(head_end) {
         head_end -= 1;
@@ -335,7 +339,7 @@ pub fn start_turn_with(
         }
         turns.insert(
             chat_id.to_string(),
-            TurnHandle { turn_id: turn_id.clone(), cancel: cancel.clone(), approvals: Default::default() },
+            TurnHandle { turn_id: turn_id.clone(), cancel: cancel.clone(), approvals: Default::default(), inbox: vec![] },
         );
     }
     let setup = (|| -> anyhow::Result<_> {
@@ -433,7 +437,7 @@ pub fn start_turn_with(
         if crate::lifecycle::quitting() {
             return;
         }
-        state.turns.lock().unwrap().remove(&cid);
+        let left = state.turns.lock().unwrap().remove(&cid).map(|t| t.inbox).unwrap_or_default();
         db::log_turn_end(&state, &tid, if lost { "paused" } else if error.is_some() { "failed" } else { "done" }, error.as_deref());
         // The agent may have parked itself on a run (wait_for_run sets "waiting_run"); keep that.
         let waiting = state
@@ -450,7 +454,15 @@ pub fn start_turn_with(
         } else if !waiting {
             emit_status(&app, &state, &cid, "idle", "");
         }
-        let _ = app.emit("chat://done", TurnDone { chat_id: cid, turn_id: tid, error });
+        let ended_well = error.is_none() && !cancel.is_cancelled();
+        let _ = app.emit("chat://done", TurnDone { chat_id: cid.clone(), turn_id: tid, error });
+        // Written too late for this turn: it starts the next one, or goes back to the message box.
+        if !left.is_empty() {
+            let text = left.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n\n");
+            if !ended_well || start_turn(app.clone(), state.clone(), &cid, text.clone()).is_err() {
+                let _ = app.emit("chat://unsent", serde_json::json!({ "chatId": cid, "text": text }));
+            }
+        }
         // Deliver any notices that arrived while this turn was running.
         crate::outbox::kick(&app, &state);
     });
@@ -462,6 +474,20 @@ pub fn start_turn_with(
 #[derive(Default)]
 pub struct TurnOutcome {
     pub native_session_id: Option<String>,
+}
+
+/// Leave a message for the running turn. Returns its id, or None when nothing is running.
+pub fn say(state: &SharedState, chat_id: &str, text: String) -> Option<String> {
+    let mut turns = state.turns.lock().unwrap();
+    let t = turns.get_mut(chat_id)?;
+    let id = db::new_id("say");
+    t.inbox.push((id.clone(), text));
+    Some(id)
+}
+
+/// Take what the user wrote since the last step.
+pub fn heard(state: &SharedState, chat_id: &str) -> Vec<(String, String)> {
+    state.turns.lock().unwrap().get_mut(chat_id).map(|t| std::mem::take(&mut t.inbox)).unwrap_or_default()
 }
 
 pub fn stop_turn(state: &SharedState, chat_id: &str) {

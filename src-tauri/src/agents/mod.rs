@@ -1,5 +1,6 @@
 //! Agents: the built-in research agent (OpenAI-compatible providers) and
 //! adapters for local agent CLIs (Claude Code, Codex, Pi, OpenCode).
+pub mod after_edit;
 pub mod builtin;
 pub mod edit;
 pub mod external;

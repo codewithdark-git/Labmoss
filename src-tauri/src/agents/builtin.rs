@@ -32,6 +32,8 @@ const MAX_ITERATIONS: usize = MAX_STEPS + 20;
 const MAX_SHORTEN: usize = 2;
 /// Times one turn continues a cut-off answer by itself.
 const MAX_CONTINUES: usize = 2;
+/// Times one turn is reminded that its plan has open items.
+const MAX_REMINDERS: usize = 1;
 /// Tool calls cut off by the output limit in a row before the turn ends.
 const MAX_CUT_CALLS: usize = 3;
 const CUT_CALL: &str = "Not run: your reply hit the output limit, so this call is incomplete. Send it again in smaller parts. For a long file, write a short first version with write_file, then add the rest with edit_file.";
@@ -547,12 +549,19 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     // Replies cut off by the output limit: text continued by itself, and tool calls in a row.
     let mut continued = 0usize;
     let mut cut_calls = 0usize;
+    let mut reminded = 0usize;
     // The step limit is reached: one last request without tools, for a summary.
     let mut closing = false;
 
     loop {
         if cancel.is_cancelled() {
             return Ok(stopped(&mut ctx));
+        }
+        if parked.is_none() && !closing {
+            for (id, text) in chats::heard(&st, &chat_id) {
+                hear(&mut ctx.sink, &mut messages, &st, &ctx.project, &tools, id, text, crate::vision::sees(&provider.base_url, &model)).await;
+                reminded = 0;
+            }
         }
         iterations += 1;
         if iterations > 1 && parked.is_none() {
@@ -671,6 +680,31 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             messages.push(json!({"role": "assistant", "content": completion.content}));
             messages.push(json!({"role": "user", "content": "[Labmoss] Your reply was cut off by the output limit. Continue exactly where it stopped. Do not repeat anything."}));
             continue;
+        }
+
+        if completion.tool_calls.is_empty() && !completion.content.trim().is_empty() {
+            // Something the user wrote during this answer is read now, not in a turn of its own.
+            let more = st.turns.lock().unwrap().get(&chat_id).is_some_and(|t| !t.inbox.is_empty());
+            let open = crate::agents::after_edit::open_items(&ctx.sink.msg.parts);
+            let remind = !open.is_empty()
+                && reminded < MAX_REMINDERS
+                && cur_mode != Perm::Plan
+                && !cut
+                && tools_enabled
+                && !completion.content.trim_end().ends_with('?');
+            if more || remind {
+                messages.push(json!({"role": "assistant", "content": completion.content}));
+                if !more {
+                    reminded += 1;
+                    messages.push(json!({"role": "user", "content": format!(
+                        "[Labmoss] Your plan still has open items: {}. If you can go on, do them now. If they are done, update the plan. \
+                         If one waits for a run, call wait_for_run. If you need the user, say in one sentence what for. Do not repeat your answer.",
+                        open.join("; ")
+                    )}));
+                }
+                ctx.sink.text_delta("\n\n");
+                continue;
+            }
         }
 
         if completion.tool_calls.is_empty() {
@@ -917,6 +951,34 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     }
 }
 
+/// Put a message the user wrote mid-turn into the conversation, where the agent reads it next.
+#[allow(clippy::too_many_arguments)]
+async fn hear(
+    sink: &mut chats::TurnSink,
+    messages: &mut Vec<Value>,
+    st: &SharedState,
+    project: &Project,
+    tools: &Tools,
+    id: String,
+    text: String,
+    sees: bool,
+) {
+    sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.trim().is_empty()));
+    sink.msg.parts.push(Part::Said { id, text: text.clone() });
+    sink.flush(true);
+    let (s, p, t) = (st.clone(), project.clone(), text.clone());
+    let skills = tokio::task::spawn_blocking(move || crate::agents::skills::mentions(&s, &p, &t)).await.unwrap_or_default();
+    let said = format!("[The user wrote this while you were working. Take it into account from here on.]\n{text}{skills}");
+    let pictures: Vec<(String, PathBuf)> =
+        crate::vision::attached(&text).into_iter().filter_map(|p| tools.resolve(&p).ok().filter(|f| f.is_file()).map(|f| (p, f))).collect();
+    if pictures.is_empty() {
+        push_merged(messages, "user", said);
+    } else {
+        messages.push(json!({"role": "user", "content": crate::vision::content(&said, &pictures, sees)}));
+        crate::vision::trim(messages);
+    }
+}
+
 /// The parts of the system prompt read from disk or the database.
 #[derive(Default)]
 struct PromptBlocks {
@@ -1149,7 +1211,16 @@ pub(crate) async fn guarded(
     }
 
     chats::emit_status(&g.app, &g.st, &g.chat_id, "running_tools", &format!("Running {name}"));
-    let result = {
+    // The file as it was, so the user can undo this answer's changes.
+    let changing = matches!(name, "write_file" | "edit_file").then(|| arg_str(args, "path").and_then(|p| tools.resolve(p).ok())).flatten();
+    let old = match &changing {
+        Some(p) => {
+            let p = p.clone();
+            tokio::task::spawn_blocking(move || crate::undo::before(&p)).await.ok().flatten()
+        }
+        None => None,
+    };
+    let mut result = {
         let mut live = tools.live.subscribe();
         let run = crate::resume::CONFIRMED.scope(foreign, tools.execute(name, args, cancel));
         tokio::pin!(run);
@@ -1164,6 +1235,17 @@ pub(crate) async fn guarded(
             }
         }
     };
+    if let (Some(path), Ok(said)) = (&changing, &mut result) {
+        if let Some(old) = old {
+            let (st, msg, path) = (g.st.clone(), sink.msg.id.clone(), path.clone());
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::undo::record(&st.data_dir, &msg, &path, old)).await {
+                eprintln!("[agent] could not keep the old version for undo: {e}");
+            }
+        }
+        if let Some(problem) = crate::agents::after_edit::syntax(&g.st, path).await {
+            said.push_str(&format!("\n{problem}"));
+        }
+    }
     if cancel.is_cancelled() {
         sink.tool_update(id, "error", Some("Cancelled by user"));
         return None;
@@ -1890,6 +1972,15 @@ fn history_groups(history: &[db::Message]) -> Vec<Group> {
                                 result: stored_tool_result(status, output.as_deref()),
                             });
                         }
+                        Part::Said { text: t, .. } => {
+                            if !calls.is_empty() {
+                                flush(&mut groups, &mut text, &mut calls, old);
+                            } else if !text.trim().is_empty() {
+                                groups.push(Group { msgs: vec![json!({"role": "assistant", "content": text.trim()})], masked: None, user: false });
+                                text.clear();
+                            }
+                            groups.push(Group { msgs: vec![json!({"role": "user", "content": t.trim()})], masked: None, user: true });
+                        }
                         _ => {}
                     }
                 }
@@ -2022,7 +2113,7 @@ fn history_blob(history: &[db::Message]) -> String {
     for m in history {
         for p in &m.parts {
             match p {
-                Part::Text { text } => s.push_str(text),
+                Part::Text { text } | Part::Said { text, .. } => s.push_str(text),
                 Part::Tool { input, output, .. } => {
                     s.push_str(input);
                     if let Some(o) = output {
@@ -2807,7 +2898,18 @@ impl Tools {
             r.abort();
         }
         let output = crate::secrets::mask(String::from_utf8_lossy(&buf).trim_end()).into_owned();
-        let output = cap_output(&output);
+        let output = if output.len() > chats::MAX_TOOL_OUTPUT {
+            let dir = crate::agents::skills::project_dir(&self.project);
+            let kept = dir.parent().and_then(|d| crate::agents::after_edit::keep_output(d, Path::new(&self.project.path), &output));
+            // Room for the note, so the result is not cut a second time.
+            let short = chats::cap_to(&output, chats::MAX_TOOL_OUTPUT - 1_000);
+            match kept {
+                Some(p) => format!("{short}\n[The full output is in {p}: search it with search_files or read parts with read_file.]"),
+                None => short,
+            }
+        } else {
+            output
+        };
         let body = if output.is_empty() { "(no output)".to_string() } else { output };
         let body = match (&end, crate::shell::hint(plan.shell, &body)) {
             (End::Exited(c), Some(h)) if *c != Some(0) => format!("{body}\n[hint: {h}]"),
@@ -3301,16 +3403,24 @@ impl Fs {
         }
         let end = (offset - 1 + limit).min(total);
         let mut out = String::new();
+        let mut last = end;
         for (i, line) in all[offset - 1..end].iter().enumerate() {
             let line = if line.chars().count() > 2000 {
                 format!("{}… [line truncated]", line.chars().take(2000).collect::<String>())
             } else {
                 line.to_string()
             };
+            // Stop at a whole line, before the result would be cut in its middle.
+            if i > 0 && out.len() + line.len() > chats::MAX_TOOL_OUTPUT - 500 {
+                last = offset + i - 1;
+                break;
+            }
             out.push_str(&format!("{:>6}\t{}\n", offset + i, line));
         }
-        if offset > 1 || end < total {
-            out.push_str(&format!("[lines {offset}-{end} of {total}; use offset/limit to read more]"));
+        if last < total {
+            out.push_str(&format!("[lines {offset}-{last} of {total}; continue with offset {}]", last + 1));
+        } else if offset > 1 {
+            out.push_str(&format!("[lines {offset}-{last} of {total}; end of the file]"));
         }
         Ok(out)
     }
@@ -3920,6 +4030,17 @@ mod tests {
         assert!(!finalize_notice_reply(&mut parts, "Run run_a finished: loss 0.16."));
         let mut parts = vec![tool("c1", "run_status", "{}", "x", "done"), text("NOTHING_NEW.")];
         assert!(!finalize_notice_reply(&mut parts, "NOTHING_NEW."));
+    }
+
+    #[test]
+    fn what_the_user_wrote_mid_turn_is_replayed_in_place() {
+        let said = Part::Said { id: "s1".into(), text: "use lr 1e-4".into() };
+        let h = vec![mk("user", vec![text("train it")]), mk("assistant", vec![text("Starting."), tool("c1", "run_shell", "{}", "ok", "done"), said, text("Done with 1e-4.")])];
+        let m = history_messages(&h, BIG);
+        let roles: Vec<&str> = m.iter().map(|x| x["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant"]);
+        assert_eq!(m[3]["content"], "use lr 1e-4");
+        assert_eq!(m[4]["content"], "Done with 1e-4.");
     }
 
     #[test]

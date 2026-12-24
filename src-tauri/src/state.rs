@@ -11,6 +11,8 @@ pub struct TurnHandle {
     pub turn_id: String,
     pub cancel: CancellationToken,
     pub approvals: HashMap<String, oneshot::Sender<bool>>,
+    /// What the user wrote while the agent works: (id, text), read before its next step.
+    pub inbox: Vec<(String, String)>,
 }
 
 pub struct AppState {

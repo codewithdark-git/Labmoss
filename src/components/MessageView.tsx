@@ -25,6 +25,7 @@ import {
 } from "./ui";
 import FailureDetails from "./FailureDetails";
 import { RunCard } from "./RunProgress";
+import UndoEdits from "./UndoEdits";
 import PlanChecklist, { type PlanItem } from "./PlanChecklist";
 import { EXPERIMENT_STATUS } from "../lib/labels";
 import { normalizePermission } from "./PermissionPicker";
@@ -711,6 +712,9 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
   const end = list[list.length - 1];
   const answer = end?.type === "text" ? end.text : "";
   const span = live ? null : workSpan(message.parts, message.createdAt);
+  // Only the built-in agent's own edits are kept for undoing.
+  const undoable = message.parts.some((p) => p.type === "tool" && p.status === "done" && (p.name === "edit_file" || p.name === "write_file"))
+    && !message.parts.some((p) => p.type === "text" && p.text.includes("_The user undid the file changes of this answer"));
   return (
     <div className="group/answer min-w-0 space-y-3">
       {list.map((s, i) => {
@@ -721,11 +725,12 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
           case "run": return <RunCard key={s.key} runId={s.runId} />;
           case "block":
             if (s.part.type === "error") return <ErrorNote key={s.key} error={s.part.text} />;
+            if (s.part.type === "said") return <UserBubble key={s.key} raw={s.part.text} />;
             if (s.part.type === "notice") return <NoticeCard key={s.key} part={s.part} at={message.createdAt} />;
             return s.part.type === "tool" ? <PlanProposalCard key={s.key} part={s.part} chatId={chatId} latest={!!last && !live} /> : null;
         }
       })}
-      {!live && (answer || span != null) && (
+      {!live && (answer || span != null || undoable) && (
         <div className="-ml-1 !mt-1.5 flex h-6 items-center gap-1.5 text-xs text-fg-subtle">
           {span != null && span >= 1000 && <span className="tabular pl-1">Worked for {formatClock(span)}</span>}
           {answer && (
@@ -733,6 +738,28 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
               <CopyButton label="Copy answer" text={() => answer} className="text-fg-subtle" />
             </span>
           )}
+          {undoable && <UndoEdits chatId={chatId} messageId={message.id} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** What the user wrote, with its attachments and mentions as chips. */
+function UserBubble({ raw }: { raw: string }) {
+  const { text: body, paths } = splitAttachments(raw);
+  const { text, mentions } = splitMentions(body);
+  return (
+    <div className="flex animate-lf-rise flex-col items-end gap-1.5">
+      {(paths.length > 0 || mentions.length > 0) && (
+        <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
+          {mentions.map((m) => <MentionChip key={`${m.kind}:${m.name}`} m={m} />)}
+          {paths.map((p) => <AttachmentChip key={p} path={p} />)}
+        </div>
+      )}
+      {text.trim() && (
+        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl bg-surface-2 px-4 py-2.5 text-[14px] leading-relaxed text-fg">
+          {text}
         </div>
       )}
     </div>
@@ -744,23 +771,7 @@ function MessageViewImpl({
 }: { message: Message; chatId: string; live?: boolean; noticeRunIds?: string[]; last?: boolean }) {
   if (message.hidden) return <NoticeMessage message={message} />;
   if (message.role === "user") {
-    const { text: body, paths } = splitAttachments(message.parts.map((p) => ("text" in p ? p.text : "")).join("\n"));
-    const { text, mentions } = splitMentions(body);
-    return (
-      <div className="flex animate-lf-rise flex-col items-end gap-1.5">
-        {(paths.length > 0 || mentions.length > 0) && (
-          <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
-            {mentions.map((m) => <MentionChip key={`${m.kind}:${m.name}`} m={m} />)}
-            {paths.map((p) => <AttachmentChip key={p} path={p} />)}
-          </div>
-        )}
-        {text.trim() && (
-          <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl bg-surface-2 px-4 py-2.5 text-[14px] leading-relaxed text-fg">
-            {text}
-          </div>
-        )}
-      </div>
-    );
+    return <UserBubble raw={message.parts.map((p) => ("text" in p ? p.text : "")).join("\n")} />;
   }
   if (!live && isNothingNew(message)) {
     return (

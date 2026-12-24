@@ -100,14 +100,17 @@ function StatusLine({ status }: { status?: ChatStatus }) {
 
 export default function Composer({
   chat, project, providers, defaultProviderId, providersLoading, running, status, pending, draft, setDraft,
-  onSend, onStop, onChatChange, onError, centered = false,
+  onSend, onStop, onChatChange, onError, unread = [], centered = false,
 }: {
   chat: Chat; project: Project | null; providers: Provider[];
   /** The app-wide default provider (setting "builtin.providerId"), used when the chat names none. */
   defaultProviderId?: string | null; providersLoading?: boolean;
   running: boolean; status?: ChatStatus; pending: ToolPart[];
   draft: string; setDraft: (s: string) => void;
+  /** While the agent works, this leaves the message for its next step. */
   onSend: (text: string) => Promise<boolean>; onStop: () => void;
+  /** Messages the working agent has not read yet. */
+  unread?: { id: string; text: string }[];
   /** Called with the saved chat after the model or permission changed. */
   onChatChange: (c: Chat) => void;
   onError: (msg: string | null) => void;
@@ -129,7 +132,7 @@ export default function Composer({
   const [dragging, setDragging] = useState(false);
   const [picked, setPicked] = useState<Mention[]>([]);
   useEffect(() => { setAttachments([]); setPicked([]); }, [chat.id]);
-  const slash = useSlashMenu({ projectId: chat.projectId, draft, setDraft, box: ta, picked, setPicked, enabled: !running, agents: builtin });
+  const slash = useSlashMenu({ projectId: chat.projectId, draft, setDraft, box: ta, picked, setPicked, enabled: true, agents: builtin });
   const compose = (t: string) => withAttachments(withMentions(t, picked), attachments);
 
   const addPaths = async (paths: string[]) => {
@@ -206,7 +209,7 @@ export default function Composer({
 
   const send = async () => {
     const t = draft.trim() || (attachments.length ? "Please look at the attached files." : picked.length ? "Do what this is for in this project." : "");
-    if (!t || running || sending || attaching) return;
+    if (!t || sending || attaching) return;
     setSending(true);
     const ok = await onSend(compose(t));
     setSending(false);
@@ -273,7 +276,7 @@ export default function Composer({
   const busyState = !!status && status.state !== "idle";
   const canSend = (!!draft.trim() || attachments.length > 0 || picked.length > 0) && !attaching;
   const placeholder = approvalPending ? "Allow or deny the request above"
-    : running ? "The agent is working. Press Esc to stop."
+    : running ? (builtin ? "Write to the agent while it works" : "Write the next message; it is sent when the agent finishes")
       : planMode ? "Describe the goal. The agent explores and proposes a plan without changing anything."
         : centered ? `Ask about ${project?.name ?? "this project"}, or type / for skills and agents`
           : "Reply to the agent";
@@ -346,6 +349,16 @@ export default function Composer({
               {picked.map((m) => <MentionChip key={`${m.kind}:${m.name}`} m={m} onRemove={() => setPicked((p) => p.filter((x) => x !== m))} />)}
               {attachments.map((p) => <AttachmentChip key={p} path={p} onRemove={() => setAttachments((a) => a.filter((x) => x !== p))} />)}
             </div>
+          )}
+          {unread.length > 0 && (
+            <ul className="space-y-1 px-4 pt-3 text-xs text-fg-muted" aria-label="Not read yet">
+              {unread.map((u) => (
+                <li key={u.id} className="flex gap-2">
+                  <span className="min-w-0 flex-1 truncate" title={u.text}>{u.text}</span>
+                  <span className="shrink-0 text-fg-subtle">{builtin ? "Read at the next step" : "Sent when it finishes"}</span>
+                </li>
+              ))}
+            </ul>
           )}
           <textarea
             ref={ta}
@@ -428,6 +441,16 @@ export default function Composer({
               </Tooltip>
             )}
             <div className="min-w-2 flex-1" />
+            {running && canSend && (
+              <Tooltip content={builtin ? "The agent reads it before its next step" : "Sent when the agent finishes"} align="end">
+                <button
+                  type="button" onClick={send} disabled={sending} aria-label="Send to the working agent"
+                  className={`mr-1 inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-surface-3 text-fg hover:bg-surface-2 ${FOCUS_RING}`}
+                >
+                  {sending ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
+                </button>
+              </Tooltip>
+            )}
             {running ? (
               // While an approval waits, Allow is the one ink button; Stop goes quiet.
               <Tooltip content="Stop" shortcut={approvalPending ? undefined : "Esc"} align="end">

@@ -198,10 +198,33 @@ export default function ChatPage() {
     if (await useChats.getState().create(agent)) loadProviders();
   };
 
+  // Written while the agent works, until it has read them (they then show inside its answer).
+  const [waiting, setWaiting] = useState<Record<string, { id: string; text: string }[]>>({});
+  useEffect(() => {
+    const done = events.onChatDone(({ chatId: id }) => setWaiting((w) => ({ ...w, [id]: [] })));
+    const unsent = events.onUnsent(({ chatId: id, text }) => setDrafts((d) => ({ ...d, [id]: [text, d[id]].filter((t) => t?.trim()).join("\n\n") })));
+    return () => { for (const u of [done, unsent]) u.then((f) => f()).catch(() => { /* already gone */ }); };
+  }, []);
+  const heard = new Set(messages?.[messages.length - 1]?.parts.flatMap((p) => (p.type === "said" ? [p.id] : [])));
+  const unread = (chatId ? waiting[chatId] ?? [] : []).filter((w) => !heard.has(w.id));
+
   // The last message sent, so a failed turn can be retried without retyping it.
   const lastSent = useRef("");
   const send = async (text: string): Promise<boolean> => {
     if (!chatId) return false;
+    if (isRunning) {
+      try {
+        const id = await api.say(chatId, text);
+        if (id) {
+          setWaiting((w) => ({ ...w, [chatId]: [...(w[chatId] ?? []), { id, text }] }));
+          return true;
+        }
+        // It finished in this moment: send it as a normal message.
+      } catch (e) {
+        setActionError(`Could not send: ${errText(e)}`);
+        return false;
+      }
+    }
     lastSent.current = text;
     setTurnError(null);
     setActionError(null);
@@ -467,6 +490,7 @@ export default function ChatPage() {
           draft={draft}
           setDraft={setDraft}
           onSend={send}
+          unread={unread}
           onStop={stop}
           onChatChange={replaceChat}
           onError={setActionError}

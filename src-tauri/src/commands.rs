@@ -302,6 +302,15 @@ pub async fn send_message(app: AppHandle, state: State<'_, SharedState>, chat_id
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Tell the agent something while it works. Returns None when no turn is running any more.
+#[tauri::command]
+pub fn say(state: State<'_, SharedState>, chat_id: String, text: String) -> CmdResult<Option<String>> {
+    if text.trim().is_empty() {
+        return Err("Message is empty".into());
+    }
+    Ok(crate::chats::say(&state, &chat_id, text))
+}
+
 #[tauri::command]
 pub fn stop_turn(state: State<'_, SharedState>, chat_id: String) -> CmdResult<()> {
     crate::chats::stop_turn(&state, &chat_id);

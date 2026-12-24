@@ -35,7 +35,7 @@ export function segments(parts: Part[]): Segment[] {
       planShown = true;
       return;
     }
-    if (p.type === "error" || p.type === "notice" || (p.type === "tool" && p.name === "propose_plan" && p.status !== "error")) {
+    if (p.type === "error" || p.type === "notice" || p.type === "said" || (p.type === "tool" && p.name === "propose_plan" && p.status !== "error")) {
       out.push({ type: "block", key, part: p });
       return;
     }

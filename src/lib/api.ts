@@ -83,6 +83,8 @@ export type Part =
   | { type: "reasoning"; text: string }
   | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus; startedAt?: number | null; endedAt?: number | null }
   | { type: "error"; text: string }
+  /** Written by the user while the agent worked, where the agent read it. */
+  | { type: "said"; id: string; text: string }
   | { type: "notice"; runId?: string | null; kind: NoticeKind; title: string; detail: string };
 
 export type NoticeKind = "terminal" | "attention" | "recovered" | "shell_done";
@@ -217,6 +219,8 @@ export interface RunFailure {
   /** Failures of this kind in a row in the chat, this one included. */
   attempt: number;
 }
+
+export interface UndoFile { path: string; created: boolean; changedSince: boolean }
 
 /** A problem read from a run's numbers. "stop": going on wastes the time. */
 export interface Finding { level: "stop" | "warn" | "info"; kind: string; title: string; detail: string; hint: string }
@@ -367,6 +371,10 @@ export const api = {
   }) => invoke<Chat>("save_chat", { input }),
   deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
   getMessages: (chatId: string) => invoke<Message[]>("get_messages", { chatId }),
+  /** Tell the working agent something; null when it is not working any more. */
+  say: (chatId: string, text: string) => invoke<string | null>("say", { chatId, text }),
+  undoFiles: (messageId: string) => invoke<UndoFile[]>("undo_files", { messageId }),
+  undoAnswer: (chatId: string, messageId: string) => invoke<UndoFile[]>("undo_answer", { chatId, messageId }),
   sendMessage: (chatId: string, text: string) => invoke<string>("send_message", { chatId, text }),
   stopTurn: (chatId: string) => invoke<void>("stop_turn", { chatId }),
   approveTool: (chatId: string, callId: string, approved: boolean) =>
@@ -477,6 +485,8 @@ export const events = {
     listen<Message>("chat://update", (e) => cb(e.payload)),
   onChatDone: (cb: (d: { chatId: string; turnId: string; error?: string | null }) => void) =>
     listen<{ chatId: string; turnId: string; error?: string | null }>("chat://done", (e) => cb(e.payload)),
+  /** Written to a turn that ended before reading it. */
+  onUnsent: (cb: (e: { chatId: string; text: string }) => void) => listen<{ chatId: string; text: string }>("chat://unsent", (e) => cb(e.payload)),
   onRunChat: (cb: (e: { askId: string; text: string; status?: string | null }) => void) =>
     listen<{ askId: string; text: string; status?: string | null }>("runchat://delta", (e) => cb(e.payload)),
   onTransfer: (cb: (t: Transfer) => void) => listen<Transfer>("transfer://update", (e) => cb(e.payload)),

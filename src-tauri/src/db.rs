@@ -363,6 +363,8 @@ pub enum Part {
         ended_at: Option<i64>,
     },
     Error { text: String },
+    /// Something the user wrote while the agent was working, where the agent read it.
+    Said { id: String, text: String },
     /// A background event delivered to the agent (run finished, run needs attention, …).
     /// Rendered as a compact card; the agent sees the accompanying hidden text part.
     Notice {
