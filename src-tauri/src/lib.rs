@@ -2,19 +2,30 @@
 pub mod agents;
 pub mod auth_google;
 pub mod chats;
+pub mod checkpoint;
 pub mod commands;
 pub mod context_map;
+pub mod context_use;
+pub mod compare;
 pub mod compute;
 pub mod datasets;
 pub mod db;
 pub mod files;
+pub mod elevate;
 pub mod failure;
+pub mod git;
+pub mod health;
 pub mod hf;
 pub mod lifecycle;
 mod kaggle_auth;
 pub mod lit;
+pub mod memory;
 pub mod llm;
 pub mod llm_guard;
+pub mod llm_repair;
+pub mod model_check;
+pub mod resume;
+pub mod run_chat;
 pub mod outbox;
 pub mod papers;
 pub mod scholar;
@@ -27,6 +38,8 @@ pub mod shell;
 pub mod state;
 pub mod system;
 pub mod term;
+pub mod transfers;
+pub mod undo;
 pub mod vision;
 
 use std::sync::{Arc, Mutex};
@@ -37,6 +50,7 @@ use state::{AppState, SharedState};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    elevate::wait_for_old();
     tauri::Builder::default()
         // First: a second start only brings the running window forward.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -67,6 +81,7 @@ pub fn run() {
                 chat_status: Mutex::new(Default::default()),
             });
             app.manage(st.clone());
+            transfers::init(app.handle().clone());
             hf::keep_old_repos(&st);
             agents::skills::seed(&st);
             agents::skills::unique_names(&st);
@@ -88,6 +103,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            elevate::app_is_admin,
+            elevate::restart_as_admin,
             // core
             commands::get_settings,
             commands::set_setting,
@@ -104,6 +121,23 @@ pub fn run() {
             commands::running_turns,
             commands::list_notices,
             commands::chat_statuses,
+            context_use::chat_context,
+            checkpoint::chat_checkpoint,
+            agents::builtin::compact_chat,
+            memory::list_memory,
+            memory::save_memory,
+            memory::delete_memory,
+            git::git_info,
+            git::git_diff,
+            git::git_commit,
+            transfers::list_transfers,
+            resume::resume_source,
+            health::run_health,
+            undo::undo_files,
+            undo::undo_answer,
+            commands::say,
+            run_chat::ask_run,
+            run_chat::stop_ask,
             compute::quota::get_kaggle_quota,
             compute::quota::refresh_kaggle_quota,
             compute::telemetry::get_compute_status,
@@ -115,6 +149,7 @@ pub fn run() {
             commands::get_run,
             commands::get_run_log,
             commands::get_run_metrics,
+            resume::run_checkpoint,
             commands::cancel_run,
             commands::move_run,
             commands::abandon_run,
@@ -138,6 +173,7 @@ pub fn run() {
             llm::save_provider,
             llm::delete_provider,
             llm::test_provider,
+            model_check::check_models,
             // local agents
             agents::external::detect_agents,
             agents::external::save_agent_config,
@@ -169,7 +205,9 @@ pub fn run() {
             agents::skills::list_skills,
             agents::skills::read_skill,
             agents::skills::save_skill,
-            agents::skills::install_skill,
+            agents::library::browse_library,
+            agents::library::preview_library_item,
+            agents::library::install_library_item,
             agents::skills::delete_skill,
             agents::skills::set_skill_enabled,
             agents::skills::list_agent_defs,

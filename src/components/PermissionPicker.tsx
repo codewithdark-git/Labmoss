@@ -1,8 +1,8 @@
 // Permission picker for the composer toolbar (Plan / Manual / Auto / YOLO), plus the small Popover
 // primitive the composer, model picker and chat header menus share.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { TriangleAlert, Check, ChevronDown, ClipboardList, Shield, ShieldCheck, Zap } from "lucide-react";
-import { PERMISSION_INFO, type PermissionMode } from "../lib/api";
+import { api, errText, PERMISSION_INFO, type PermissionMode } from "../lib/api";
 import { Button, Tooltip, cn, FOCUS_RING } from "./ui";
 
 // ---------- popover ----------
@@ -31,6 +31,29 @@ export function Popover({
 }) {
   const wrap = useRef<HTMLDivElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  // Keep the panel inside whatever would cut it off (a scroll area, the window).
+  useLayoutEffect(() => {
+    const el = panel.current;
+    if (!open || !el) return;
+    const fit = () => {
+      el.style.translate = "";
+      let left = 0, right = window.innerWidth;
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        if (getComputedStyle(p).overflowX === "visible") continue;
+        const r = p.getBoundingClientRect();
+        left = Math.max(left, r.left); right = Math.min(right, r.right);
+      }
+      // offsetWidth, not the box on screen: the opening animation scales that.
+      const x = el.offsetParent!.getBoundingClientRect().left + el.offsetLeft;
+      const over = Math.max(0, x + el.offsetWidth - (right - 8));
+      const shift = Math.max(-over, left + 8 - x);
+      if (Math.abs(shift) >= 1 && (over > 0 || x < left + 8)) el.style.translate = `${shift}px`;
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [open]);
   const closeRef = useRef(onOpenChange);
   closeRef.current = onOpenChange;
 
@@ -79,6 +102,7 @@ export function Popover({
       </button>
       {open && (
         <div
+          ref={panel}
           role="menu"
           className={cn(
             "animate-lf-pop absolute z-40 rounded-xl bg-raised p-1 shadow-pop",
@@ -187,6 +211,30 @@ function ExternalMode({ value }: { value: string }) {
   );
 }
 
+/** Whether commands have administrator rights (shown in every mode), and in YOLO the way to give them. */
+function AdminRow({ yolo }: { yolo: boolean }) {
+  const [admin, setAdmin] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { api.isAdmin().then(setAdmin).catch(() => setAdmin(null)); }, []);
+  if (admin === null || (!admin && !yolo)) return null;
+  const restart = async () => {
+    setBusy(true); setError(null);
+    try { await api.restartAsAdmin(); } catch (e) { setError(errText(e)); } finally { setBusy(false); }
+  };
+  return (
+    <div className="mt-1 border-t border-border px-2 pb-1 pt-2 text-xs leading-snug text-fg-muted">
+      {admin ? `Labmoss runs as administrator, and so does every command of the agent. ${yolo ? "In YOLO none of them asks first." : "Outside YOLO each one on this PC asks first."}` : (
+        <>
+          <p>If Windows blocks a command (“Access is denied”), Labmoss can restart with administrator rights. Every command of the agent then has them too, until you close Labmoss.</p>
+          <Button size="sm" variant="ghost" className="mt-1.5" loading={busy} onClick={() => void restart()}>Restart as administrator</Button>
+          {error && <p role="alert" className="mt-1 text-bad">{error}</p>}
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function PermissionPicker({
   chatId, value, onChange, disabled, builtin = true, pendingCount = 0,
 }: {
@@ -265,6 +313,7 @@ export default function PermissionPicker({
               />
             );
           })}
+          <AdminRow yolo={mode === "yolo"} />
         </>
       )}
     </Popover>

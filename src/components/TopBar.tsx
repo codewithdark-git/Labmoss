@@ -1,5 +1,5 @@
 // Top bar of the main sheet: a breadcrumb on the left (project, or project / chat), the open chat's
-// actions menu and the Files / Terminal / Tasks panel toggles on the right.
+// actions menu and the Files / Terminal / Overview panel toggles on the right.
 import { useEffect, useState, type ReactNode } from "react";
 import { FolderCog, SquareTerminal } from "lucide-react";
 import { api, errText, isBuiltinAgent, type Chat, type ExternalAgentId } from "../lib/api";

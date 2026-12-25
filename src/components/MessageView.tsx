@@ -17,7 +17,7 @@ import { AttachmentChip, splitAttachments } from "./Composer";
 import { MentionChip } from "./SlashMenu";
 import { splitMentions } from "../lib/mentions";
 import { isNothingNew } from "../lib/notify";
-import { failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
+import { editPairs, failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
 import { Dots } from "./StatusBadge";
 import { backendLabel } from "../lib/labels";
 import {
@@ -25,6 +25,7 @@ import {
 } from "./ui";
 import FailureDetails from "./FailureDetails";
 import { RunCard } from "./RunProgress";
+import UndoEdits from "./UndoEdits";
 import PlanChecklist, { type PlanItem } from "./PlanChecklist";
 import { EXPERIMENT_STATUS } from "../lib/labels";
 import { normalizePermission } from "./PermissionPicker";
@@ -153,7 +154,7 @@ function toolIcon(name: string) {
   if (n === "hub_push") return UploadCloud;
   if (n === "set_research_goal") return Target;
   if (n === "record_experiment" || n === "research_state") return FlaskConical;
-  if (n === "add_lesson") return Lightbulb;
+  if (n === "add_lesson" || n === "remember" || n === "forget") return Lightbulb;
   if (n === "restore_code") return History;
   if (/shell|bash|exec|command|terminal|powershell/.test(n)) return SquareTerminal;
   if (/write|edit|patch|apply|create|multiedit/.test(n)) return FilePen;
@@ -191,6 +192,7 @@ function describeTool(name: string, input: string, running: boolean): [string, s
       return [ing("Launching a run", "Launched a run") + (where ? ` on ${where}` : ""), str("note") || str("command")];
     }
     case "run_status": return ["Checked run", str("run_id") || "latest runs"];
+    case "compare_runs": return [ing("Comparing runs", "Compared runs"), Array.isArray(o.run_ids) ? `${o.run_ids.length} runs` : "latest finished runs"];
     case "wait_for_run": return ["Waiting for run", str("run_id")];
     case "update_plan": return ["Updated the plan", ""];
     case "delegate": return [`${(str("agent") || "sub-agent").replace(/^./, (c) => c.toUpperCase())} sub-agent`, oneLine(str("task"), 90)];
@@ -205,6 +207,8 @@ function describeTool(name: string, input: string, running: boolean): [string, s
     case "record_experiment": return ["Recorded experiment", oneLine(str("hypothesis"), 90)];
     case "research_state": return ["Reviewed research memory", ""];
     case "add_lesson": return ["Saved a lesson", oneLine(str("text"), 90)];
+    case "remember": return [ing("Remembering", "Remembered"), oneLine(str("text"), 90)];
+    case "forget": return [ing("Forgetting", "Forgot a memory"), ""];
     case "restore_code": return [ing("Restoring code from", "Restored code from"), str("run_id")];
     default: return [name, summarize(input)];
   }
@@ -296,11 +300,14 @@ function stepInfo(part: ToolPart): StepInfo {
   }
   if (isEdit(n)) {
     const path = str("path", "file_path", "filePath");
-    const oldT = str("old_text", "old_string");
-    const newT = str("new_text", "new_string", "content");
-    const removed = linesOf(oldT), added = linesOf(newT);
-    const diff: DiffLine[] = [...removed.map((t) => ({ sign: "-" as const, text: t })), ...added.map((t) => ({ sign: "+" as const, text: t }))];
-    return { kind: "edit", path, detail: path, added: added.length, removed: removed.length, diff };
+    const pairs = editPairs(o);
+    if (!pairs.length) pairs.push({ old: "", new: str("content") });
+    const diff: DiffLine[] = pairs.flatMap((p) => [
+      ...linesOf(p.old).map((t) => ({ sign: "-" as const, text: t })),
+      ...linesOf(p.new).map((t) => ({ sign: "+" as const, text: t })),
+    ]);
+    const added = diff.filter((l) => l.sign === "+").length;
+    return { kind: "edit", path, detail: path, added, removed: diff.length - added, diff };
   }
   if (isRead(n)) {
     const path = str("path", "file_path", "filePath");
@@ -708,6 +715,9 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
   const end = list[list.length - 1];
   const answer = end?.type === "text" ? end.text : "";
   const span = live ? null : workSpan(message.parts, message.createdAt);
+  // Only the built-in agent's own edits are kept for undoing.
+  const undoable = message.parts.some((p) => p.type === "tool" && p.status === "done" && (p.name === "edit_file" || p.name === "write_file"))
+    && !message.parts.some((p) => p.type === "text" && p.text.includes("_The user undid the file changes of this answer"));
   return (
     <div className="group/answer min-w-0 space-y-3">
       {list.map((s, i) => {
@@ -718,11 +728,12 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
           case "run": return <RunCard key={s.key} runId={s.runId} />;
           case "block":
             if (s.part.type === "error") return <ErrorNote key={s.key} error={s.part.text} />;
+            if (s.part.type === "said") return <UserBubble key={s.key} raw={s.part.text} />;
             if (s.part.type === "notice") return <NoticeCard key={s.key} part={s.part} at={message.createdAt} />;
             return s.part.type === "tool" ? <PlanProposalCard key={s.key} part={s.part} chatId={chatId} latest={!!last && !live} /> : null;
         }
       })}
-      {!live && (answer || span != null) && (
+      {!live && (answer || span != null || undoable) && (
         <div className="-ml-1 !mt-1.5 flex h-6 items-center gap-1.5 text-xs text-fg-subtle">
           {span != null && span >= 1000 && <span className="tabular pl-1">Worked for {formatClock(span)}</span>}
           {answer && (
@@ -730,6 +741,28 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
               <CopyButton label="Copy answer" text={() => answer} className="text-fg-subtle" />
             </span>
           )}
+          {undoable && <UndoEdits chatId={chatId} messageId={message.id} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** What the user wrote, with its attachments and mentions as chips. */
+function UserBubble({ raw }: { raw: string }) {
+  const { text: body, paths } = splitAttachments(raw);
+  const { text, mentions } = splitMentions(body);
+  return (
+    <div className="flex animate-lf-rise flex-col items-end gap-1.5">
+      {(paths.length > 0 || mentions.length > 0) && (
+        <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
+          {mentions.map((m) => <MentionChip key={`${m.kind}:${m.name}`} m={m} />)}
+          {paths.map((p) => <AttachmentChip key={p} path={p} />)}
+        </div>
+      )}
+      {text.trim() && (
+        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl bg-surface-2 px-4 py-2.5 text-[14px] leading-relaxed text-fg">
+          {text}
         </div>
       )}
     </div>
@@ -741,23 +774,7 @@ function MessageViewImpl({
 }: { message: Message; chatId: string; live?: boolean; noticeRunIds?: string[]; last?: boolean }) {
   if (message.hidden) return <NoticeMessage message={message} />;
   if (message.role === "user") {
-    const { text: body, paths } = splitAttachments(message.parts.map((p) => ("text" in p ? p.text : "")).join("\n"));
-    const { text, mentions } = splitMentions(body);
-    return (
-      <div className="flex animate-lf-rise flex-col items-end gap-1.5">
-        {(paths.length > 0 || mentions.length > 0) && (
-          <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
-            {mentions.map((m) => <MentionChip key={`${m.kind}:${m.name}`} m={m} />)}
-            {paths.map((p) => <AttachmentChip key={p} path={p} />)}
-          </div>
-        )}
-        {text.trim() && (
-          <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl bg-surface-2 px-4 py-2.5 text-[14px] leading-relaxed text-fg">
-            {text}
-          </div>
-        )}
-      </div>
-    );
+    return <UserBubble raw={message.parts.map((p) => ("text" in p ? p.text : "")).join("\n")} />;
   }
   if (!live && isNothingNew(message)) {
     return (

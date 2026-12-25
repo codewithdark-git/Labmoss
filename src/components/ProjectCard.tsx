@@ -1,4 +1,6 @@
 // One project on the home screen, as a list row.
+import type { CSSProperties } from "react";
+import { projectColor } from "../lib/theme";
 import type { Project, ProjectUsage, Run } from "../lib/api";
 import {
   COMPUTE_HINT, fmtMetric, headlineMetric, isTerminalRun, projectCompute, runName, RUN_STATUS_TEXT,
@@ -92,9 +94,12 @@ export default function ProjectCard({
       type="button"
       onClick={onOpen}
       title={tip}
-      className="lf-row grid min-h-11 w-full grid-cols-[minmax(0,1fr)_minmax(0,200px)_2.5rem] items-center gap-4 rounded-lg px-3 py-1.5 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
+      className="lf-row grid min-h-11 w-full grid-cols-[2rem_minmax(0,1fr)_minmax(0,200px)_2.5rem] items-center gap-4 rounded-lg px-3 py-1.5 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
     >
       {/* No aria-label: the row's own text (name, state, report dot, time) names the button. */}
+      <span aria-hidden className="lf-tile flex size-8 items-center justify-center rounded-lg font-display text-[13px] font-semibold" style={{ "--tile": projectColor(project.id) } as CSSProperties}>
+        {(project.name.trim().charAt(0) || "P").toUpperCase()}
+      </span>
       <span className="min-w-0">
         <span className="flex items-center gap-2">
           <span className="truncate text-[13px] font-medium leading-5 text-fg" title={project.name}>{project.name}</span>

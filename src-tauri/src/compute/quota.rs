@@ -384,6 +384,10 @@ struct RunSpan {
 fn estimate_used_s(spans: &[RunSpan], week_start: i64, now: i64) -> f64 {
     let mut ms: i64 = 0;
     for s in spans.iter().filter(|s| s.pushed) {
+        // A run that ended without ever starting (stopped in Kaggle's queue) used no GPU time.
+        if s.started_at.is_none() && s.ended_at.is_some() {
+            continue;
+        }
         let a = s.started_at.unwrap_or(s.created_at).max(week_start);
         let b = s.ended_at.unwrap_or(now).min(now);
         if b > a {

@@ -1,55 +1,33 @@
-// Tasks tab of the right panel. Shows the open chat's plan and sub-agents, then only the compute
-// in use: active runs with live clocks and a tiny meter each, this PC's meters only while a local
-// run is active, the Kaggle GPU quota only when a Kaggle GPU is actually used, and recent notices.
+// The Overview panel. Project first (environment, improvement, context, changes), then the work under
+// way: the agent and its sub-agents, runs, downloads and other chats, then the compute in use.
 // The dashboard already shows the quota and notices, so they are left out there.
 import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
-import { useId, useMemo, type ReactNode } from "react";
-import { FlaskConical, GraduationCap } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { ChevronRight, FlaskConical, GraduationCap, Square } from "lucide-react";
 import StatusBadge from "./StatusBadge";
 import { RunProgressLine, useRunProgress } from "./RunProgress";
-import type { GpuSample, Run, RunStatus } from "../lib/api";
+import { api, errText, type GpuSample, type Run, type RunStatus } from "../lib/api";
 import {
   acceleratorLabel, collapseSamples, noticeSummary, openChatAnywhere, openRunAnywhere, refreshOverview, runCompute, runName,
   RUN_STATUS_TEXT, useKaggleUse, useLive, useRunSamples,
 } from "../lib/status";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
+import { shortTime } from "../lib/projectState";
+import { FinishedRow, ProjectSections } from "./Overview";
+import { LeadDot, LINE, ROW, Section } from "./PanelRow";
 import { KaggleQuotaBar, useQuotaRefresh } from "./GpuActivity";
 import { ResourcesPanel } from "../pages/Runs";
 import { BACKEND_LABEL } from "../lib/labels";
-import { Dot, ErrorNote, Meter, RelTime, SectionHeader, Skeleton, Sparkline, formatClock, formatMb, useNow, cn, type StatusTone, FOCUS_RING } from "./ui";
+import { Button, ErrorNote, IconButton, InlineConfirm, Meter, RelTime, Skeleton, Sparkline, formatClock, formatMb, useNow, cn, type StatusTone, REVEAL } from "./ui";
 import PlanChecklist from "./PlanChecklist";
+import { TransferRow, useTransfers } from "./Transfers";
 import { formatPct } from "./ResourceChart";
-
-/** A group in the Tasks panel: the shared section label (with an optional count), then rows. */
-function Section({ title, count, actions, children }: { title: string; count?: number; actions?: ReactNode; children: ReactNode }) {
-  const id = useId();
-  return (
-    <section className="px-2 pt-4 first:pt-0" aria-labelledby={id}>
-      <SectionHeader
-        id={id}
-        title={<>{title}{!!count && <span className="tabular font-normal"><span className="sr-only">, </span>{count}</span>}</>}
-        actions={actions}
-        className="mb-0 min-h-7 px-2"
-      />
-      {children}
-    </section>
-  );
-}
-
-/** Lead dot of a two-line row, centred on the first (20px) line; 12px wide like StatusBadge's icon. */
-function LeadDot({ tone, pulse }: { tone: StatusTone; pulse?: boolean }) {
-  return <span className="flex h-5 w-3 shrink-0 items-center justify-center"><Dot tone={tone} pulse={pulse} /></span>;
-}
 
 const RUN_TONE: Record<RunStatus, StatusTone> = {
   submitting: "neutral", queued: "neutral", running: "live", waiting_user: "warn",
   succeeded: "good", failed: "bad", cancelled: "neutral", lost: "bad",
 };
-
-const ROW = `lf-row flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-surface-2 ${FOCUS_RING}`;
-/** First line of a row: 13px title, meta on the right. */
-const LINE = "flex h-5 items-center gap-2";
 
 // ---------- active runs ----------
 
@@ -83,14 +61,31 @@ function RunRow({ run, now }: { run: Run; now: number }) {
   const queued = kt?.waiting && kt.queueMs != null ? ` ${shortDuration(kt.queueMs)}` : "";
   const progress = useRunProgress(run);
   const flaky = kt && kt.failures > 0 ? ` · ${kt.failures} failed check${kt.failures === 1 ? "" : "s"}` : "";
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const stopBtn = useRef<HTMLButtonElement>(null);
+  const stop = async () => {
+    setBusy(true);
+    try { await api.cancelRun(run.id); setAsking(false); } catch (e) { setError(errText(e)); } finally { setBusy(false); }
+  };
+  if (asking) {
+    return (
+      <li className="px-2 py-1.5">
+        <InlineConfirm question={`Stop ${runName(run)}?`} consequence="Its results so far are kept." verb="Stop" busy={busy} onConfirm={() => void stop()} onCancel={() => setAsking(false)} returnFocus={() => stopBtn.current} />
+        <ErrorNote error={error} />
+      </li>
+    );
+  }
   return (
-    <li>
+    <li className="group relative">
+      <IconButton ref={stopBtn} size="sm" label="Stop this run" tipAlign="end" className={cn("absolute right-1 top-1 z-[1] bg-surface-2", REVEAL)} onClick={() => { setError(null); setAsking(true); }}><Square /></IconButton>
       <button type="button" onClick={() => openRunAnywhere(run)} className={ROW} title={`${status}: ${run.command}`}>
         <LeadDot tone={RUN_TONE[run.status] ?? "neutral"} pulse={run.status === "running"} />
         <span className="min-w-0 flex-1">
           <span className={LINE}>
             <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{runName(run)}</span>
-            <span className="tabular shrink-0 text-[11px] text-fg-subtle" title="Elapsed"><span className="sr-only">Elapsed </span>{formatClock(now - started)}</span>
+            <span className="tabular shrink-0 text-[11px] text-fg-subtle transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" title="Elapsed"><span className="sr-only">Elapsed </span>{formatClock(now - started)}</span>
           </span>
           <span className={cn("block truncate text-xs", run.status === "waiting_user" ? "text-warn" : "text-fg-subtle")}>{status}{queued} · {where}{flaky}</span>
           {progress?.reason && <span className="block truncate text-[11px] text-fg-subtle" title={progress.reason}>{progress.reason}</span>}
@@ -173,7 +168,9 @@ function NoticesSection() {
   const items = useLive((s) => s.notices);
   const error = useLive((s) => s.noticesError);
   const now = useNow(true, 60_000);
-  const list = (items ?? []).slice(0, 12);
+  // One line per run: its newest notice.
+  const seen = new Set<string>();
+  const list = (items ?? []).filter((n) => !n.runId || (!seen.has(n.runId) && !!seen.add(n.runId))).slice(0, 12);
   return (
     <Section title="Recent notices">
       {error && <div className="px-2"><ErrorNote error={error} /></div>}
@@ -232,11 +229,13 @@ function AgentsSection() {
   const byChat = useLive((s) => s.byChat);
   const chats = useLive((s) => s.chats);
   const projects = useApp((s) => s.projects);
+  // The chat on screen shows its own state.
+  const open = useApp((s) => (s.view === "chat" ? s.chatId : null));
   const items = useMemo(
     () => Object.values(byChat)
-      .filter((st) => st.state !== "idle" && st.state !== "error" && chats[st.chatId])
+      .filter((st) => st.state !== "idle" && st.state !== "error" && chats[st.chatId] && st.chatId !== open)
       .sort((a, b) => (a.state === "waiting_approval" ? -1 : b.state === "waiting_approval" ? 1 : b.updatedAt - a.updatedAt)),
-    [byChat, chats],
+    [byChat, chats, open],
   );
   const paused = items.filter((st) => st.state === "paused");
   const working = items.filter((st) => st.state !== "paused");
@@ -266,40 +265,64 @@ function AgentsSection() {
       </ul>
     </Section>
   );
-  return <>{list("Agents at work", working)}{list("Paused chats", paused)}</>;
+  return <>{list("Other agents at work", working)}{list("Paused chats", paused)}</>;
 }
 
-/** The agent's plan and sub-agents in the open chat. */
+/** The agent of the open chat: what it is doing, its plan and its sub-agents. */
 function OpenChatSection() {
   const work = useChats((s) => s.work);
   const view = useApp((s) => s.view);
-  if (!work || view !== "chat" || (!work.plan.length && !work.subAgents.length)) return null;
+  const status = useLive((s) => (work ? s.byChat[work.chatId] : undefined));
+  const now = useNow(!!work?.live);
+  const [all, setAll] = useState(false);
+  if (!work || view !== "chat" || (!work.plan.length && !work.subAgents.length && !work.live)) return null;
+  const agents = all ? work.subAgents : work.subAgents.slice(0, 4);
   return (
     <Section title="This chat">
-      <div className="space-y-2">
-        {work.plan.length > 0 && <PlanChecklist items={work.plan} container="bare" className="px-2" />}
-        {work.subAgents.length > 0 && (
-          <ul className="space-y-px">
-            {work.subAgents.map((a) => (
-              <li key={a.id} className="flex items-start gap-2 rounded-lg px-2 py-1.5">
-                <LeadDot tone={a.running ? "live" : "neutral"} pulse={a.running} />
+      {work.live && (
+        <div className="flex items-center gap-2 px-2 py-1.5 text-[13px]">
+          <LeadDot tone="live" pulse /><span className="min-w-0 flex-1 truncate text-fg">{status?.message || "Thinking"}</span>
+        </div>
+      )}
+      {work.plan.length > 0 && <PlanChecklist items={work.plan} container="bare" className="px-2 pb-1" />}
+      <ul className="space-y-px">
+        {agents.map((a) => {
+          const took = a.startedAt ? (a.endedAt ?? (a.running ? now : a.startedAt)) - a.startedAt : 0;
+          const last = a.running ? a.output.trim().split("\n").pop() : "";
+          return (
+            <li key={a.id}>
+              <button type="button" className={ROW} title={a.task} onClick={() => useApp.getState().openPage({ kind: "agent", id: a.id })}>
+                <LeadDot tone={a.running ? "live" : a.failed ? "bad" : "good"} pulse={a.running} />
                 <span className="min-w-0 flex-1">
                   <span className={LINE}>
                     <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{a.agent.charAt(0).toUpperCase() + a.agent.slice(1)}</span>
-                    <span className="shrink-0 text-xs text-fg-subtle">{a.running ? "Working" : "Done"}</span>
+                    <span className="tabular shrink-0 text-[11px] text-fg-subtle">{took >= 1000 ? shortTime(took) : a.running ? "Starting" : a.failed ? "Failed" : "Done"}</span>
+                    <ChevronRight aria-hidden className="size-3.5 shrink-0 text-fg-subtle" />
                   </span>
-                  <span className="line-clamp-2 block text-xs text-fg-muted">{a.task}</span>
+                  <span className="block truncate text-xs text-fg-subtle">{last || a.task}</span>
                 </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {work.subAgents.length > 4 && <Button size="sm" variant="ghost" onClick={() => setAll((v) => !v)}>{all ? "Show fewer" : `Show ${work.subAgents.length - 4} more`}</Button>}
     </Section>
   );
 }
 
-/** Tasks tab of the right panel: the open chat's plan, runs, agents, this PC, quota and notices. */
+/** Downloads and uploads under way, whatever started them. */
+function TransfersSection() {
+  const items = useTransfers();
+  if (!items.length) return null;
+  return (
+    <Section title="Downloads and uploads" count={items.filter((t) => t.state === "active").length}>
+      <div className="space-y-3 px-2 pt-1">{items.map((t) => <TransferRow key={t.id} t={t} />)}</div>
+    </Section>
+  );
+}
+
+/** The Overview panel's first page. */
 export function TasksBody() {
   const runsMap = useLive((s) => s.runs);
   const runs = useMemo(() => Object.values(runsMap).sort((a, b) => b.createdAt - a.createdAt), [runsMap]);
@@ -307,21 +330,29 @@ export function TasksBody() {
   const localRuns = runs.filter((r) => r.backend === "local");
   const onDashboard = useApp((s) => s.view === "dashboard");
   const railRun = useApp((s) => (s.view === "runs" ? s.railRun : null));
+  // The open run has its own section above: do not list it twice.
+  const project = useApp((s) => (s.projectOpen ? s.projects.find((p) => p.id === s.projectId) ?? null : null));
+  const others = railRun ? runs.filter((r) => r.id !== railRun.id) : runs;
   return (
     <div className="min-h-0 flex-1 animate-lf-fade overflow-y-auto overflow-x-hidden pb-6">
+      {project && <ProjectSections key={project.id} project={project} />}
       <OpenChatSection />
       {railRun && railRun.backend !== "colab" && <RunResourcesSection run={railRun} now={now} />}
-      <Section title="Active runs" count={runs.length}>
-        {runs.length === 0 ? (
-          <p className="px-2 py-1 text-xs text-fg-subtle">No active runs.</p>
-        ) : (
-          <ul className="space-y-px">{runs.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
-        )}
-      </Section>
+      {(others.length > 0 || !railRun) && (
+        <Section title={railRun ? "Other runs" : "Runs"} count={others.length}>
+          {others.length === 0 ? (
+            <p className="px-2 py-1 text-xs text-fg-subtle">Nothing is running.</p>
+          ) : (
+            <ul className="space-y-px">{others.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
+          )}
+          {project && <FinishedRow key={project.id} projectId={project.id} />}
+        </Section>
+      )}
+      <TransfersSection />
       <AgentsSection />
       {localRuns.length > 0 && <ThisPcSection useGpu={localRuns.some((r) => r.gpu)} />}
       {!onDashboard && <QuotaSection />}
-      {!onDashboard && <NoticesSection />}
+      {!onDashboard && !project && <NoticesSection />}
     </div>
   );
 }

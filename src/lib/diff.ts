@@ -1,5 +1,5 @@
 // Line diff for the file viewer: what changed in a file since it was opened.
-export interface DiffRow { kind: "same" | "add" | "del"; text: string; /** Line number in the new text (old text for removed lines). */ n: number }
+export interface DiffRow { kind: "same" | "add" | "del" | "gap"; text: string; /** Line number in the new text (old text for removed lines). */ n: number }
 
 /** Beyond this many cell comparisons the changed middle is shown as one block. */
 const MAX_CELLS = 4_000_000;
@@ -38,5 +38,28 @@ export function diffLines(before: string, after: string): DiffRow[] {
     }
   }
   for (let j = bEnd; j < b.length; j++) same(j);
+  return out;
+}
+
+/** The rows of a unified diff (`git diff`); a "gap" stands for the unchanged lines between two hunks. */
+export function parseUnified(diff: string): DiffRow[] {
+  const out: DiffRow[] = [];
+  let a = 0, b = 0, inHunk = false;
+  const lines = diff.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  for (const raw of lines) {
+    const l = raw.replace(/\r$/, "");
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(l);
+    if (h) {
+      a = Number(h[1]);
+      b = Number(h[2]);
+      if (inHunk || b > 1) out.push({ kind: "gap", text: h[3].trim(), n: b });
+      inHunk = true;
+    } else if (!inHunk || l.startsWith("\\")) continue;
+    else if (l[0] === "+") out.push({ kind: "add", text: l.slice(1), n: b++ });
+    else if (l[0] === "-") out.push({ kind: "del", text: l.slice(1), n: a++ });
+    else if (l[0] === "…") out.push({ kind: "gap", text: l, n: b });
+    else { out.push({ kind: "same", text: l.slice(1), n: b++ }); a++; }
+  }
   return out;
 }

@@ -659,7 +659,7 @@ async fn hf_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions<'_>
     check_size(total, dir, o.allow_large)?;
     let token = hf::token();
     let done = Arc::new(AtomicU64::new(0));
-    let meter = Meter::new(total);
+    let meter = Meter::new(&r.id, "Hugging Face", total);
     let count = files.len() as u64;
     let client = st.http.clone();
     let mut jobs = Vec::new();
@@ -683,6 +683,7 @@ async fn hf_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions<'_>
             _ = tick.tick() => progress(meter.line(done.load(Ordering::Relaxed))),
         }
     }
+    meter.transfer.finish();
     Ok(Marker { revision: info.sha, files: count, bytes: total, license: info.license, include: o.include.clone(), ..Default::default() })
 }
 
@@ -694,14 +695,18 @@ struct Meter {
     started: Instant,
     /// Bytes already there when the download (re)started.
     base: AtomicU64,
+    /// The same numbers for the panel.
+    transfer: crate::transfers::Transfer,
 }
 
 impl Meter {
-    fn new(total: u64) -> Self {
-        Self { total, started: Instant::now(), base: AtomicU64::new(u64::MAX) }
+    fn new(what: &str, place: &str, total: u64) -> Self {
+        let transfer = crate::transfers::Transfer::start("download", what, place, None, Some(total));
+        Self { total, started: Instant::now(), base: AtomicU64::new(u64::MAX), transfer }
     }
 
     fn line(&self, done: u64) -> String {
+        self.transfer.at(done);
         let _ = self.base.compare_exchange(u64::MAX, done, Ordering::Relaxed, Ordering::Relaxed);
         let secs = self.started.elapsed().as_secs_f64().max(0.1);
         let speed = done.saturating_sub(self.base.load(Ordering::Relaxed)) as f64 / secs;
@@ -917,7 +922,7 @@ async fn url_get(r: &DatasetRef, dir: &Path, o: &GetOptions<'_>, progress: &(dyn
     check_size(size.unwrap_or(0), dir, o.allow_large)?;
     let dest = safe_join(dir, &name)?;
     let done = AtomicU64::new(0);
-    let meter = Meter::new(size.unwrap_or(0));
+    let meter = Meter::new(&name, url.host_str().unwrap_or("the web"), size.unwrap_or(0));
     {
         let job = fetch(&client, url.as_str(), None, &dest, size, None, &done);
         tokio::pin!(job);
@@ -938,8 +943,10 @@ async fn url_get(r: &DatasetRef, dir: &Path, o: &GetOptions<'_>, progress: &(dyn
     }
     if ext == "zip" {
         progress("Unpacking".into());
+        meter.transfer.note("Unpacking");
         unzip_here(&dest, dir, o.allow_large).await?;
     }
+    meter.transfer.finish();
     let files = local_files(dir);
     Ok(Marker { files: files.len() as u64, bytes: files.iter().map(|f| f.1).sum(), ..Default::default() })
 }
@@ -1174,7 +1181,7 @@ async fn kaggle_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions
     let group = if r.source == Source::Competition { "competitions" } else { "datasets" };
     // The whole dataset is one archive; chosen files come one by one.
     let parts: Vec<Option<&str>> = if o.include.is_empty() { vec![None] } else { files.iter().map(|f| Some(f.0.as_str())).collect() };
-    let meter = Meter::new(total);
+    let meter = Meter::new(&r.id, "Kaggle", total);
     for part in parts {
         let mut args = vec![group, "download", r.id.as_str(), "-p", to.as_str(), "-q"];
         if let Some(f) = part {
@@ -1203,6 +1210,7 @@ async fn kaggle_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions
     for z in archives {
         if z.is_file() {
             progress("Unpacking".into());
+            meter.transfer.note("Unpacking");
             unzip_here(&z, dir, o.allow_large).await?;
         }
     }
@@ -1211,6 +1219,7 @@ async fn kaggle_get(st: &SharedState, r: &DatasetRef, dir: &Path, o: &GetOptions
     if files.is_empty() {
         bail!("Kaggle sent no files for {}", r.key());
     }
+    meter.transfer.finish();
     Ok(Marker { files: files.len() as u64, bytes: files.iter().map(|f| f.1).sum(), include: o.include.clone(), ..Default::default() })
 }
 

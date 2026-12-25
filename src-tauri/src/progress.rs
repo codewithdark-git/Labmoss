@@ -22,6 +22,8 @@ pub struct Progress {
     pub reason: Option<String>,
     pub step: Option<f64>,
     pub total: Option<f64>,
+    /// Where a resumed run started: the steps before it were done by the stopped run.
+    pub from: Option<f64>,
     /// "step" | "epoch"
     pub unit: &'static str,
     pub elapsed_ms: Option<i64>,
@@ -43,7 +45,7 @@ fn position(log: &str) -> Option<(f64, Option<f64>, &'static str, Option<i64>)> 
     let mut step_only = None;
     for line in log.rsplit(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()) {
         let payload = line.find("::lf::").map(|i| &line[i + 6..]).or_else(|| line.find("::orx::").map(|i| &line[i + 7..]));
-        if let Some(o) = payload.and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok()).and_then(|v| v.as_object().cloned()) {
+        if let Some(o) = payload.and_then(|p| serde_json::from_str::<serde_json::Value>(&crate::compute::plain_json(p.trim())).ok()).and_then(|v| v.as_object().cloned()) {
             let step = num(&o, &["step", "global_step"]);
             let total = num(&o, &["of", "total_steps", "max_steps", "total"]);
             if let (Some(s), Some(t)) = (step, total.filter(|t| *t > 0.0)) {
@@ -117,10 +119,14 @@ pub fn of(run: &Run, log: &str, now: i64) -> Progress {
     };
     let elapsed_ms = run.started_at.map(|s| (run.ended_at.unwrap_or(now) - s).max(0));
     let pos = if matches!(stage, "running" | "finishing" | "done") { position(log) } else { None };
+    let from = crate::resume::of(run).map(|(_, s)| s as f64).filter(|_| pos.is_some_and(|p| p.2 == "step"));
+    let base = from.unwrap_or(0.0);
     let left_ms = match (stage, pos, elapsed_ms) {
         ("running", Some((_, _, _, Some(s))), _) => Some(s * 1000),
         // The first few percent are dominated by startup, so no estimate from them.
-        ("running", Some((s, Some(t), _, None)), Some(e)) if s / t >= 0.03 && s <= t => Some((e as f64 * (t - s) / s) as i64),
+        ("running", Some((s, Some(t), _, None)), Some(e)) if s > base && (s - base) / (t - base) >= 0.03 && s <= t => {
+            Some((e as f64 * (t - s) / (s - base)) as i64)
+        }
         _ => None,
     };
     Progress {
@@ -128,6 +134,7 @@ pub fn of(run: &Run, log: &str, now: i64) -> Progress {
         reason,
         step: pos.map(|p| p.0),
         total: pos.and_then(|p| p.1),
+        from,
         unit: pos.map(|p| p.2).unwrap_or("step"),
         elapsed_ms,
         left_ms,
@@ -189,6 +196,16 @@ mod tests {
         assert_eq!(p.left_ms, None);
         let p = of(&run("running", "kaggle", None), "::lf:: {\"epoch\": 1, \"epochs\": 4}\n", 11_000);
         assert_eq!((p.unit, p.left_ms), ("epoch", Some(30_000)));
+    }
+
+    #[test]
+    fn a_resumed_run_counts_only_its_own_steps() {
+        let mut r = run("running", "local", None);
+        r.handle = serde_json::json!({ "resume": { "from": "run_0", "path": "x/step_1000.pt", "step": 1000 } });
+        // 250 of its own 1000 steps in 10 s: 30 s left, not 6.
+        let p = of(&r, "::lf:: {\"step\": 1250, \"of\": 2000}\n", 11_000);
+        assert_eq!((p.from, p.left_ms), (Some(1000.0), Some(30_000)));
+        assert_eq!(of(&r, "::lf:: {\"step\": 1001, \"of\": 2000}\n", 11_000).left_ms, None);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./themes.css";
 
 @theme {
   --color-chrome: var(--lf-chrome);
@@ -16,6 +17,8 @@
   --color-fg-subtle: var(--lf-fg-subtle);
   --color-accent: var(--lf-accent);
   --color-accent-fg: var(--lf-accent-fg);
+  --color-accent-2: var(--lf-accent-2);
+  --color-primary: var(--lf-primary);
   --color-good: var(--lf-good);
   --color-warn: var(--lf-warn);
   --color-danger: var(--lf-danger);
@@ -33,76 +36,23 @@
   --animate-lf-slide-in: lf-slide-in 220ms var(--ease-out) both;
 }
 
-/* Labmoss palette: warm neutral greys, one calm indigo accent used sparingly
-   (selection, links, live states). Primary actions are ink-on-paper, not coloured. */
-:root {
-  --lf-chrome: #f3f2ef;
-  /* Nav rows that sit directly on the chrome (sidebar, settings nav). */
-  --lf-chrome-hover: #e9e8e4;
-  --lf-chrome-selected: #e2e1dc;
-  --lf-bg: #fcfcfb;
-  --lf-surface: #ffffff;
-  --lf-surface-2: #f1f0ed;
-  --lf-surface-3: #e6e5e1;
-  --lf-raised: #ffffff;
-  --lf-border: #e5e3de;
-  --lf-border-strong: #d3d1cb;
-  --lf-fg: #1c1b19;
-  --lf-fg-muted: #5c5b56;
-  --lf-fg-subtle: #8f8d87;
-  --lf-accent: #4b55c8;
-  --lf-accent-fg: #ffffff;
-  --lf-good: #1f8a4c;
-  --lf-warn: #a86200;
-  --lf-danger: #cc3340;
-  --lf-ring: color-mix(in oklab, var(--lf-accent) 40%, transparent);
-  color-scheme: light;
+/* The colours themselves are in themes.css: six themes, each for light and dark. */
+:root { --lf-ring: color-mix(in oklab, var(--lf-accent) 55%, transparent); }
+
+/* Pages stand on a faint light in the theme's two colours, strongest at the top. */
+.lf-glow {
+  background-image:
+    radial-gradient(60rem 24rem at 22% -9rem, color-mix(in oklab, var(--lf-accent) 22%, transparent), transparent 70%),
+    radial-gradient(48rem 20rem at 84% -8rem, color-mix(in oklab, var(--lf-accent-2) 20%, transparent), transparent 70%);
+  background-repeat: no-repeat;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --lf-chrome: #141413;
-    --lf-chrome-hover: #1e1e1d;
-    --lf-chrome-selected: #252524;
-    --lf-bg: #1b1b1a;
-    --lf-surface: #1f1f1e;
-    --lf-surface-2: #272726;
-    --lf-surface-3: #323230;
-    --lf-raised: #242423;
-    --lf-border: #2d2d2b;
-    --lf-border-strong: #3c3c39;
-    --lf-fg: #ecebe7;
-    --lf-fg-muted: #a9a8a2;
-    --lf-fg-subtle: #75746f;
-    --lf-accent: #9ba4ff;
-    --lf-accent-fg: #11132b;
-    --lf-good: #5cc98a;
-    --lf-warn: #e5b04a;
-    --lf-danger: #f07078;
-    color-scheme: dark;
-  }
-}
-:root[data-theme="dark"] {
-  --lf-chrome: #141413;
-  --lf-chrome-hover: #1e1e1d;
-  --lf-chrome-selected: #252524;
-  --lf-bg: #1b1b1a;
-  --lf-surface: #1f1f1e;
-  --lf-surface-2: #272726;
-  --lf-surface-3: #323230;
-  --lf-raised: #242423;
-  --lf-border: #2d2d2b;
-  --lf-border-strong: #3c3c39;
-  --lf-fg: #ecebe7;
-  --lf-fg-muted: #a9a8a2;
-  --lf-fg-subtle: #75746f;
-  --lf-accent: #9ba4ff;
-  --lf-accent-fg: #11132b;
-  --lf-good: #5cc98a;
-  --lf-warn: #e5b04a;
-  --lf-danger: #f07078;
-  color-scheme: dark;
-}
+/* A soft tile in one colour: `--tile` on a tint of itself. */
+.lf-tile { color: var(--tile); background: color-mix(in oklab, var(--tile) 16%, transparent); }
+
+/* The main action of a screen. */
+.lf-primary { background: linear-gradient(135deg, var(--lf-primary), var(--lf-primary-2)); color: var(--lf-primary-fg); transition: filter 150ms ease, transform 150ms ease; }
+.lf-primary:hover:not(:disabled) { filter: brightness(1.09) saturate(1.05); }
 
 html, body, #root { height: 100%; }
 body {

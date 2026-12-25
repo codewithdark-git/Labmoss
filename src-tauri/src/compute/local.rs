@@ -258,6 +258,10 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(false);
+    if let Some((path, step)) = crate::resume::of(&run) {
+        compute::append_log(&app, &st, &run.id, &format!("[labmoss] continuing from step {step}: {path}\n"));
+        cmd.env("LF_RESUME_FROM", path).env("LF_START_STEP", step.to_string());
+    }
     if !run.gpu {
         cmd.env("CUDA_VISIBLE_DEVICES", "-1");
     }

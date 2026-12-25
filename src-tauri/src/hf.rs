@@ -155,7 +155,7 @@ pub fn valid_repo_id(r: &str) -> bool {
 }
 
 /// Where a run's outputs (files the script wrote to $LF_OUT) are on this PC.
-fn outputs_dir(st: &SharedState, run: &Run) -> PathBuf {
+pub(crate) fn outputs_dir(st: &SharedState, run: &Run) -> PathBuf {
     let dir = compute::run_dir(st, &run.id);
     match run.backend.as_str() {
         "kaggle" => dir.join("kaggle").join("output").join("lf_out"),
@@ -178,7 +178,7 @@ fn human_size(b: u64) -> String {
     }
 }
 
-fn dir_size(p: &Path) -> u64 {
+pub(crate) fn dir_size(p: &Path) -> u64 {
     walkdir::WalkDir::new(p).into_iter().filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
 }
 
@@ -307,18 +307,25 @@ pub async fn push_run(app: &AppHandle, st: &SharedState, run_id: &str, with_outp
     let mut c = proc::command(&py);
     c.args(["-c", UPLOAD_PY, &repo, &staged.display().to_string(), &path_in_repo, if private { "1" } else { "0" }, &msg])
         .env("HF_TOKEN", &token)
-        .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+        // Bars are off without a terminal unless this is set; they are read for the panel.
+        .env_remove("HF_HUB_DISABLE_PROGRESS_BARS")
+        .env("TQDM_POSITION", "-1")
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let out = tokio::time::timeout(UPLOAD_TIMEOUT, c.output())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let t = crate::transfers::Transfer::start("upload", "Run results", "Hugging Face", Some(&run.id), Some(size));
+    let child = c.spawn().context("could not start Python")?;
+    let (status, stdout, stderr) = tokio::time::timeout(UPLOAD_TIMEOUT, crate::transfers::output(child, Some(&t)))
         .await
         .map_err(|_| anyhow!("the upload did not finish within 4 hours"))?
-        .context("could not start Python")?;
+        .context("the upload program failed")?;
     let _ = std::fs::remove_dir_all(&staged);
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).replace(&token, "hf_***");
-    if !out.status.success() {
+    let text = format!("{stdout}{stderr}").replace(&token, "hf_***");
+    if status.success() {
+        t.finish();
+    } else {
         let tail: String = text.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
         compute::append_log(app, st, &run.id, &format!("[labmoss] Hub upload failed:\n{tail}\n"));
         if text.contains("No module named 'huggingface_hub'") {

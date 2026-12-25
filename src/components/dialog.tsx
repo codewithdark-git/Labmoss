@@ -1,5 +1,6 @@
 // Dialog kit: the Modal shell, radio cards for small exclusive choices, and the shared "Runs on"
 // choice copy (BACKENDS) used by the project dialog, the run dialog and Project settings.
+import { createPortal } from "react-dom";
 import { useEffect, useId, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Cloud, Laptop, X } from "lucide-react";
 import type { Backend } from "../lib/api";
@@ -55,7 +56,8 @@ export function Modal({
       if (before && document.contains(before)) before.focus();
     };
   }, []);
-  return (
+  // Drawn on the page itself: inside a page it would lie under the side panel, whatever its z-index.
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 px-6 pb-6 pt-[12vh] animate-lf-fade"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
@@ -74,7 +76,8 @@ export function Modal({
         <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5 pt-3">{children}</div>
         {footer && <div className="flex shrink-0 items-center justify-end gap-2 px-5 pb-5">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

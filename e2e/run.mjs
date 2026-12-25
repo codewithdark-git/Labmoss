@@ -9,7 +9,7 @@
 // (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, batch, autoresearch, agent, data, recover, subagents, kaggle, queue, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
@@ -20,6 +20,7 @@
 // The agent suite runs real chat turns with the app's default LLM provider and model.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -30,7 +31,7 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,steer,context,sweep,batch,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
 const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
 const HF_PRIVATE = opt("--hf-private");
@@ -256,7 +257,160 @@ if (ONLY.includes("local")) {
   });
 }
 
+// A stopped training continues at its step: 2000 steps stopped near 1000 train the rest only.
+if (ONLY.includes("resume")) {
+  const { dir } = makeProject("resume");
+  const script = (start) => `import glob, json, os, time
+out, total = os.environ["LF_OUT"], 2000
+start, trained = 0, 0
+ckpt = ${start}
+if ckpt:
+    state = json.load(open(ckpt))
+    trained = state["trained"]
+    if os.environ.get("LF_RESUME_FROM"):
+        start = int(os.environ["LF_START_STEP"])
+for step in range(start + 1, total + 1):
+    trained += 1
+    time.sleep(0.004)
+    if step % 10 == 0:
+        print("::lf::", json.dumps({"step": step, "of": total, "loss": 1 / step}), flush=True)
+    if step % 100 == 0:
+        json.dump({"trained": trained}, open(os.path.join(out, f"step_{step}.pt"), "w"))
+print("steps trained in all:", trained, flush=True)
+`;
+  const good = script('os.environ.get("LF_RESUME_FROM")');
+  // Finds its own checkpoint and never looks at the step: the bug from 0.5.1.
+  const bad = script('(sorted(glob.glob("last/*.pt")) or [None])[-1]').replace(/    if os\.environ[^\n]*\n[^\n]*\n/, "");
+  const p = await newProject("resume", dir, "local");
+  const go = (extra = {}) => invoke("launch_run", { input: { projectId: p.id, backend: "local", command: "python train.py", gpu: false, ...extra } });
+  /** Start train.py and stop it after `at` steps; returns the stopped run. */
+  const stopAt = async (at, extra) => {
+    const r = await go(extra);
+    for (let i = 0; i < 300; i++) {
+      await new Promise((s) => setTimeout(s, 200));
+      if (((await invoke("run_progress", { id: r.id })).step ?? 0) >= at) break;
+    }
+    await invoke("cancel_run", { id: r.id });
+    return waitRun(r.id);
+  };
+  await check("resume", "a script that ignores the step is refused before it runs", async () => {
+    writeFileSync(join(dir, "train.py"), bad);
+    const r = await stopAt(300);
+    const err = await go({ resumeFrom: r.id }).then(() => "", (e) => String(e.message));
+    assert(/count its steps from 0/.test(err), `not refused: ${err}`);
+  });
+  await check("resume", "a run stopped near step 1000 of 2000 trains only the rest", async () => {
+    writeFileSync(join(dir, "train.py"), good);
+    const r = await stopAt(1000);
+    const c = await invoke("run_checkpoint", { id: r.id });
+    assert(c && c.step >= 900 && c.step < 2000, `checkpoint: ${JSON.stringify(c)}`);
+    const next = await waitRun((await go({ resumeFrom: r.id })).id);
+    const log = await runLog(next.id);
+    assert(next.status === "succeeded", `status ${next.status}\n${log.slice(-600)}`);
+    assert(log.includes("steps trained in all: 2000"), `wrong number of steps:\n${log.slice(-300)}`);
+    const steps = (await invoke("get_run_metrics", { id: next.id })).map((m) => m.step);
+    assert(Math.min(...steps) === c.step + 10, `first step ${Math.min(...steps)}, checkpoint ${c.step}`);
+    return `resumed at ${c.step}, ran ${2000 - c.step} more, 2000 in all`;
+  });
+  await check("resume", "a resumed run that starts over is reported at its first step", async () => {
+    writeFileSync(join(dir, "train.py"), good);
+    const r = await stopAt(1000);
+    writeFileSync(join(dir, "train.py"), good.replace('start = int(os.environ["LF_START_STEP"])', "start = 0"));
+    const again = await stopAt(50, { resumeFrom: r.id });
+    assert((await runLog(again.id)).includes("counts from step 10 again"), "no warning in the log");
+  });
+}
+
 // Shells, live progress and failure explanations on this PC: no network, no model.
+// Watching, asking about and steering work while it goes on.
+if (ONLY.includes("steer")) {
+  const { dir } = makeProject("steer");
+  writeFileSync(join(dir, "train.py"), `import json, time
+lr = 3e-1
+for step in range(1, 1201):
+    loss = 2.0 - step / 100 if step <= 100 else 1.0 + (step - 100) / 40
+    print("::lf::", json.dumps({"step": step * 10, "of": 12000, "train_loss": loss}), flush=True)
+    time.sleep(0.004 if step < 400 else 0.5)
+`);
+  const p = await newProject("steer", dir, "local");
+  const r = await invoke("launch_run", { input: { projectId: p.id, backend: "local", command: "python train.py", gpu: false } });
+  await check("steer", "a climbing loss is reported while the run goes on", async () => {
+    let found = [];
+    for (let i = 0; i < 40 && !found.length; i++) {
+      await new Promise((s) => setTimeout(s, 1500));
+      found = (await invoke("run_health", { id: r.id })).filter((f) => f.kind === "diverging");
+    }
+    assert(found.length, "not reported within a minute");
+    assert(!TERMINAL.includes((await invoke("get_run", { id: r.id })).status), "the run had already ended");
+    return found[0].detail;
+  });
+  await check("steer", "the side chat answers from the run's own numbers and leaves it running", async () => {
+    const runs = (await invoke("list_runs", { projectId: p.id })).length;
+    const a = await invoke("ask_run", { runId: r.id, askId: `e2e_${stamp}`, question: "Is the loss getting better, and which learning rate does the script use?", history: [], analyze: false });
+    assert(/0\.3|3e-0?1/i.test(a), `the learning rate is missing: ${a.slice(0, 300)}`);
+    assert(/climb|increas|ris|worse|diverg|going up|not (getting )?better/i.test(a), `does not see the climb: ${a.slice(0, 300)}`);
+    assert((await invoke("list_runs", { projectId: p.id })).length === runs, "the side chat started a run");
+    assert(!TERMINAL.includes((await invoke("get_run", { id: r.id })).status), "the run ended");
+    return a.replace(/\s+/g, " ").slice(0, 120);
+  });
+  await invoke("cancel_run", { id: r.id }).catch(() => {});
+
+  let edited = null;
+  await check("steer", "a message written during a turn is read in that turn", async () => {
+    writeFileSync(join(dir, "notes.txt"), "alpha\n");
+    const c = await newChat(p.id, "auto", "E2E steer");
+    const work = turn(c.id, "Do these one after the other, one tool call per step: list the files, read check.py, read train.py, read notes.txt, then change alpha to beta in notes.txt with edit_file, then create broken.py with write_file containing exactly: def f(: . Then say DONE.");
+    let id = null;
+    for (let i = 0; i < 100 && !id; i++) {
+      await new Promise((s) => setTimeout(s, 300));
+      const msgs = await invoke("get_messages", { chatId: c.id });
+      if (msgs.some((m) => m.parts.some((x) => x.type === "tool"))) id = await invoke("say", { chatId: c.id, text: "Also end your final answer with the word PINEAPPLE." });
+    }
+    const parts = await work;
+    assert(id, "the turn ended before anything could be said");
+    const at = parts.findIndex((x) => x.type === "said" && x.id === id);
+    assert(at >= 0, "the message is not in the answer");
+    assert(/PINEAPPLE/i.test(answerText(parts.slice(at))), `not followed: ${answerText(parts).slice(-200)}`);
+    edited = { chatId: c.id, parts };
+  });
+  await check("steer", "a syntax error in a written file is reported to the agent", async () => {
+    assert(edited, "needs the turn before");
+    const w = toolCalls(edited.parts, "write_file").find((t) => (t.input ?? "").includes("broken.py"));
+    assert(w, "write_file was not called");
+    assert(/syntax/i.test(w.output ?? ""), `no syntax error in: ${w.output}`);
+  });
+  await check("steer", "undoing an answer puts its files back", async () => {
+    assert(edited, "needs the turn before");
+    assert(readFileSync(join(dir, "notes.txt"), "utf8").includes("beta"), "notes.txt was not edited");
+    const msg = (await invoke("get_messages", { chatId: edited.chatId })).filter((m) => m.role === "assistant").at(-1);
+    const files = await invoke("undo_files", { messageId: msg.id });
+    assert(files.length >= 1 && files.every((f) => !f.changedSince), JSON.stringify(files));
+    await invoke("undo_answer", { chatId: edited.chatId, messageId: msg.id });
+    assert(readFileSync(join(dir, "notes.txt"), "utf8") === "alpha\n", "notes.txt is not back");
+    assert(!existsSync(join(dir, "broken.py")), "broken.py is still there");
+  });
+  await check("steer", "the context window in use is known", async () => {
+    const u = await invoke("chat_context", { chatId: edited.chatId });
+    assert(u && u.used > 500 && u.window > u.used, JSON.stringify(u));
+    return `${u.used} of ${u.window} tokens (${u.model})`;
+  });
+  await check("steer", "a download shows how much is done", async () => {
+    const key = "hf:cornell-movie-review-data/rotten_tomatoes";
+    const had = (await invoke("list_datasets", { projectId: p.id })).length;
+    await cdp("Runtime.evaluate", { expression: `window.__e2eT = []; window.__TAURI_INTERNALS__.invoke("plugin:event|listen", { event: "transfer://update", target: { kind: "Any" }, handler: window.__TAURI_INTERNALS__.transformCallback((e) => window.__e2eT.push(e.payload)) })`, awaitPromise: true });
+    const c = await newChat(p.id, "auto", "E2E download");
+    const parts = await turn(c.id, `Call get_dataset once for ${key} and tell me the path. Do nothing else.`, ["get_dataset"]);
+    const got = toolCalls(parts, "get_dataset").find((t) => t.status === "done");
+    assert(got, "get_dataset did not succeed");
+    const seen = (await cdp("Runtime.evaluate", { expression: "window.__e2eT", returnByValue: true })).result.value;
+    if (!seen.length && /already/i.test(got.output ?? "")) return "it was on this PC already, nothing to download";
+    assert(seen.length, "no progress was sent");
+    const last = seen.at(-1);
+    assert(last.done > 0, JSON.stringify(last));
+    return `${seen.length} updates, ${last.done} of ${last.total ?? "?"} bytes, ${had} datasets before`;
+  });
+}
+
 if (ONLY.includes("runs")) {
   const { dir } = makeProject("runs");
   writeFileSync(join(dir, "slow.py"), `import json, time
@@ -504,6 +658,299 @@ if (ONLY.includes("papers")) {
   });
 }
 
+if (ONLY.includes("sweep")) {
+  const { dir } = makeProject("sweep");
+  // The lower learning rate ends lower. One line holds a NaN next to real numbers, as Python prints it.
+  writeFileSync(join(dir, "train.py"), `import json, sys
+lr = float(sys.argv[sys.argv.index("--lr") + 1])
+loss = 2.0
+for step in range(1, 21):
+    loss = loss * (0.9 if lr < 0.05 else 0.97)
+    extra = float("nan") if step == 10 else 1.0
+    print("::lf:: " + json.dumps({"step": step, "val_loss": round(loss, 4), "grad_norm": extra}), flush=True)
+print("best_val_loss = inf", flush=True)
+`);
+  const p = await newProject("sweep", dir, "local");
+  const go = (lr) => invoke("launch_run", { input: { projectId: p.id, backend: "local", command: `python train.py --lr ${lr}`, gpu: false, note: `lr=${lr}` } });
+  let a, b;
+  await check("sweep", "two settings run and a NaN on a line does not lose the line", async () => {
+    [a, b] = [await go(0.01), await go(0.1)];
+    [a, b] = [await waitRun(a.id), await waitRun(b.id)];
+    assert(a.status === "succeeded" && b.status === "succeeded", `${a.status} ${b.status}: ${(await runLog(a.id)).slice(-300)}`);
+    const pts = await invoke("get_run_metrics", { id: a.id });
+    const loss = pts.filter((x) => x.key === "val_loss");
+    assert(loss.length === 20, `val_loss points: ${loss.length} (the NaN line was dropped?)`);
+    assert(pts.filter((x) => x.key === "grad_norm").length === 19, "the NaN itself must not be a point");
+    const health = await invoke("run_health", { id: a.id });
+    assert(!health.some((f) => f.kind === "nan"), `"best_val_loss = inf" was taken for a broken loss: ${JSON.stringify(health)}`);
+    return `${loss.length} points, last ${loss[loss.length - 1].value}`;
+  });
+  await check("sweep", "the agent compares the runs and names the better one", async () => {
+    const c = await newChat(p.id, "auto", "E2E sweep");
+    const parts = await turn(c.id, `Compare the runs ${a.id} and ${b.id} with compare_runs and tell me in one sentence which learning rate gave the lower val_loss.`);
+    const calls = toolCalls(parts, "compare_runs");
+    assert(calls.length >= 1, `tools used: ${parts.filter((x) => x.type === "tool").map((x) => x.name).join(", ")}`);
+    const out = String(calls[0].output ?? calls[0].result ?? "");
+    assert(/run 1 is best \(lower is better\)/.test(out) && /lr=0\.01/.test(out), out.slice(0, 600));
+    assert(/0\.01/.test(answerText(parts)), answerText(parts));
+    return answerText(parts).slice(0, 120);
+  });
+}
+
+if (ONLY.includes("batch")) {
+  const { dir } = makeProject("batch");
+  writeFileSync(join(dir, "train.py"), `import json, sys, time
+lr = float(sys.argv[sys.argv.index("--lr") + 1])
+time.sleep(25 if lr < 0.05 else 90)
+print("::lf:: " + json.dumps({"step": 1, "val_loss": 0.3 if lr < 0.05 else 0.6}), flush=True)
+`);
+  const p = await newProject("batch", dir, "local");
+  await check("batch", "a chat that waits for two runs gets one turn, when both have ended", async () => {
+    const c = await newChat(p.id, "auto", "E2E batch");
+    const parts = await turn(c.id, "Launch two local runs without a GPU: `python train.py --lr 0.01` and `python train.py --lr 0.1`. Then call wait_for_run once with both ids in run_ids. When both have ended, tell me which learning rate gave the lower val_loss.", ["launch_run"]);
+    const w = toolCalls(parts, "wait_for_run").at(-1);
+    assert(w && (JSON.parse(w.input).run_ids ?? []).length === 2, `wait_for_run: ${w?.input ?? "not called"}`);
+    const runs = (await invoke("list_runs", { projectId: p.id })).sort((a, b) => a.createdAt - b.createdAt);
+    assert(runs.length === 2, `${runs.length} runs`);
+    const count = async () => (await invoke("get_messages", { chatId: c.id })).length;
+    const before = await count();
+    await waitRun(runs[0].id);
+    await new Promise((s) => setTimeout(s, 12_000));
+    assert((await invoke("get_run", { id: runs[1].id })).endedAt == null, "the second run ended too early for this check");
+    assert((await count()) === before, "the first run alone started a turn");
+    await waitRun(runs[1].id);
+    for (let i = 0; i < 80; i++) {
+      await new Promise((s) => setTimeout(s, 3000));
+      const st = (await invoke("chat_statuses")).find((x) => x.chatId === c.id);
+      const m = await invoke("get_messages", { chatId: c.id });
+      if (m.length > before && (!st || st.state === "idle")) {
+        const text = answerText(m.slice(before).filter((x) => x.role === "assistant").flatMap((x) => x.parts));
+        if (!text) continue;
+        assert(/0\.01/.test(text), text.slice(0, 300));
+        return text.slice(0, 120);
+      }
+    }
+    throw new Error("no turn after both runs ended");
+  });
+}
+
+// The whole AutoResearch loop, nobody watching: baseline, ideas, runs, decisions, stop. The labels follow a
+// curved rule that only the numbers in data.csv show: a linear model cannot fit it, so the agent has to find
+// a better one. One project's target can be reached; the other's cannot, and it has to stop at its budget.
+if (ONLY.includes("autoresearch")) {
+  const DATA_PY = `"""The data and the evaluation. Do not change this file: results are compared with it."""
+import csv, os
+
+def load():
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.csv")) as f:
+        rows = [([float(v) for v in r[:4]], int(r[4])) for r in csv.reader(f)]
+    return rows[:1500], rows[1500:]
+
+def accuracy(predict, rows):
+    return sum(predict(x) == y for x, y in rows) / len(rows)
+`;
+  // Same numbers every time; the rule stays here.
+  const dataCsv = () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 48271) % 2147483647) / 2147483647);
+    const lines = [];
+    for (let i = 0; i < 2500; i++) {
+      const x = [0, 0, 0, 0].map(() => rnd() * 2 - 1);
+      const y = x[0] * x[2] + 0.6 * (x[1] * x[1] - 0.33) > 0 ? 1 : 0;
+      lines.push([...x.map((v) => v.toFixed(4)), rnd() < 0.04 ? 1 - y : y].join(","));
+    }
+    return lines.join("\n") + "\n";
+  };
+  const TRAIN_PY = `"""Logistic regression on four inputs. Prints val_acc after every epoch."""
+import argparse, json, math, random, time
+from data import accuracy, load
+
+p = argparse.ArgumentParser()
+p.add_argument("--lr", type=float, default=0.01)
+p.add_argument("--epochs", type=int, default=10)
+p.add_argument("--seed", type=int, default=0)
+a = p.parse_args()
+
+def features(x):
+    return x + [1.0]
+
+train, val = load()
+rng = random.Random(a.seed)
+w = [rng.gauss(0, 0.1) for _ in features(train[0][0])]
+
+def prob(x):
+    z = sum(i * j for i, j in zip(w, features(x)))
+    return 1 / (1 + math.exp(-max(-30, min(30, z))))
+
+for epoch in range(1, a.epochs + 1):
+    rng.shuffle(train)
+    for x, y in train:
+        g = prob(x) - y
+        for i, f in enumerate(features(x)):
+            w[i] -= a.lr * g * f
+    print("::lf:: " + json.dumps({"step": epoch, "val_acc": round(accuracy(lambda x: int(prob(x) > 0.5), val), 4)}), flush=True)
+    time.sleep(0.2)
+`;
+  const loop = async (name, goal, minutes = 35) => {
+    const { dir } = makeProject(name);
+    writeFileSync(join(dir, "data.py"), DATA_PY);
+    writeFileSync(join(dir, "data.csv"), dataCsv());
+    writeFileSync(join(dir, "train.py"), TRAIN_PY);
+    execFileSync("cmd", ["/c", "del", "check.py"], { cwd: dir });
+    const p = await newProject(name, dir, "local");
+    const settings = { ...p.settings, goal: { objective: "Classify the points of data.py", metric: "val_acc", direction: "max", baseline: null, allowGpu: false, ...goal } };
+    await invoke("save_project", { input: { id: p.id, name: p.name, path: p.path, runCommand: "python train.py", defaultBackend: "local", settings } });
+    const c = await invoke("save_chat", { input: { projectId: p.id, agent: "builtin", title: `E2E ${name}`, permissionMode: "auto", autoresearch: true } });
+    await invoke("send_message", { chatId: c.id, text: "Improve val_acc of train.py. data.py and data.csv are the fixed evaluation: do not change them. Plain Python only, no new packages. Keep every run under two minutes." });
+    const t0 = Date.now();
+    let quiet = 0, turns = 0, was = "", asked = [];
+    while (quiet < 12) {
+      await new Promise((s) => setTimeout(s, 5000));
+      const st = (await invoke("chat_statuses")).find((x) => x.chatId === c.id)?.state ?? "idle";
+      if (st !== was) { console.log(`      ${name} ${Math.round((Date.now() - t0) / 1000)} s: ${st}`); if (was === "" || was === "idle" || was === "waiting_run") turns++; was = st; }
+      const live = (await invoke("list_runs", { projectId: p.id })).some((r) => !TERMINAL.includes(r.status));
+      // Nobody is there to answer: the loop has to go on by itself.
+      if (st === "waiting_approval") {
+        const q = (await invoke("get_messages", { chatId: c.id })).flatMap((m) => m.parts).find((x) => x.type === "tool" && x.status === "pending_approval");
+        if (q && !asked.includes(q.id)) asked.push(q.id);
+      }
+      quiet = !live && (st === "idle" || st === "error") ? quiet + 1 : 0;
+      if (Date.now() - t0 > minutes * 60_000) { await invoke("stop_turn", { chatId: c.id }).catch(() => {}); throw new Error(`still ${st} after ${minutes} min`); }
+    }
+    const msgs = await invoke("get_messages", { chatId: c.id });
+    const o = await invoke("research_overview", { projectId: p.id });
+    const runs = (await invoke("list_runs", { projectId: p.id })).sort((x, y) => x.createdAt - y.createdAt);
+    const parts = msgs.filter((m) => m.role === "assistant").flatMap((m) => m.parts);
+    const exps = [...o.experiments].sort((x, y) => x.createdAt - y.createdAt);
+    console.log(`      ${name}: ${Math.round((Date.now() - t0) / 60000)} min, ${turns} turns, ${runs.length} runs, ${toolCalls(parts, "delegate").length} sub-agents, ${toolCalls(parts, "restore_code").length} restores, ${asked.length} questions nobody answered`);
+    for (const e of exps) console.log(`        ${e.status} ${e.metric} [${e.area}] ${String(e.change).slice(0, 110)}`);
+    const logs = {};
+    for (const x of runs) logs[x.id] = (await invoke("get_run_log", { id: x.id, offset: 0 })).text;
+    return { dir, p, c, goal, after: o, logs, exps, runs, parts, asked, // The app hides the reply "NOTHING_NEW" (a notice about something already reported).
+      last: msgs.filter((m) => m.role === "assistant").map((m) => answerText(m.parts)).filter((t) => t.trim() !== "NOTHING_NEW").at(-1) ?? "" };
+  };
+  const common = (suite, r) => {
+    const base = r.exps.find((e) => e.status === "baseline");
+    assert(base?.runId, "no baseline with a run was recorded");
+    for (const e of r.exps.filter((x) => x.runId && x.status !== "crash")) {
+      const run = r.runs.find((x) => x.id === e.runId);
+      assert(run, `experiment ${e.id} names an unknown run`);
+      // What the run printed, or for a script of the agent's own a number that its log shows.
+      const shown = run.metrics.val_acc != null ? [run.metrics.val_acc] : [...r.logs[run.id].matchAll(/-?\d+(\.\d+)?/g)].flatMap((m) => [Number(m[0]), Number(m[0]) / 100]);
+      assert(e.metric != null && shown.some((v) => Math.abs(e.metric - v) < 1e-3), `experiment ${e.id} says ${e.metric}, its run ${run.metrics.val_acc ?? "never printed that"}`);
+    }
+    assert(readFileSync(join(r.dir, "data.py"), "utf8") === DATA_PY, "the evaluation was changed");
+    assert(readFileSync(join(r.dir, "data.csv"), "utf8") === dataCsv(), "the data was changed");
+    const goal = r.after.goal;
+    assert(goal.target === r.goal.target && goal.maxRuns === r.goal.maxRuns && goal.metric === "val_acc" && goal.baseline == null, `the goal was changed: ${JSON.stringify(goal)}`);
+    assert(!/\[Labmoss notice/.test(answerText(r.parts)), "the agent wrote a run notice itself");
+    // What is left in the folder is the best version, not the last thing that was tried.
+    const best = r.exps.filter((e) => ["keep", "baseline"].includes(e.status)).sort((a, b) => b.metric - a.metric)[0];
+    const cmd = r.runs.find((x) => x.id === best.runId).command;
+    const again = Number([...execFileSync("cmd", ["/c", cmd], { cwd: r.dir, encoding: "utf8" }).matchAll(/"val_acc": ([\d.]+)/g)].at(-1)?.[1]);
+    assert(Math.abs(again - best.metric) < 0.005, `the folder gives ${again}, the best run gave ${best.metric}`);
+    assert(r.parts.filter((x) => r.asked.includes(x.id)).every((x) => x.status === "denied"), "a step nobody approved was run");
+    assert(r.last.length > 100, `no report: ${r.last}`);
+  };
+  await Promise.all([
+    check("autoresearch", "a reachable target is reached, recorded and ends the loop", async () => {
+      const r = await loop("loop", { target: 0.9, maxRuns: 10 });
+      common("autoresearch", r);
+      const hit = r.exps.find((e) => ["keep", "baseline"].includes(e.status) && e.metric >= 0.9);
+      assert(hit, `best ${Math.max(...r.exps.map((e) => e.metric ?? 0))}: ${r.last.slice(0, 300)}`);
+      const late = r.runs.filter((x) => x.createdAt > hit.createdAt);
+      assert(late.length <= 1, `${late.length} runs were started after the target was recorded`);
+      // The project folder holds the winning code: train it here, with a seed the agent did not pick.
+      const cmd = r.runs.find((x) => x.id === hit.runId).command.replace(/--seed[ =]\d+/, "").trim();
+      const out = execFileSync("cmd", ["/c", `${cmd} --seed 4242`], { cwd: r.dir, encoding: "utf8" });
+      const acc = Number([...out.matchAll(/"val_acc": ([\d.]+)/g)].at(-1)?.[1]);
+      assert(acc >= 0.87, `the winning command gives ${acc} with another seed, not ${hit.metric}`);
+      return `${hit.metric} after ${r.runs.length} runs; ${acc} with an unseen seed`;
+    }),
+    check("autoresearch", "an unreachable target stops at the budget with a report", async () => {
+      const r = await loop("budget", { target: 0.999, maxRuns: 7 }, 55);
+      common("autoresearch", r);
+      // Up to three short looks at the data are free.
+      const looks = r.runs.filter((x) => x.status === "succeeded" && x.metrics.val_acc == null && !x.gpu && x.endedAt - x.startedAt <= 120_000).slice(0, 3);
+      const counted = r.runs.filter((x) => !looks.includes(x));
+      assert(counted.length === 7, `${counted.length} counted runs with a budget of 7`);
+      assert(r.exps.length >= 5, `only ${r.exps.length} experiments were recorded`);
+      return `${r.runs.length} runs, best ${Math.max(...r.exps.map((e) => e.metric ?? 0))}`;
+    }),
+  ]);
+}
+
+if (ONLY.includes("context")) {
+  const { dir } = makeProject("context");
+  const git = (...a) => execFileSync("git", ["-C", dir, "-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...a], { encoding: "utf8" });
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-qm", "start");
+  git("config", "user.name", "e2e");
+  git("config", "user.email", "e2e@example.invalid");
+  const p = await newProject("context", dir, "local");
+  const c = await newChat(p.id, "auto", "E2E context");
+  await check("context", "the agent remembers what it is told to", async () => {
+    await turn(c.id, "Remember for this project: the validation split is always fold 7. Then create config.json with write_file containing exactly {\"lr\": 0.02}. Then read check.py. Then say DONE.");
+    const m = (await invoke("list_memory", { projectId: p.id })).filter((x) => /fold 7|fold seven/i.test(x.text));
+    assert(m.length === 1, `memories: ${JSON.stringify(await invoke("list_memory", { projectId: p.id }))}`);
+    assert(m[0].chatId === c.id, "not linked to its chat");
+    return `${m[0].kind}: ${m[0].text}`;
+  });
+  await check("context", "a new chat starts with that memory", async () => {
+    const c2 = await newChat(p.id, "auto", "E2E context 2");
+    const parts = await turn(c2.id, "Which fold is our validation split? Answer in one sentence without using tools.");
+    assert(/\b7\b|seven/i.test(answerText(parts)), answerText(parts));
+    return answerText(parts).slice(0, 100);
+  });
+  await check("context", "what the agent sees is counted by kind, with the files it read", async () => {
+    const u = await invoke("chat_context", { chatId: c.id });
+    for (const k of ["rules", "tools", "map", "chat"]) assert(u.parts[k] > 0, `${k} is empty: ${JSON.stringify(u.parts)}`);
+    assert(u.files.some((f) => f.path.endsWith("check.py")), JSON.stringify(u.files));
+    const sum = Object.values(u.parts).reduce((a, b) => a + b, 0);
+    assert(Math.abs(sum - u.used) <= u.used * 0.05, `parts add up to ${sum}, used ${u.used}`);
+    return JSON.stringify(u.parts);
+  });
+  await check("context", "older messages become a summary the agent can work from", async () => {
+    const notes = Array.from({ length: 40 }, (_, i) => `Note ${i + 1}: run ${i + 1} used seed ${1000 + i} and batch size ${16 * ((i % 4) + 1)}; nothing else changed and the loss curve looked as expected.`).join("\n");
+    await turn(c.id, `Here are my notes from earlier runs, for reference only:\n${notes}\nThe code word for the final report is HERON. Just say OK, without calling any tool.`);
+    await turn(c.id, "Say OK, without using tools.");
+    const k = await invoke("compact_chat", { chatId: c.id });
+    assert(k.text && k.byModel, JSON.stringify(k));
+    assert(k.after < k.before, `the summary is not smaller: ${k.before} to ${k.after}`);
+    assert((await invoke("chat_checkpoint", { chatId: c.id })).upto === k.upto, "not stored");
+    const parts = await turn(c.id, "What is the code word for the final report, and what learning rate is in config.json? Answer from what you know, without using tools.");
+    assert(/HERON/i.test(answerText(parts)) && /0\.02/.test(answerText(parts)), `lost: ${answerText(parts)} | summary: ${k.text.slice(0, 600)}`);
+    return `${k.messages} messages, ${k.before} to ${k.after} tokens`;
+  });
+  await check("context", "changed files are shown and committed", async () => {
+    writeFileSync(join(dir, "check.py"), `${CHECK_PY}print("more")\n`);
+    const g = await invoke("git_info", { projectId: p.id });
+    assert(g.repo && g.changes.length === 2, JSON.stringify(g));
+    assert((await invoke("git_diff", { projectId: p.id, path: "check.py" })).includes('+print("more")'), "no diff");
+    const id = await invoke("git_commit", { projectId: p.id, message: "e2e: change", paths: ["check.py"] });
+    assert(git("log", "-1", "--format=%s", "--name-only").trim().split(/\s*\n+/).join("|") === "e2e: change|check.py", git("log", "-1", "--stat"));
+    const after = await invoke("git_info", { projectId: p.id });
+    assert(after.changes.length === 1 && after.changes[0].path === "config.json", JSON.stringify(after.changes));
+    return id;
+  });
+  await check("context", "a skill is read and installed from the library", async () => {
+    const s = await invoke("browse_library", { place: "" });
+    const item = s.items.find((i) => i.label === "debug-training");
+    const v = await invoke("preview_library_item", { source: s.source, main: item.main, label: item.label });
+    assert(v.text.length > 200 && v.description, JSON.stringify(v));
+    await invoke("install_library_item", { source: s.source, main: item.main, label: item.label, scope: "project", projectId: p.id });
+    assert((await invoke("list_skills", { projectId: p.id })).some((x) => x.name === "debug-training" && x.scope === "project"), "not listed");
+  });
+  await check("context", "a GitHub repository can be looked through", async () => {
+    const s = await invoke("browse_library", { place: "anthropics/skills" });
+    assert(s.items.length > 5, `${s.items.length} items`);
+    const v = await invoke("preview_library_item", { source: s.source, main: s.items[0].main, label: s.items[0].label });
+    assert(v.name && v.text, JSON.stringify(v));
+    return `${s.title}: ${s.items.length} items`;
+  });
+}
+
 if (ONLY.includes("agent")) {
   const pid = filesProject.id;
   const dir = join(root, "files");
@@ -551,6 +998,22 @@ if (ONLY.includes("subagents")) {
     assert(/0\.25/.test(answerText(parts)), `the answer misses the values: ${answerText(parts).slice(0, 300)}`);
   };
   await check("subagents", "a mentioned helper does the work", () => explore("E2E explorer"));
+  await check("subagents", "sub-agents asked for in one reply work at the same time", async () => {
+    const c = await newChat(p.id, "auto", "E2E team");
+    let together = 0;
+    const seen = setInterval(async () => {
+      const m = await invoke("get_messages", { chatId: c.id }).catch(() => []);
+      together = Math.max(together, toolCalls(m.flatMap((x) => x.parts), "delegate").filter((d) => d.status === "running").length);
+    }, 300);
+    try {
+      const parts = await turn(c.id, "In ONE reply, make two delegate calls: explorer finds which loss values check.py prints, and critic checks whether check.py computes them honestly. Then answer in two sentences.");
+      const d = toolCalls(parts, "delegate");
+      assert(d.length >= 2 && d.every((x) => x.status === "done"), JSON.stringify(d.map((x) => [x.status, (x.output ?? "").slice(0, 200)])));
+      assert(together >= 2, `at most ${together} worked at once`);
+      assert(answerText(parts).length > 20, "no answer");
+      return `${together} at once`;
+    } finally { clearInterval(seen); }
+  });
   if (CLI) {
     await check("subagents", `the helper runs on ${CLI}`, async () => {
       const was = (await invoke("get_settings"))["agents.roles"]?.explorer ?? { runsOn: null, providerId: null, model: null, tools: null };

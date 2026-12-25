@@ -83,6 +83,8 @@ export type Part =
   | { type: "reasoning"; text: string }
   | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus; startedAt?: number | null; endedAt?: number | null }
   | { type: "error"; text: string }
+  /** Written by the user while the agent worked, where the agent read it. */
+  | { type: "said"; id: string; text: string }
   | { type: "notice"; runId?: string | null; kind: NoticeKind; title: string; detail: string };
 
 export type NoticeKind = "terminal" | "attention" | "recovered" | "shell_done";
@@ -150,6 +152,12 @@ export interface Provider {
   id: string; name: string; preset: ProviderPreset; baseUrl: string;
   defaultModel?: string | null; models: string[]; hasKey: boolean; enabled: boolean;
 }
+export interface ModelStatus { ok: boolean; reason?: string | null; checkedAt: number }
+/** Which of a provider's models answered a one-token test, and the check that is running. */
+export interface ModelCheck {
+  providerId: string; running: boolean; done: number; total: number; error?: string | null;
+  results: Record<string, ModelStatus>;
+}
 export interface ProviderInput {
   id?: string; name: string; preset: ProviderPreset; baseUrl: string;
   apiKey?: string; defaultModel?: string | null; enabled?: boolean;
@@ -173,6 +181,44 @@ export interface Paper {
 /** The project map the agent gets at the start of each turn. */
 export interface ContextMap {
   text: string; files: number; dirs: number; readme?: string | null; configs: string[]; pdfs: string[]; truncated: boolean;
+  /** Python files whose classes and functions it lists. */
+  outlined: number;
+}
+
+/** How full the model's window is after the agent's last step (tokens). */
+export interface ContextUse {
+  chatId: string; model: string; used: number; window: number; reserved: number;
+  /** Counted by the server; otherwise an estimate. */
+  exact: boolean;
+  parts: {
+    rules: number; tools: number; instructions: number; memory: number; map: number; skills: number; sources: number;
+    summary: number; chat: number; results: number;
+  };
+  /** Project files whose text it has, newest first; `dropped` ones were taken out again to save room. */
+  files: { path: string; dropped: boolean }[];
+  at: number;
+}
+
+/** The summary that stands for a long chat's older messages. */
+export interface Checkpoint {
+  /** The last message it covers. */
+  upto: string; text: string; byModel: boolean; messages: number; before: number; after: number; createdAt: number;
+}
+
+export type MemoryKind = "preference" | "decision" | "fact" | "lesson";
+/** One thing the agents remember about a project. */
+export interface Memory {
+  id: string; kind: MemoryKind; text: string; chatId?: string | null; experimentId?: string | null; createdAt: number; updatedAt: number;
+}
+
+export interface GitChange { path: string; status: "added" | "modified" | "deleted" | "renamed" | "conflict"; added?: number | null; removed?: number | null }
+export interface GitInfo {
+  installed: boolean; repo: boolean; branch?: string | null; remote?: string | null; remoteUrl?: string | null;
+  ahead: number; behind: number; changes: GitChange[]; added: number; removed: number;
+  /** Changed files beyond the listed ones. */
+  more: number;
+  /** The project is a folder of a larger repository. */
+  inside: boolean;
 }
 
 /** A paper saved to a project's literature list (by the user or an agent's save_paper). */
@@ -204,10 +250,24 @@ export interface RunFailure {
   attempt: number;
 }
 
+export interface UndoFile { path: string; created: boolean; changedSince: boolean }
+
+/** A problem read from a run's numbers. "stop": going on wastes the time. */
+export interface Finding { level: "stop" | "warn" | "info"; kind: string; title: string; detail: string; hint: string }
+
+/** A download or upload Labmoss is doing. Sizes in bytes. */
+export interface Transfer {
+  id: number; kind: "download" | "upload"; what: string; place: string; runId?: string | null;
+  done: number; total?: number | null; speed?: number | null; leftS?: number | null; note?: string | null;
+  state: "active" | "done" | "stopped"; startedAt: number;
+}
+
 /** Where a run is right now (the same for Kaggle and this PC). */
 export interface RunProgress {
   stage: "preparing" | "queued" | "running" | "finishing" | "done";
   reason?: string | null; step?: number | null; total?: number | null; unit: "step" | "epoch";
+  /** Where a resumed run started. */
+  from?: number | null;
   elapsedMs?: number | null; leftMs?: number | null; tail: string[];
 }
 
@@ -215,7 +275,12 @@ export interface LaunchInput {
   projectId: string; backend?: Backend; command?: string; chatId?: string; gpu?: boolean;
   /** Kaggle accelerator id; defaults to the project's, then NvidiaTeslaT4. */
   accelerator?: string; note?: string;
+  /** Id of a stopped run to continue from its last checkpoint and step. */
+  resumeFrom?: string;
+  /** Path of the checkpoint the user confirmed, when it is outside the run's own output folder. */
+  resumeOk?: string;
 }
+export interface RunCheckpoint { runId: string; path: string; step?: number | null; /** Saved in a run's own output folder. */ own: boolean }
 
 // ---------- resources (only the compute a run actually used) ----------
 
@@ -260,14 +325,27 @@ export interface Experiment {
   id: string; projectId: string; runId?: string | null; parentId?: string | null; chatId?: string | null;
   hypothesis: string; change: string; metric?: number | null;
   status: "keep" | "discard" | "crash" | "baseline"; lesson: string; createdAt: number;
+  /** What kind of change it was, and the metric expected before the run. */
+  area: string; expected?: number | null;
 }
 export interface Lesson { id: string; text: string; experimentId?: string | null; createdAt: number }
+/** What the experiments so far say about the next one. */
+export interface Strategy {
+  phase: "baseline" | "fix" | "exploit" | "widen" | "jump" | "done"; sinceBest: number;
+  areas: { area: string; tried: number; kept: number }[];
+  /** Against the first result; positive is better. */
+  gain?: number | null; predicted: number; hopeful: number; advice: string;
+}
 export interface ResearchOverview {
   goal?: ResearchGoal | null; experiments: Experiment[]; lessons: Lesson[];
-  bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean;
+  bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean; strategy?: Strategy | null;
 }
 
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
+export type ShelfSource = { kind: "library" } | { kind: "github"; owner: string; repo: string; commit: string };
+export interface ShelfItem { kind: "skill" | "agent"; main: string; label: string; files: string[] }
+export interface Shelf { source: ShelfSource; title: string; items: ShelfItem[] }
+export interface LibraryPreview { kind: "skill" | "agent"; name: string; description: string; tools: string[]; text: string; installed: boolean }
 export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean;
   /** Installed agent CLI it runs on; null = Labmoss. */
   runsOn?: ExternalAgentId | null; providerId?: string | null; model?: string | null }
@@ -307,6 +385,7 @@ export const api = {
   saveProvider: (input: ProviderInput) => invoke<Provider>("save_provider", { input }),
   deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
   testProvider: (id: string) => invoke<ProviderTest>("test_provider", { id }),
+  checkModels: (providerId: string, again: boolean) => invoke<ModelCheck>("check_models", { providerId, again }),
 
   // local agents
   detectAgents: () => invoke<AgentInfo[]>("detect_agents"),
@@ -335,6 +414,10 @@ export const api = {
   }) => invoke<Chat>("save_chat", { input }),
   deleteChat: (id: string) => invoke<void>("delete_chat", { id }),
   getMessages: (chatId: string) => invoke<Message[]>("get_messages", { chatId }),
+  /** Tell the working agent something; null when it is not working any more. */
+  say: (chatId: string, text: string) => invoke<string | null>("say", { chatId, text }),
+  undoFiles: (messageId: string) => invoke<UndoFile[]>("undo_files", { messageId }),
+  undoAnswer: (chatId: string, messageId: string) => invoke<UndoFile[]>("undo_answer", { chatId, messageId }),
   sendMessage: (chatId: string, text: string) => invoke<string>("send_message", { chatId, text }),
   stopTurn: (chatId: string) => invoke<void>("stop_turn", { chatId }),
   approveTool: (chatId: string, callId: string, approved: boolean) =>
@@ -354,10 +437,22 @@ export const api = {
   // runs
   launchRun: (input: LaunchInput) => invoke<Run>("launch_run", { input }),
   listRuns: (projectId?: string) => invoke<Run[]>("list_runs", { projectId }),
+  isAdmin: () => invoke<boolean>("app_is_admin"),
+  restartAsAdmin: () => invoke<void>("restart_as_admin"),
   getRun: (id: string) => invoke<Run>("get_run", { id }),
   getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
-  getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
+  /** `from`: how many points are here already; only later ones come back. */
+  getRunMetrics: (id: string, from = 0) => invoke<MetricPoint[]>("get_run_metrics", { id, from }),
   runProgress: (id: string) => invoke<RunProgress>("run_progress", { id }),
+  runCheckpoint: (id: string) => invoke<RunCheckpoint | null>("run_checkpoint", { id }),
+  /** Exactly what a launch resuming this run would load. */
+  resumeSource: (id: string) => invoke<RunCheckpoint | null>("resume_source", { id }),
+  runHealth: (id: string) => invoke<Finding[]>("run_health", { id }),
+  /** Ask about a run; the answer also streams through `events.onRunChat`. */
+  askRun: (runId: string, askId: string, question: string, history: { role: string; text: string }[], analyze: boolean) =>
+    invoke<string>("ask_run", { runId, askId, question, history, analyze }),
+  stopAsk: (askId: string) => invoke<void>("stop_ask", { askId }),
+  listTransfers: () => invoke<Transfer[]>("list_transfers"),
   runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
   /** Stop a Kaggle run and launch it again on another accelerator; null = CPU. */
   moveRun: (id: string, accelerator: string | null) => invoke<Run>("move_run", { id, accelerator }),
@@ -370,6 +465,15 @@ export const api = {
   searchPapers: (query: string, max = 15) => invoke<{ papers: Paper[]; notes: string[] }>("search_papers", { query, max }),
   /** Find one paper (DOI, arXiv id, link or title), save its open PDF into the project and list it. */
   getPaper: (projectId: string, reference: string) => invoke<{ paper: SavedPaper; noPdf?: string | null }>("get_paper", { projectId, reference }),
+  chatContext: (chatId: string) => invoke<ContextUse | null>("chat_context", { chatId }),
+  chatCheckpoint: (chatId: string) => invoke<Checkpoint | null>("chat_checkpoint", { chatId }),
+  compactChat: (chatId: string) => invoke<Checkpoint>("compact_chat", { chatId }),
+  listMemory: (projectId: string) => invoke<Memory[]>("list_memory", { projectId }),
+  saveMemory: (projectId: string, kind: MemoryKind, text: string, id?: string) => invoke<Memory>("save_memory", { projectId, id: id ?? null, kind, text }),
+  deleteMemory: (projectId: string, id: string) => invoke<void>("delete_memory", { projectId, id }),
+  gitInfo: (projectId: string) => invoke<GitInfo>("git_info", { projectId }),
+  gitDiff: (projectId: string, path: string) => invoke<string>("git_diff", { projectId, path }),
+  gitCommit: (projectId: string, message: string, paths: string[]) => invoke<string>("git_commit", { projectId, message, paths }),
   projectContext: (projectId: string) => invoke<ContextMap>("project_context", { projectId }),
   listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
   saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
@@ -397,8 +501,11 @@ export const api = {
   readSkill: (path: string) => invoke<string>("read_skill", { path }),
   saveSkill: (scope: "global" | "project", content: string, projectId?: string | null) =>
     invoke<Skill>("save_skill", { scope, content, projectId: projectId ?? null }),
-  installSkill: (url: string, scope: "global" | "project", projectId?: string | null) =>
-    invoke<Skill>("install_skill", { url, scope, projectId: projectId ?? null }),
+  /** What can be installed: the library for "", else owner/repo or a GitHub link. */
+  browseLibrary: (place: string) => invoke<Shelf>("browse_library", { place }),
+  previewLibraryItem: (source: ShelfSource, item: ShelfItem) => invoke<LibraryPreview>("preview_library_item", { source, main: item.main, label: item.label }),
+  installLibraryItem: (source: ShelfSource, item: ShelfItem, scope: "global" | "project", projectId?: string | null) =>
+    invoke<string>("install_library_item", { source, main: item.main, label: item.label, scope, projectId: projectId ?? null }),
   deleteSkill: (path: string) => invoke<void>("delete_skill", { path }),
   setSkillEnabled: (name: string, enabled: boolean) => invoke<void>("set_skill_enabled", { name, enabled }),
   listAgentDefs: () => invoke<AgentDef[]>("list_agent_defs"),
@@ -435,6 +542,15 @@ export const events = {
     listen<Message>("chat://update", (e) => cb(e.payload)),
   onChatDone: (cb: (d: { chatId: string; turnId: string; error?: string | null }) => void) =>
     listen<{ chatId: string; turnId: string; error?: string | null }>("chat://done", (e) => cb(e.payload)),
+  /** Written to a turn that ended before reading it. */
+  onUnsent: (cb: (e: { chatId: string; text: string }) => void) => listen<{ chatId: string; text: string }>("chat://unsent", (e) => cb(e.payload)),
+  onRunChat: (cb: (e: { askId: string; text: string; status?: string | null }) => void) =>
+    listen<{ askId: string; text: string; status?: string | null }>("runchat://delta", (e) => cb(e.payload)),
+  onTransfer: (cb: (t: Transfer) => void) => listen<Transfer>("transfer://update", (e) => cb(e.payload)),
+  onChatContext: (cb: (u: ContextUse) => void) => listen<ContextUse>("chat://context", (e) => cb(e.payload)),
+  onCheckpoint: (cb: (chatId: string) => void) => listen<string>("chat://checkpoint", (e) => cb(e.payload)),
+  onMemory: (cb: (projectId: string) => void) => listen<string>("memory://changed", (e) => cb(e.payload)),
+  onModelCheck: (cb: (c: ModelCheck) => void) => listen<ModelCheck>("models://check", (e) => cb(e.payload)),
   onRunUpdate: (cb: (r: Run) => void) => listen<Run>("run://update", (e) => cb(e.payload)),
   onChatStatus: (cb: (s: ChatStatus) => void) => listen<ChatStatus>("chat://status", (e) => cb(e.payload)),
   onNotice: (cb: (n: { id: string; chatId: string; runId?: string | null; kind: NoticeKind }) => void) =>

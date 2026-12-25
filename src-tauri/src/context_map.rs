@@ -28,7 +28,10 @@ const PDF_LIMIT: usize = 6;
 const PDF_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 const PDF_CHARS: usize = 220;
 /// Hard cap on the block that goes into the system prompt.
-pub const MAP_CHARS: usize = 7000;
+pub const MAP_CHARS: usize = 9000;
+/// Room of it for the classes and functions of the Python files.
+const OUTLINE_CHARS: usize = 2600;
+const OUTLINE_FILES: usize = 40;
 
 const README_NAMES: &[&str] = &["README.md", "README.MD", "Readme.md", "readme.md", "README.rst", "README.txt", "README"];
 const CONFIG_NAMES: &[&str] = &["requirements.txt", "pyproject.toml", "environment.yml", "environment.yaml", "setup.cfg", "Pipfile"];
@@ -43,6 +46,8 @@ pub struct ContextMap {
     pub readme: Option<String>,
     pub configs: Vec<String>,
     pub pdfs: Vec<String>,
+    /// Python files whose classes and functions are listed.
+    pub outlined: usize,
     /// True when the tree or a count was cut short.
     pub truncated: bool,
 }
@@ -53,6 +58,8 @@ struct Walk {
     dirs: usize,
     truncated: bool,
     pdfs: Vec<String>,
+    /// Python files with the time they last changed.
+    code: Vec<(std::time::SystemTime, String)>,
     until: std::time::Instant,
 }
 
@@ -126,6 +133,10 @@ fn walk(root: &Path, rel: &str, depth: usize, w: &mut Walk) {
             if crate::pdf::is_pdf(Path::new(name)) && w.pdfs.len() < PDF_LIMIT {
                 w.pdfs.push(path.clone());
             }
+            if name.ends_with(".py") && w.code.len() < 400 {
+                let at = std::fs::metadata(root.join(&path)).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                w.code.push((at, path.clone()));
+            }
         }
         if w.lines.len() >= TREE_LINES {
             w.truncated = true;
@@ -186,9 +197,35 @@ fn read_head(path: &Path, max_chars: usize) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// The top-level classes and functions of a Python file, in order.
+fn outline(text: &str) -> Vec<String> {
+    static DEF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?m)^(?:async +)?(def|class) +(\w+)").unwrap());
+    DEF.captures_iter(text).map(|c| if &c[1] == "def" { format!("{}()", &c[2]) } else { format!("class {}", &c[2]) }).collect()
+}
+
+/// One line per Python file, the ones changed last first. Returns the lines and how many files they cover.
+fn outlines(root: &Path, w: &mut Walk) -> (String, usize) {
+    w.code.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let (mut s, mut n) = (String::new(), 0);
+    for (_, rel) in w.code.iter().take(OUTLINE_FILES * 2) {
+        if n >= OUTLINE_FILES || std::time::Instant::now() > w.until {
+            break;
+        }
+        let Some(names) = read_head(&root.join(rel), 60_000).map(|t| outline(&t)).filter(|v| !v.is_empty()) else { continue };
+        let more = names.len().saturating_sub(14);
+        let line = format!("- {rel}: {}{}\n", names[..names.len() - more].join(", "), if more > 0 { format!(", {more} more") } else { String::new() });
+        if s.len() + line.len() > OUTLINE_CHARS {
+            break;
+        }
+        s.push_str(&line);
+        n += 1;
+    }
+    (s, n)
+}
+
 /// Build the map. `pdf_text` adds the first lines of each PDF (slower on first sight of a big file).
 pub fn build(root: &Path, pdf_text: bool) -> ContextMap {
-    let mut w = Walk { lines: Vec::new(), files: 0, dirs: 0, truncated: false, pdfs: Vec::new(), until: std::time::Instant::now() + WALK_BUDGET };
+    let mut w = Walk { lines: Vec::new(), files: 0, dirs: 0, truncated: false, pdfs: Vec::new(), code: Vec::new(), until: std::time::Instant::now() + WALK_BUDGET };
     walk(root, "", 0, &mut w);
 
     let mut text = String::from("\n## Project map\nBuilt from the project folder at the start of this turn. Use it to orient; read a file before relying on its contents.\n");
@@ -198,6 +235,11 @@ pub fn build(root: &Path, pdf_text: bool) -> ContextMap {
         text.push_str(&format!("{} files in {} folders{}:\n```\n", w.files, w.dirs, if w.truncated { " (tree shortened)" } else { "" }));
         text.push_str(&w.lines.join("\n"));
         text.push_str("\n```\n");
+    }
+
+    let (code, outlined) = outlines(root, &mut w);
+    if outlined > 0 {
+        text.push_str(&format!("\nWhat the Python files define (last changed first):\n{code}"));
     }
 
     let readme = README_NAMES.iter().find(|n| root.join(n).is_file()).map(|n| n.to_string());
@@ -242,7 +284,7 @@ pub fn build(root: &Path, pdf_text: bool) -> ContextMap {
         text.push_str("\n[project map truncated]\n");
         w.truncated = true;
     }
-    ContextMap { text, files: w.files, dirs: w.dirs, readme, configs, pdfs: w.pdfs, truncated: w.truncated }
+    ContextMap { text, files: w.files, dirs: w.dirs, readme, configs, pdfs: w.pdfs, outlined, truncated: w.truncated }
 }
 
 /// Maps built in the last minute, by folder: an agent turn every few seconds does not walk a big

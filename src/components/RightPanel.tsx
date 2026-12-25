@@ -1,9 +1,9 @@
 // Right panel with three tabs opened from the top bar: Files (project tree + viewer),
-// Terminal (a shell in the project folder) and Tasks (plan, runs, agents, quota).
+// Terminal (a shell in the project folder) and Overview (environment, context, changes, tasks).
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft, ChevronRight, Code2, ExternalLink, File, FileCode2, FileImage, FileText, Folder, FolderOpen,
-  ListChecks, RefreshCw, Search, SquareTerminal, X,
+  LayoutList, RefreshCw, Search, SquareTerminal, X,
 } from "lucide-react";
 import hljs from "highlight.js/lib/common";
 import { Terminal } from "@xterm/xterm";
@@ -11,12 +11,16 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { api, errText, events, type FileEntry, type FilePreview, type Project } from "../lib/api";
-import { diffLines, type DiffRow } from "../lib/diff";
+import { diffLines } from "../lib/diff";
+import { ChangesView } from "./DiffView";
 import { parseNotebook, type NbCell } from "../lib/notebook";
 import { isEdit } from "../lib/steps";
 import { useApp, type FileSpot, type PanelTab } from "../lib/store";
 import { Markdown } from "./MessageView";
+import { MessageCircleQuestion } from "lucide-react";
 import { TasksBody } from "./ActivityRail";
+import { PageBody, pageTitle } from "./OverviewPages";
+import RunAsk from "./RunAsk";
 import {
   Button, Collapse, EmptyState, ErrorNote, IconButton, Input, Notice, Skeleton, cn, formatMb, useDisclosure, FOCUS_RING,
 } from "./ui";
@@ -25,7 +29,8 @@ import {
 export const PANEL_TABS: { id: PanelTab; label: string; icon: typeof Folder; needsProject: boolean; shortcut: string[] }[] = [
   { id: "files", label: "Files", icon: FolderOpen, needsProject: true, shortcut: ["Ctrl", "Shift", "E"] },
   { id: "terminal", label: "Terminal", icon: SquareTerminal, needsProject: true, shortcut: ["Ctrl", "`"] },
-  { id: "tasks", label: "Tasks", icon: ListChecks, needsProject: false, shortcut: ["Ctrl", "."] },
+  { id: "tasks", label: "Overview", icon: LayoutList, needsProject: false, shortcut: ["Ctrl", "."] },
+  { id: "ask", label: "Ask about a run", icon: MessageCircleQuestion, needsProject: false, shortcut: ["Ctrl", "Shift", "A"] },
 ];
 
 /** "Ctrl+Shift+E" as an aria-keyshortcuts value ("Control+Shift+E"). */
@@ -307,24 +312,6 @@ const CodeView = memo(function CodeView({ text, ext, spot }: { text: string; ext
     </div>
   );
 });
-
-/** The file with every change since it was opened, in place. */
-function ChangesView({ rows }: { rows: DiffRow[] }) {
-  const first = useRef<HTMLDivElement>(null);
-  const at = rows.findIndex((r) => r.kind !== "same");
-  useEffect(() => { first.current?.scrollIntoView({ block: "center" }); }, [rows]);
-  return (
-    <div className="min-w-max pb-4 font-mono text-xs leading-[18px]">
-      {rows.map((r, i) => (
-        <div key={i} ref={i === at ? first : undefined} className={cn("flex", r.kind === "add" ? "bg-good/10" : r.kind === "del" && "bg-danger/10 text-fg-muted")}>
-          <span aria-hidden className="w-12 shrink-0 select-none pr-2 text-right text-fg-subtle">{r.kind === "del" ? "" : r.n}</span>
-          <span className={cn("w-4 shrink-0 select-none", r.kind === "add" ? "text-good" : "text-danger")}>{r.kind === "add" ? "+" : r.kind === "del" ? "−" : ""}</span>
-          <span className="whitespace-pre pr-3">{r.text || " "}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
 
 function NotebookView({ cells }: { cells: NbCell[] }) {
   if (!cells.length) return <PanelEmpty><EmptyState compact title="This notebook is empty" /></PanelEmpty>;
@@ -656,7 +643,11 @@ export default function RightPanel() {
   useEffect(() => { if (panel === "terminal" && project) setTermFor(project.id); }, [panel, project]);
   useEffect(() => { if (termFor && project?.id !== termFor) setTermFor(null); }, [project, termFor]);
 
+  const openPage = useApp((s) => s.openPage);
+  const wanted = useApp((s) => s.page);
   const tab = PANEL_TABS.find((t) => t.id === panel);
+  // Every page is about the open project.
+  const page = tab?.id === "tasks" && project ? wanted : null;
   const needsProject = !!tab?.needsProject && !project;
   return (
     <aside
@@ -702,8 +693,9 @@ export default function RightPanel() {
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
         {tab && (
-          <div className="flex h-11 shrink-0 items-center gap-2 pl-4 pr-2">
-            <h2 className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{tab.label}</h2>
+          <div className={cn("flex h-11 shrink-0 items-center gap-2 pr-2", page ? "pl-2" : "pl-4")}>
+            {page && <IconButton label="Back to the overview" tipSide="bottom" tipAlign="start" onClick={() => openPage(null)}><ArrowLeft className="size-4" /></IconButton>}
+            <h2 className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{page ? pageTitle(page) : tab.label}</h2>
             <IconButton
               label={`Close ${tab.label}`}
               shortcut={tab.shortcut}
@@ -729,7 +721,8 @@ export default function RightPanel() {
             <TerminalTab key={project.id} project={project} />
           </div>
         )}
-        {tab?.id === "tasks" && <TasksBody />}
+        {tab?.id === "tasks" && (page && project ? <PageBody key={JSON.stringify(page) + project.id} page={page} project={project} /> : <TasksBody />)}
+        {tab?.id === "ask" && <RunAsk />}
       </div>
     </aside>
   );

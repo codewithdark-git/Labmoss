@@ -1,33 +1,37 @@
 // Chats: the open chat's transcript and composer. The chat's title and actions live in the top bar
 // (components/TopBar.tsx); model, permissions and tool approvals live in the composer.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Activity, BookOpen, Bug, Database, FileText, Rocket, SlidersHorizontal, Trophy, type LucideIcon } from "lucide-react";
+import { partColor, type Part } from "../lib/theme";
+import type { CSSProperties } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TriangleAlert, ArrowDown, Pause, Plus } from "lucide-react";
 import {
-  api, errText, events, isBuiltinAgent, type AgentId, type Chat, type Message, type Provider,
+  api, errText, events, isBuiltinAgent, type AgentId, type Chat, type Checkpoint, type Message, type Provider,
 } from "../lib/api";
 import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 import { useApp } from "../lib/store";
-import { useChats } from "../lib/chats";
+import { useChats, type SubAgentWork } from "../lib/chats";
 import { isBusy, useChatStatus } from "../lib/status";
 import { agentLabel } from "../lib/labels";
-import { Button, EmptyState, ErrorNote, IconButton, MissingProviderNotice, Notice, SectionHeader, Skeleton, cn } from "../components/ui";
+import { Button, EmptyState, ErrorNote, IconButton, MissingProviderNotice, Notice, SectionHeader, Skeleton, cn, FOCUS_RING } from "../components/ui";
 import MessageView, { planItems } from "../components/MessageView";
 import { Dots } from "../components/StatusBadge";
 import Composer from "../components/Composer";
 import type { ToolPart } from "../components/ApprovalBar";
 
-const EXAMPLES: { title: string; prompt: string }[] = [
-  { title: "Understand the code", prompt: "Read the code and explain the training loop, the data pipeline and where the metrics are computed." },
-  { title: "Run it in the background", prompt: "Launch train.py on Kaggle and tell me when it finishes, with the final metrics." },
-  { title: "Instrument and smoke-test", prompt: "Add ::lf:: metric logging to train.py and run a short smoke test on this PC." },
-  { title: "Find what broke", prompt: "Look at my last failed run, find the cause in the log and propose a fix." },
+interface Example { title: string; prompt: string; icon: LucideIcon; part: Part }
+const EXAMPLES: Example[] = [
+  { title: "Understand the code", icon: BookOpen, part: "home", prompt: "Read the code and explain the training loop, the data pipeline and where the metrics are computed." },
+  { title: "Run it in the background", icon: Rocket, part: "runs", prompt: "Launch train.py on Kaggle and tell me when it finishes, with the final metrics." },
+  { title: "Instrument and smoke-test", icon: Activity, part: "settings", prompt: "Add ::lf:: metric logging to train.py and run a short smoke test on this PC." },
+  { title: "Find what broke", icon: Bug, part: "skills", prompt: "Look at my last failed run, find the cause in the log and propose a fix." },
 ];
 
-const INTERN_EXAMPLES: { title: string; prompt: string }[] = [
-  { title: "Fine-tune a model", prompt: "Fine-tune a small text classifier on the IMDB dataset from the Hub, smoke-test it, train it on Kaggle and push the checkpoint to my Hugging Face repo." },
-  { title: "Reproduce a paper", prompt: "Find a recent paper on efficient image classification, pick one idea we can test on CIFAR-10 here, and run baseline vs. the idea." },
-  { title: "Pick the right dataset", prompt: "Find three Hub datasets for sentiment analysis, inspect their columns and sizes, and recommend one for this project." },
-  { title: "Beat my best result", prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
+const INTERN_EXAMPLES: Example[] = [
+  { title: "Fine-tune a model", icon: SlidersHorizontal, part: "research", prompt: "Fine-tune a small text classifier on the IMDB dataset from the Hub, smoke-test it, train it on Kaggle and push the checkpoint to my Hugging Face repo." },
+  { title: "Reproduce a paper", icon: FileText, part: "papers", prompt: "Find a recent paper on efficient image classification, pick one idea we can test on CIFAR-10 here, and run baseline vs. the idea." },
+  { title: "Pick the right dataset", icon: Database, part: "settings", prompt: "Find three Hub datasets for sentiment analysis, inspect their columns and sizes, and recommend one for this project." },
+  { title: "Beat my best result", icon: Trophy, part: "runs", prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
 ];
 
 /** Last known message count per chat, so reopening a chat picks its layout before the transcript loads. */
@@ -41,6 +45,9 @@ function runIdsOf(m?: Message): string[] | undefined {
 }
 
 // ---------- page ----------
+
+/** Unsent text per chat, for as long as the app is open. */
+let keptDrafts: Record<string, string> = {};
 
 export default function ChatPage() {
   const projectId = useApp((s) => s.projectId);
@@ -64,7 +71,9 @@ export default function ChatPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   // Shown after Run plan paused AutoResearch, so it never comes back on without the user seeing it.
   const [planNote, setPlanNote] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // Kept outside the page, so text typed here is still there after a look at a run or the settings.
+  const [drafts, setDraftsState] = useState<Record<string, string>>(keptDrafts);
+  const setDrafts = (f: (d: Record<string, string>) => Record<string, string>) => setDraftsState((d) => (keptDrafts = f(d)));
   const [stuck, setStuck] = useState(true);
 
   const chatRef = useRef<string | null>(chatId);
@@ -134,6 +143,18 @@ export default function ChatPage() {
     return () => { alive = false; };
   }, [chatId]);
 
+  // Where the agent's summary of older messages ends.
+  const [checkpoint, setCheckpoint] = useState<Checkpoint | null>(null);
+  useEffect(() => {
+    setCheckpoint(null);
+    if (!chatId) return;
+    let alive = true;
+    const load = () => { api.chatCheckpoint(chatId).then((c) => { if (alive) setCheckpoint(c); }, () => { /* no divider */ }); };
+    load();
+    const un = events.onCheckpoint((id) => { if (id === chatId) load(); });
+    return () => { alive = false; un.then((f) => f()).catch(() => { /* already gone */ }); };
+  }, [chatId]);
+
   // Live events.
   useEffect(() => {
     const unUpdate = events.onChatUpdate((m) => {
@@ -198,10 +219,34 @@ export default function ChatPage() {
     if (await useChats.getState().create(agent)) loadProviders();
   };
 
+  // Written while the agent works, until it has read them (they then show inside its answer).
+  const [waiting, setWaiting] = useState<Record<string, { id: string; text: string }[]>>({});
+  useEffect(() => {
+    const done = events.onChatDone(({ chatId: id }) => setWaiting((w) => ({ ...w, [id]: [] })));
+    const unsent = events.onUnsent(({ chatId: id, text }) => setDrafts((d) => ({ ...d, [id]: [text, d[id]].filter((t) => t?.trim()).join("\n\n") })));
+    return () => { for (const u of [done, unsent]) u.then((f) => f()).catch(() => { /* already gone */ }); };
+  }, []);
+  const heard = new Set(messages?.[messages.length - 1]?.parts.flatMap((p) => (p.type === "said" ? [p.id] : [])));
+  const unread = (chatId ? waiting[chatId] ?? [] : []).filter((w) => !heard.has(w.id));
+
   // The last message sent, so a failed turn can be retried without retyping it.
-  const lastSent = useRef("");
+  const sentIn = useRef<Record<string, string>>({});
+  const lastSent = { get current() { return (chatId && sentIn.current[chatId]) || ""; }, set current(t: string) { if (chatId) sentIn.current[chatId] = t; } };
   const send = async (text: string): Promise<boolean> => {
     if (!chatId) return false;
+    if (isRunning) {
+      try {
+        const id = await api.say(chatId, text);
+        if (id) {
+          setWaiting((w) => ({ ...w, [chatId]: [...(w[chatId] ?? []), { id, text }] }));
+          return true;
+        }
+        // It finished in this moment: send it as a normal message.
+      } catch (e) {
+        setActionError(`Could not send: ${errText(e)}`);
+        return false;
+      }
+    }
     lastSent.current = text;
     setTurnError(null);
     setActionError(null);
@@ -255,12 +300,12 @@ export default function ChatPage() {
     if (!isRunning || !lastMsg || lastMsg.role === "user") return [];
     return lastMsg.parts.filter((p): p is ToolPart => p.type === "tool" && p.status === "pending_approval");
   }, [messages, isRunning]);
-  // Publish the plan and sub-agents of this chat for the Tasks panel.
+  // Publish the plan and sub-agents of this chat for the Overview panel.
   useEffect(() => {
     const setWork = useChats.getState().setWork;
     if (!chatId || !messages) { setWork(null); return; }
     let plan: ReturnType<typeof planItems> = [];
-    const subAgents: { id: string; agent: string; task: string; running: boolean }[] = [];
+    const subAgents: SubAgentWork[] = [];
     for (const m of messages) {
       for (const p of m.parts) {
         if (p.type !== "tool") continue;
@@ -268,20 +313,21 @@ export default function ChatPage() {
         if (p.name === "delegate") {
           let a: { agent?: string; task?: string } = {};
           try { a = JSON.parse(p.input || "{}"); } catch { /* partial input while streaming */ }
-          subAgents.push({ id: p.id, agent: a.agent || "sub-agent", task: a.task || "", running: p.status === "running" && isRunning });
+          subAgents.push({ id: p.id, agent: a.agent || "sub-agent", task: a.task || "", running: p.status === "running" && isRunning,
+            failed: p.status === "error", output: p.output ?? "", startedAt: p.startedAt, endedAt: p.endedAt });
         }
       }
     }
-    setWork({ chatId, plan, subAgents: subAgents.slice(-6).reverse(), live: isRunning });
+    setWork({ chatId, plan, subAgents: subAgents.slice(-20).reverse(), live: isRunning });
   }, [messages, chatId, isRunning]);
   useEffect(() => () => useChats.getState().setWork(null), []);
 
   // Buttons of a proposed plan card: Run switches Plan to Auto and starts; Revise prefills the box.
   const planAction = useChats((s) => s.planAction);
-  const handledPlan = useRef(0);
   useEffect(() => {
-    if (!planAction || planAction.n === handledPlan.current || planAction.chatId !== chatId || !chat) return;
-    handledPlan.current = planAction.n;
+    if (!planAction || planAction.chatId !== chatId || !chat) return;
+    // Taken once: a click that stayed in the store would run the plan again each time this page opens.
+    useChats.setState({ planAction: null });
     if (planAction.kind === "revise") {
       setDraft("Revise the plan: ");
       requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
@@ -319,6 +365,8 @@ export default function ChatPage() {
   );
   const showThinking = isRunning && !!messages && status?.state !== "waiting_run" && status?.state !== "waiting_approval"
     && (waitingFirstToken || !lastShowsProgress);
+  // Why nothing is arriving: reconnecting, or waiting for the request limit.
+  const waitNote = status?.state === "thinking" && status.message && !/^(Thinking|Reviewing new results)$/.test(status.message) ? status.message : null;
   useEffect(() => { if (chatId && messages) knownCounts.set(chatId, messages.length); }, [chatId, messages]);
   const draft = (chatId && drafts[chatId]) || "";
   const setDraft = (s: string) => { if (chatId) setDrafts((d) => ({ ...d, [chatId]: s })); };
@@ -381,7 +429,7 @@ export default function ChatPage() {
   // One agent does both: code and ML suggestions, interleaved (old ML Intern chats lead with ML).
   const examples = chat.agent === "mlintern"
     ? INTERN_EXAMPLES
-    : EXAMPLES.flatMap((ex, i) => (INTERN_EXAMPLES[i] ? [ex, INTERN_EXAMPLES[i]] : [ex])).slice(0, 6);
+    : EXAMPLES.flatMap((ex, i) => (INTERN_EXAMPLES[i] ? [ex, INTERN_EXAMPLES[i]] : [ex])).slice(0, 4);
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -412,17 +460,28 @@ export default function ChatPage() {
               {notes}
               {!messages && !msgError && <TranscriptSkeleton />}
               {messages?.map((m, i) => (
+                <Fragment key={m.id}>
                 <MessageView
-                  key={m.id}
                   message={m}
                   chatId={chat.id}
                   live={isRunning && i === messages.length - 1}
                   noticeRunIds={m.role === "assistant" ? runIdsOf(messages[i - 1]) : undefined}
                   last={i === messages.length - 1}
                 />
+                {checkpoint?.upto === m.id && i < messages.length - 1 && (
+                  <button
+                    type="button"
+                    onClick={() => useApp.getState().openPage({ kind: "context" })}
+                    title="Read the summary the agent works from"
+                    className={cn("flex w-full items-center gap-3 rounded text-xs text-fg-subtle hover:text-fg", FOCUS_RING)}
+                  >
+                    <span aria-hidden className="h-px flex-1 bg-border" />Older messages are summarized for the agent<span aria-hidden className="h-px flex-1 bg-border" />
+                  </button>
+                )}
+                </Fragment>
               ))}
               {showThinking && (
-                <div className="flex h-6 animate-lf-fade items-center text-fg-subtle" role="status" aria-label="The agent is thinking"><Dots /></div>
+                <div className="flex h-6 animate-lf-fade items-center gap-2 text-fg-subtle" role="status" aria-label={waitNote ?? "The agent is thinking"}><Dots />{waitNote && <span className="text-xs text-fg-muted">{waitNote}</span>}</div>
               )}
               {turnNote}
               {status?.state === "paused" && !isRunning && messages && (
@@ -465,6 +524,7 @@ export default function ChatPage() {
           draft={draft}
           setDraft={setDraft}
           onSend={send}
+          unread={unread}
           onStop={stop}
           onChatChange={replaceChat}
           onError={setActionError}
@@ -473,8 +533,8 @@ export default function ChatPage() {
         {empty && (
           <div className="mx-auto w-full max-w-[760px] animate-lf-fade px-8 pb-8">
             {(turnError || actionError) && <div className="mb-3 space-y-2">{turnNote}<ErrorNote error={actionError} /></div>}
-            <SectionHeader title="Suggestions" className="mb-0 px-3" />
-            <ul>
+            <SectionHeader title="Suggestions" className="mb-1 px-1" />
+            <ul className="grid gap-2 sm:grid-cols-2">
               {examples.map((ex) => (
                 <li key={ex.prompt}>
                   <button
@@ -484,10 +544,13 @@ export default function ChatPage() {
                       requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
                     }}
                     title={ex.prompt}
-                    className="lf-row group flex h-9 w-full min-w-0 items-center gap-3 rounded-lg px-3 text-left text-[13px] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
+                    className="lf-row group flex h-full w-full min-w-0 items-start gap-3 rounded-xl bg-surface p-3 text-left text-[13px] shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
                   >
-                    <span className="shrink-0 text-fg">{ex.title}</span>
-                    <span className="min-w-0 flex-1 truncate text-xs text-fg-subtle group-hover:text-fg-muted">{ex.prompt}</span>
+                    <span aria-hidden className="lf-tile flex size-7 shrink-0 items-center justify-center rounded-lg" style={{ "--tile": partColor(ex.part) } as CSSProperties}><ex.icon className="size-3.5" /></span>
+                    <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-fg">{ex.title}</span>
+                    <span className="mt-0.5 line-clamp-2 block text-xs leading-4 text-fg-muted">{ex.prompt}</span>
+                    </span>
                   </button>
                 </li>
               ))}

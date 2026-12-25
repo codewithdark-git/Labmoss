@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS runs(
   exit_code INTEGER, external_url TEXT, handle_json TEXT DEFAULT '{}', metrics_json TEXT DEFAULT '{}',
   note TEXT, gpu INTEGER DEFAULT 1, created_at INTEGER, started_at INTEGER, ended_at INTEGER);
 CREATE INDEX IF NOT EXISTS runs_project ON runs(project_id, created_at);
+CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
 CREATE TABLE IF NOT EXISTS notices(
   id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
   dedupe_key TEXT UNIQUE, created_at INTEGER, delivered_turn_id TEXT);
@@ -62,6 +63,9 @@ CREATE INDEX IF NOT EXISTS experiments_project ON experiments(project_id, create
 CREATE TABLE IF NOT EXISTS lessons(
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, text TEXT NOT NULL,
   experiment_id TEXT, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS chat_state(
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, key TEXT NOT NULL, value_json TEXT NOT NULL,
+  PRIMARY KEY(chat_id, key));
 CREATE TABLE IF NOT EXISTS kaggle_quota(
   id INTEGER PRIMARY KEY CHECK (id = 1), fetched_at INTEGER, used_s REAL, total_s REAL,
   refresh_at TEXT, source TEXT, raw TEXT);
@@ -82,6 +86,11 @@ const COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE projects ADD COLUMN settings_json TEXT DEFAULT '{}'",
     "ALTER TABLE chats ADD COLUMN effort TEXT DEFAULT 'medium'",
     "ALTER TABLE chats ADD COLUMN autoresearch INTEGER DEFAULT 0",
+    "ALTER TABLE lessons ADD COLUMN kind TEXT DEFAULT 'lesson'",
+    "ALTER TABLE lessons ADD COLUMN chat_id TEXT",
+    "ALTER TABLE lessons ADD COLUMN updated_at INTEGER",
+    "ALTER TABLE experiments ADD COLUMN area TEXT DEFAULT ''",
+    "ALTER TABLE experiments ADD COLUMN expected REAL",
 ];
 
 /// Data migrations, idempotent, run at every start after the column migrations.
@@ -203,6 +212,9 @@ pub struct ResearchGoal {
     pub max_runs: Option<u32>,
     /// AutoResearch may use Kaggle GPUs (otherwise it runs CPU-only on Kaggle).
     pub allow_gpu: bool,
+    /// The agent set this goal, not the user.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
 }
 
 fn row_project(r: &rusqlite::Row) -> rusqlite::Result<Project> {
@@ -363,6 +375,8 @@ pub enum Part {
         ended_at: Option<i64>,
     },
     Error { text: String },
+    /// Something the user wrote while the agent was working, where the agent read it.
+    Said { id: String, text: String },
     /// A background event delivered to the agent (run finished, run needs attention, …).
     /// Rendered as a compact card; the agent sees the accompanying hidden text part.
     Notice {

@@ -21,6 +21,8 @@ pub enum Shell {
     Bash,
     /// `python -c` code written to a .py file and run with that Python.
     Python,
+    /// One plain program call, started directly: no shell in between that Windows could refuse to start.
+    Program,
 }
 
 impl Shell {
@@ -30,6 +32,7 @@ impl Shell {
             Shell::PowerShell => "powershell",
             Shell::Bash => "bash",
             Shell::Python => "python",
+            Shell::Program => "none (started directly)",
         }
     }
 }
@@ -201,13 +204,49 @@ pub fn plan_with(command: &str, requested: Option<&str>, bash: bool) -> Result<P
         }
         _ => auto(command, bash),
     };
+    if shell == Shell::Cmd && !matches!(req.as_str(), "cmd" | "cmd.exe" | "batch") {
+        if let Some((program, args)) = direct(command, is_program) {
+            return Ok(Plan { shell: Shell::Program, text: args, program });
+        }
+    }
     let program = String::new();
     match shell {
         Shell::PowerShell => Ok(Plan { shell, text: for_powershell(command), program }),
         Shell::Cmd => Ok(Plan { shell, text: for_cmd(command)?, program }),
         Shell::Bash => Ok(Plan { shell, text: command.to_string(), program }),
-        Shell::Python => unreachable!("handled above"),
+        Shell::Python | Shell::Program => unreachable!("handled above"),
     }
+}
+
+/// The program and its arguments, when `command` is one plain call that means the same without cmd.exe:
+/// no pipe, redirection, variable, chain or wildcard, and a real program rather than a word of cmd.exe.
+fn direct(command: &str, is_program: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    if command.contains(['&', '|', '<', '>', '^', '%', '\n']) || command.matches('"').count() % 2 != 0 {
+        return None;
+    }
+    let (program, args) = match command.strip_prefix('"') {
+        Some(rest) => rest.split_once('"')?,
+        None => command.split_once(char::is_whitespace).unwrap_or((command, "")),
+    };
+    is_program(program).then(|| (program.to_string(), args.trim().to_string()))
+}
+
+/// Python (the project's own is first on PATH when it starts) or an .exe of this PC. Words of cmd.exe such
+/// as `dir`, scripts such as npm.cmd and paths below the project folder stay with cmd.exe.
+fn is_program(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo", "endlocal", "erase", "exit", "for", "ftype",
+        "goto", "if", "md", "mkdir", "mklink", "move", "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+        "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+    ];
+    let low = name.to_ascii_lowercase();
+    if matches!(low.trim_end_matches(".exe"), "python" | "python3" | "py") {
+        return true;
+    }
+    if name.is_empty() || WORDS.contains(&low.as_str()) || (name.contains(['/', '\\']) && !Path::new(name).is_absolute()) {
+        return false;
+    }
+    proc::which(name).and_then(|p| p.extension().map(|x| x.eq_ignore_ascii_case("exe"))).unwrap_or(false)
 }
 
 fn auto(command: &str, bash: bool) -> Shell {
@@ -367,6 +406,12 @@ pub fn command(plan: &Plan, script_path: &Path) -> Result<tokio::process::Comman
         c.arg(&py);
         return Ok(c);
     }
+    #[cfg(windows)]
+    if plan.shell == Shell::Program {
+        let mut c = proc::command(&plan.program);
+        c.raw_arg(&plan.text);
+        return Ok(c);
+    }
     if plan.shell == Shell::Bash {
         let sh = script_path.with_extension("sh");
         write(&sh, &format!("{}\n", plan.text))?;
@@ -396,13 +441,13 @@ pub fn command(plan: &Plan, script_path: &Path) -> Result<tokio::process::Comman
             c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(script_path);
             Ok(c)
         }
-        Shell::Bash | Shell::Python => unreachable!("handled above"),
+        Shell::Bash | Shell::Python | Shell::Program => unreachable!("handled above"),
     }
     #[cfg(not(windows))]
     {
         let _ = script_path;
         let mut c = proc::command("sh");
-        c.arg("-c").arg(&plan.text);
+        c.arg("-c").arg(format!("{} {}", plan.program, plan.text).trim());
         Ok(c)
     }
 }
@@ -426,12 +471,14 @@ pub fn spawn_error(e: &std::io::Error, shell: Shell) -> String {
         Shell::PowerShell => "Windows PowerShell",
         Shell::Bash => "bash (Git for Windows)",
         Shell::Python => "Python",
+        Shell::Program => "this program",
     };
     match e.raw_os_error() {
         Some(5) => format!(
             "Windows refused to start {what} (Access is denied, also on a second try). Security software is the usual cause: \
              Smart App Control, a Microsoft Defender attack-surface rule or an antivirus blocking Labmoss from starting programs. \
-             Allow Labmoss there, then try again."
+             Allow Labmoss there, or restart Labmoss as administrator from the chat's permission menu. Plain program calls such as \
+             `python train.py` start without cmd.exe, so prefer them over pipes and chains."
         ),
         Some(2) | Some(3) => format!("{what} was not found on this PC ({e})."),
         _ => format!("could not start {what}: {e}"),
@@ -535,7 +582,11 @@ pub fn hint(shell: Shell, output: &str) -> Option<String> {
         return Some("Windows PowerShell 5.1 could not parse this command, so nothing ran. For cmd syntax pass shell: \"cmd\".".into());
     }
     if re!(r"(?i)access is denied|requires elevation|run as administrator|PermissionDenied|WinError 5\b").is_match(&tail) {
-        return Some("Windows refused access. Labmoss runs without administrator rights on purpose: use a folder the user owns (the project, or pip install --user). If administrator rights are really needed, tell the user the exact command to run and why.".into());
+        return Some(if crate::elevate::is_admin() {
+            "Windows refused access although Labmoss runs as administrator: the file is in use, or belongs to the system.".into()
+        } else {
+            "Windows refused access. Use a folder the user owns (the project, or pip install --user). If administrator rights are really needed, say why: the user can restart Labmoss as administrator from the chat's permission menu.".into()
+        });
     }
     None
 }
@@ -545,7 +596,45 @@ mod tests {
     use super::*;
 
     fn shell_of(c: &str) -> Shell {
-        plan_with(c, None, false).unwrap().shell
+        match plan_with(c, None, false).unwrap().shell {
+            // A plain call: the same line without cmd.exe around it.
+            Shell::Program => Shell::Cmd,
+            s => s,
+        }
+    }
+
+    #[test]
+    fn a_plain_program_needs_no_shell() {
+        let known = |n: &str| ["python", "git", "C:\\Program Files\\x\\a.exe"].contains(&n);
+        let of = |c: &str| direct(c, known);
+        assert_eq!(of("python train.py --note \"a b\""), Some(("python".into(), "train.py --note \"a b\"".into())));
+        assert_eq!(of("\"C:\\Program Files\\x\\a.exe\" --v"), Some(("C:\\Program Files\\x\\a.exe".into(), "--v".into())));
+        assert_eq!(of("git"), Some(("git".into(), String::new())));
+        for c in ["python a.py | more", "python a.py > log", "python a.py && git status", "python %X%", "dir", "npm install", "python \"a"] {
+            assert_eq!(of(c), None, "{c}");
+        }
+        assert!(is_program("python") && !is_program("dir") && !is_program("echo") && !is_program(".venv\\Scripts\\python.exe"));
+        // Asked for by name, cmd.exe is used.
+        assert_eq!(plan_with("python a.py", Some("cmd"), false).unwrap().shell, Shell::Cmd);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_direct_start_passes_arguments_like_cmd() {
+        let dir = std::env::temp_dir().join(crate::db::new_id("direct"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b.py"), "import sys; print(sys.argv[1:])").unwrap();
+        let line = "python \"a b.py\" --x \"1 2\" --p C:\\tmp\\";
+        let mut seen = Vec::new();
+        for (shell, expect) in [(None, Shell::Program), (Some("cmd"), Shell::Cmd)] {
+            let p = plan_with(line, shell, false).unwrap();
+            assert_eq!(p.shell, expect);
+            let out = command(&p, &dir.join("c.ps1")).unwrap().current_dir(&dir).output().await.unwrap();
+            seen.push(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        assert!(seen[0].contains("'1 2'"), "{seen:?}");
+        assert_eq!(seen[0], seen[1]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -580,7 +669,7 @@ mod tests {
             assert_eq!(on(c), Shell::Bash, "{c}");
         }
         // Still cmd or PowerShell: plain program calls and PowerShell syntax.
-        assert_eq!(on("python train.py --lr 1e-3"), Shell::Cmd);
+        assert_eq!(on("python train.py --lr 1e-3"), Shell::Program);
         assert_eq!(on("python a.py || echo failed"), Shell::Cmd);
         assert_eq!(on("Get-Content a.txt | Select-Object -First 3"), Shell::PowerShell);
         assert_eq!(on("Get-ChildItem | grep x"), Shell::PowerShell);
@@ -598,7 +687,7 @@ mod tests {
         let p = plan_with("py -c 'import os\nprint(''it''s'')'", Some("cmd"), false).unwrap();
         assert_eq!((p.shell, p.text.as_str()), (Shell::Python, "import os\nprint('it's')"));
         // One line, or more than the python call, keeps the normal route.
-        assert_eq!(plan_with("python -c \"print(1)\"", None, false).unwrap().shell, Shell::Cmd);
+        assert_eq!(plan_with("python -c \"print(1)\"", None, false).unwrap().shell, Shell::Program);
         assert_eq!(plan_with("cd x && python -c \"a\nb\"", None, false).unwrap().shell, Shell::PowerShell);
         assert_eq!(plan_with("python -c \"a\nb\"", Some("powershell"), false).unwrap().shell, Shell::PowerShell);
     }

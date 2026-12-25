@@ -758,11 +758,15 @@ fn opencode_permission(perm: &str, run_command: &str) -> Option<Value> {
             // Last matching rule wins, so the catch-all comes first.
             let mut bash = serde_json::Map::new();
             bash.insert("*".into(), json!("deny"));
-            for p in ["git status*", "git diff*", "git log*", "ls*", "dir*", "nvidia-smi*"] {
+            // Exact commands, or the command and its arguments: never a bare prefix ("ls*" would
+            // allow "lsx"). No git: the agent may edit .git/config, whose hooks git would run.
+            for p in ["ls", "dir", "nvidia-smi"] {
                 bash.insert(p.into(), json!("allow"));
+                bash.insert(format!("{p} *"), json!("allow"));
             }
             if let Some(cmd) = simple_run_command(run_command) {
-                bash.insert(format!("{cmd}*"), json!("allow"));
+                bash.insert(cmd.to_string(), json!("allow"));
+                bash.insert(format!("{cmd} *"), json!("allow"));
             }
             Some(json!({ "edit": "allow", "bash": Value::Object(bash), "webfetch": "allow" }))
         }
@@ -1103,6 +1107,17 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     }
 
     let perm = norm_perm(&ctx.chat.permission_mode).unwrap_or_else(|| norm_perm(&cfg.permission_mode).unwrap_or("ask"));
+    // Labmoss does not see this agent's single steps, so with administrator rights it asks once per turn.
+    // Only full access goes without asking.
+    if perm != "full" && crate::elevate::is_admin() {
+        let id = crate::db::new_id("admin");
+        ctx.sink.tool_start(&id, "start_as_admin", &serde_json::json!({ "agent": def.name }).to_string());
+        let answer = ctx.sink.ask(&id, &ctx.cancel, ctx.chat.autoresearch).await;
+        if answer != crate::chats::Answer::Yes {
+            return Ok(TurnOutcome { native_session_id: non_empty(ctx.chat.native_session_id.clone()) });
+        }
+        ctx.sink.tool_update(&id, "done", Some("Allowed for this turn."));
+    }
     let mut model = non_empty(ctx.chat.model.clone()).or_else(|| cfg.model.clone());
     let extra = match cfg.extra_args.as_deref().map(split_args).transpose() {
         Ok(v) => v.unwrap_or_default(),
@@ -1159,7 +1174,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         None => "You are running as a local CLI agent; edit files directly in the project folder.".to_string(),
     };
     let hint = if def.kind == Kind::Pi { hint + &pi_hint(perm, &extra) } else { hint };
-    let playbook = crate::agents::playbook(&ctx.project, &hint) + &crate::agents::project_instructions(&ctx.project);
+    let playbook = crate::agents::playbook(&ctx.project, &hint) + &crate::agents::project_instructions(&ctx.project)
+        + &crate::memory::prompt_block(&crate::memory::list(&ctx.state, &ctx.project.id).unwrap_or_default());
     let mut env = config_env(def.id, &cfg);
 
     let session = non_empty(ctx.chat.native_session_id.clone());
@@ -2525,7 +2541,11 @@ mod tests {
         assert_eq!(cfg("ask")["permission"]["edit"], "allow");
         let auto = cfg("auto");
         assert_eq!(auto["permission"]["bash"]["*"], "deny");
-        assert_eq!(auto["permission"]["bash"]["python train.py*"], "allow");
+        assert_eq!(auto["permission"]["bash"]["python train.py"], "allow");
+        assert_eq!(auto["permission"]["bash"]["python train.py *"], "allow");
+        assert!(auto["permission"]["bash"]["python train.py*"].is_null());
+        assert!(auto["permission"]["bash"]["git status*"].is_null());
+        assert_eq!(auto["permission"]["bash"]["ls *"], "allow");
         assert_eq!(cfg("plan")["permission"]["edit"], "deny");
         assert_eq!(cfg("full"), Value::Null);
         assert!(opencode_permission("auto", "python a.py && rm x").unwrap()["permission"].is_null());

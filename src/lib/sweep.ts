@@ -1,0 +1,83 @@
+// Turning one command into several (a sweep), and saying how commands differ. No dependencies, tested.
+
+export interface Variant { command: string; label: string }
+
+/** Most runs one sweep may start. */
+export const SWEEP_MAX = 24;
+
+/** `{a,b,c}` groups of a command: at least two choices, no spaces around them needed, no nesting. */
+const GROUP = /\{([^{}]*,[^{}]*)\}/g;
+
+/** What the choice belongs to: the flag before it (`--lr {…}`, `--lr={…}`, `lr={…}`), else its position. */
+function nameBefore(before: string, n: number): string {
+  const m = /(?:(?:^|\s)--?([A-Za-z_][\w.-]*)[=\s]+|(?:^|\s)([A-Za-z_][\w.-]*)=)["']?$/.exec(before);
+  return m ? m[1] ?? m[2] : `v${n}`;
+}
+
+/**
+ * Every combination of the `{a,b}` groups in a command. A command without groups gives one variant with
+ * an empty label. More than `SWEEP_MAX` combinations gives `null`: the caller says so.
+ */
+export function expandSweep(command: string): Variant[] | null {
+  const groups: { at: number; len: number; choices: string[]; name: string }[] = [];
+  for (const m of command.matchAll(GROUP)) {
+    const choices = m[1].split(",").map((c) => c.trim());
+    // `${a,b}` is a shell variable form, and an empty choice is almost always a mistake.
+    if (command[m.index - 1] === "$" || choices.some((c) => !c)) continue;
+    groups.push({ at: m.index, len: m[0].length, choices: [...new Set(choices)], name: nameBefore(command.slice(0, m.index), groups.length + 1) });
+  }
+  if (!groups.length) return [{ command, label: "" }];
+  const total = groups.reduce((n, g) => n * g.choices.length, 1);
+  if (total > SWEEP_MAX) return null;
+  const out: Variant[] = [];
+  const pick = new Array<number>(groups.length).fill(0);
+  for (let i = 0; i < total; i++) {
+    let cmd = "", from = 0;
+    groups.forEach((g, k) => { cmd += command.slice(from, g.at) + g.choices[pick[k]]; from = g.at + g.len; });
+    out.push({ command: cmd + command.slice(from), label: groups.map((g, k) => `${g.name}=${g.choices[pick[k]]}`).join(" ") });
+    // Count up with the last group fastest, so runs come in the order the choices were written.
+    for (let k = groups.length - 1; k >= 0; k--) {
+      if (++pick[k] < groups[k].choices.length) break;
+      pick[k] = 0;
+    }
+  }
+  return out;
+}
+
+/** A command as words; quotes keep words together. */
+function words(command: string): string[] {
+  return (command.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((w) => w.replace(/^(["'])(.*)\1$/, "$2"));
+}
+
+/** Named settings of a command (`--lr 3e-4`, `--lr=3e-4`, `lr=3e-4`, `--amp`) and the other words. */
+function settings(command: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const w = words(command);
+  let free = 0;
+  for (let i = 0; i < w.length; i++) {
+    const eq = /^(?:--?)?([A-Za-z_][\w.-]*)=(.*)$/.exec(w[i]);
+    if (eq) { out.set(eq[1], eq[2]); continue; }
+    const flag = /^--?([A-Za-z_][\w.-]*)$/.exec(w[i]);
+    if (flag) {
+      const next = w[i + 1];
+      if (next != null && !/^--?[A-Za-z_]/.test(next)) { out.set(flag[1], next); i++; } else out.set(flag[1], "on");
+      continue;
+    }
+    out.set(`#${free++}`, w[i]);
+  }
+  return out;
+}
+
+/** For each command, only what it does differently from the others: "lr=3e-4 bs=64". Empty when all are the same. */
+export function commandDiffs(commands: string[]): string[] {
+  const maps = commands.map(settings);
+  const keys = [...new Set(maps.flatMap((m) => [...m.keys()]))];
+  const differing = keys.filter((k) => new Set(maps.map((m) => m.get(k) ?? "")).size > 1);
+  return maps.map((m) => differing.map((k) => {
+    const v = m.get(k);
+    return k.startsWith("#") ? v ?? "" : v == null ? `no ${k}` : v === "on" ? k : `${k}=${v}`;
+  }).filter(Boolean).join(" "));
+}
+
+/** Lower is better for losses and errors, higher for everything else. */
+export const lowerIsBetter = (metric: string) => /loss|err|perplex|ppl|mse|mae|rmse|wer|cer|fid|nll|bpd|bpc|distance|regret/i.test(metric);

@@ -1,6 +1,7 @@
 // Left sidebar. Outside a project it is the app home (Projects, Literature, Skills, Settings and
 // the project list). With a project open it shows only that project: its pages and its chats.
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { partColor, projectColor, type Part } from "../lib/theme";
+import { type CSSProperties, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   BookOpen, Bot, ChevronLeft, FlaskConical, FolderPlus, GraduationCap, LayoutGrid, MessagesSquare, MoreHorizontal, Plus,
   Search, Settings as SettingsIcon, SlidersHorizontal, Sparkles, SquarePen, Target, X,
@@ -81,9 +82,9 @@ function RunCount({ n }: { n: number }) {
 }
 
 function NavItem({
-  icon: Icon, label, active, onClick, children, title,
+  icon: Icon, label, active, onClick, children, title, part,
 }: {
-  icon: typeof MessagesSquare; label: string; active: boolean; onClick: () => void; children?: ReactNode; title?: string;
+  icon: typeof MessagesSquare; label: string; active: boolean; onClick: () => void; children?: ReactNode; title?: string; part?: Part;
 }) {
   return (
     <button
@@ -93,7 +94,7 @@ function NavItem({
       aria-current={active ? "page" : undefined}
       className={cn(ROW, active ? ROW_ON : ROW_IDLE)}
     >
-      <Icon className="size-4 shrink-0" />
+      <Icon className="size-4 shrink-0" style={part ? { color: partColor(part) } : undefined} />
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {children}
     </button>
@@ -104,7 +105,8 @@ function ProjectInitial({ p }: { p: Project }) {
   return (
     <span
       aria-hidden
-      className="flex size-5 shrink-0 items-center justify-center rounded-md bg-chrome-selected text-[11px] font-semibold leading-none text-fg-muted"
+      className="lf-tile flex size-5 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold leading-none"
+      style={{ "--tile": projectColor(p.id) } as CSSProperties}
     >
       {(p.name.trim().charAt(0) || "P").toUpperCase()}
     </span>
@@ -124,10 +126,10 @@ function HomeNav({ onNewProject }: { onNewProject: () => void }) {
   return (
     <nav className="flex min-h-0 flex-1 animate-lf-fade flex-col" aria-label="Sections">
       <div className="space-y-px px-2">
-        <NavItem icon={LayoutGrid} label="Projects" active={view === "dashboard"} onClick={() => setView("dashboard")} />
-        <NavItem icon={BookOpen} label="Literature" active={view === "literature"} onClick={() => setView("literature")} />
-        <NavItem icon={Sparkles} label="Skills" active={view === "skills"} onClick={() => setView("skills")} />
-        <NavItem icon={SettingsIcon} label="Settings" active={view === "settings"} onClick={() => setView("settings")} />
+        <NavItem icon={LayoutGrid} label="Projects" part="home" active={view === "dashboard"} onClick={() => setView("dashboard")} />
+        <NavItem icon={BookOpen} label="Literature" part="papers" active={view === "literature"} onClick={() => setView("literature")} />
+        <NavItem icon={Sparkles} label="Skills" part="skills" active={view === "skills"} onClick={() => setView("skills")} />
+        <NavItem icon={SettingsIcon} label="Settings" part="settings" active={view === "settings"} onClick={() => setView("settings")} />
       </div>
 
       <div className="mt-4">
@@ -182,6 +184,7 @@ function HomeNav({ onNewProject }: { onNewProject: () => void }) {
 
 // ---------- project ----------
 
+const PAGE_PART: Partial<Record<View, Part>> = { runs: "runs", research: "research", literature: "papers", skills: "skills", "project-settings": "settings" };
 const PROJECT_PAGES: { view: View; label: string; icon: typeof MessagesSquare }[] = [
   { view: "runs", label: "Runs", icon: FlaskConical },
   { view: "research", label: "Research", icon: Target },
@@ -428,7 +431,7 @@ function ProjectNav({ project }: { project: Project }) {
         </div>
 
         {PROJECT_PAGES.map((pg) => (
-          <NavItem key={pg.view} icon={pg.icon} label={pg.label} active={view === pg.view} onClick={() => setView(pg.view)}>
+          <NavItem key={pg.view} part={PAGE_PART[pg.view]} icon={pg.icon} label={pg.label} active={view === pg.view} onClick={() => setView(pg.view)}>
             {pg.view === "runs" && !!signal?.activeRuns && <RunCount n={signal.activeRuns} />}
           </NavItem>
         ))}

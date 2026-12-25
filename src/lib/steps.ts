@@ -35,7 +35,7 @@ export function segments(parts: Part[]): Segment[] {
       planShown = true;
       return;
     }
-    if (p.type === "error" || p.type === "notice" || (p.type === "tool" && p.name === "propose_plan" && p.status !== "error")) {
+    if (p.type === "error" || p.type === "notice" || p.type === "said" || (p.type === "tool" && p.name === "propose_plan" && p.status !== "error")) {
       out.push({ type: "block", key, part: p });
       return;
     }
@@ -116,4 +116,19 @@ export function workSpan(parts: Part[], startedAt: number): number | null {
   if (!ends.length) return null;
   const ms = Math.max(...ends) - startedAt;
   return ms > 0 ? ms : null;
+}
+
+const truthy = (v: unknown) => v === true || (typeof v === "string" && /^(true|1|yes)$/i.test(v.trim()));
+
+/** The replacements in an edit call: a list of edits, or one edit in the shapes agents use. */
+export function editPairs(input: Record<string, unknown>): { old: string; new: string; all?: true }[] {
+  const text = (o: Record<string, unknown>, ...ks: string[]) => {
+    for (const k of ks) if (typeof o[k] === "string") return o[k] as string;
+    return "";
+  };
+  const list = Array.isArray(input.edits) ? (input.edits as unknown[]) : [input];
+  return list
+    .filter((e): e is Record<string, unknown> => !!e && typeof e === "object")
+    .map((e) => ({ old: text(e, "old_text", "old_string", "oldText"), new: text(e, "new_text", "new_string", "newText"), ...(truthy(e.replace_all ?? e.replaceAll) && { all: true as const }) }))
+    .filter((p) => p.old || p.new);
 }

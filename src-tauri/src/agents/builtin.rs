@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::chats::{self, cap_output, TurnCtx, TurnOrigin, TurnOutcome};
+use crate::checkpoint::Checkpoint;
 use crate::compute::{self, LaunchInput, Run};
 use crate::db::{self, Part, Project};
 use crate::llm::{self, StreamEvent};
@@ -25,9 +26,31 @@ use crate::state::SharedState;
 
 const MAX_STEPS: usize = 40;
 /// Identical tool calls in a row before the loop guard tells the model to change strategy.
-const LOOP_GUARD_REPEATS: usize = 3;
 /// Hard ceiling on model calls per turn, including steps not counted against MAX_STEPS.
 const MAX_ITERATIONS: usize = MAX_STEPS + 20;
+/// Times one turn may shorten the chat after the model said it is too long.
+const MAX_SHORTEN: usize = 2;
+/// Times one turn continues a cut-off answer by itself.
+const MAX_CONTINUES: usize = 2;
+/// Times one turn is reminded that its plan has open items.
+const MAX_REMINDERS: usize = 1;
+/// The result of a step that needed an approval nobody was there to give.
+const NOBODY: &str = "Not run: this step needs the user's approval and nobody answered. Go on without it, and do not ask for it again in this turn. \
+    Look at files with read_file and search_files. To compute something from the data, write a small .py file and start it with launch_run: \
+    a few short runs on this PC that only look at the data do not use up the budget.";
+/// How often one turn of an AutoResearch loop is told that the loop is not finished.
+const MAX_PUSHES: usize = 2;
+/// How often one turn may write a run notice itself before the turn just ends there.
+const MAX_INVENTED: usize = 2;
+
+/// Where a reply starts to imitate a notice of Labmoss.
+fn invented_notice(content: &str) -> Option<usize> {
+    const MARK: &str = "[Labmoss notice";
+    content.match_indices(MARK).map(|(i, _)| i).find(|&i| content[..i].trim_end_matches([' ', '*', '>', '#', '`']).chars().last().is_none_or(|c| c == '\n'))
+}
+/// Tool calls cut off by the output limit in a row before the turn ends.
+const MAX_CUT_CALLS: usize = 3;
+const CUT_CALL: &str = "Not run: your reply hit the output limit, so this call is incomplete. Send it again in smaller parts. For a long file, write a short first version with write_file, then add the rest with edit_file.";
 /// Tokens kept free besides max_output_tokens (estimate error, provider overhead).
 const SAFETY_TOKENS: usize = 2_000;
 /// Tool outputs from this many most recent turns stay verbatim in history.
@@ -46,6 +69,8 @@ const KNOWN_RUNS_MAX: usize = 10;
 const SHELL_DEFAULT_TIMEOUT: u64 = 120;
 const SHELL_MAX_TIMEOUT: u64 = 1800;
 const SHELL_MAX_CAPTURE: usize = 4 * 1024 * 1024;
+/// Of that, how much of the start of the output is kept when the middle has to go.
+const SHELL_HEAD: usize = 512 * 1024;
 const SETUP_ENV_PY: &str = include_str!("../../assets/lf_setup_env.py");
 /// A command that prints nothing new and uses almost no CPU for this long is reported as stuck
 /// (it keeps running in the background); sooner when its last line asks for typed input.
@@ -145,7 +170,7 @@ sub-agent and fix what it finds. Smoke-test before long or GPU runs. Verify ever
 - Research first: delegate to the researcher sub-agent (papers, Hub models and datasets); inspect datasets with inspect_dataset.\n\
 - Use matching skills (use_skill) and follow them.\n\
 - Work in the research memory: make sure a research goal is set (set_research_goal), record every run with \
-record_experiment, build on the best branch, distill lessons with add_lesson. Each idea must beat the archive.\n\
+record_experiment, build on the best branch, distill lessons with remember. Each idea must beat the archive.\n\
 - Review code with the reviewer sub-agent before every training launch; smoke-test before long or GPU runs.\n\
 - Iterate: after a run, compare with the archive and propose (and, if the user asked you to keep going, launch) the next experiment.\n\
 - Push good runs to the Hugging Face Hub with hub_push when the user has connected an account.\n",
@@ -185,7 +210,8 @@ const ML_EXECUTE: &str = r#"3. Inspect every dataset with inspect_dataset before
    the user has connected Hugging Face. End with the metrics, the Hub link and the next step.
 "#;
 
-/// The safety rules alone (steps 3, 4, the smoke test of 5, and 7), for quick turns.
+/// The safety rules alone (steps 3, 4, the smoke test of 5, and 7), for quick turns. Names only
+/// tools in [`LEAN_TOOLS`].
 const ML_SAFETY: &str = r#"- Check a dataset's real split and column names (inspect_dataset) before writing code for it.
 - Scripts fail fast (assert columns and files exist), save outputs under $LF_OUT and print metrics as ::lf:: JSON lines.
 - Smoke-test (1-2 steps, tiny subset) before any long or GPU run, then launch exactly the tested file.
@@ -237,7 +263,7 @@ const TOOL_GUIDANCE_TEMPLATE: &str = r#"
 Tools (all paths are relative to the project folder; you cannot touch files outside it):
 - search_files finds text or a regex in project files (path:line: text); list_files / read_file inspect the project before
   changing it. read_file returns numbered lines: read the ranges you need, not whole large files.
-- write_file creates or overwrites a whole file; edit_file replaces one exact, unique snippet (include enough context).
+- write_file creates or overwrites a whole file; edit_file changes snippets: put all changes to one file in one call.
 {SHELL}- launch_run starts a tracked experiment run (immutable snapshot of the project) on local or kaggle; run_status inspects it.
 - wait_for_run parks this chat on a live run: Labmoss starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
@@ -247,11 +273,21 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - Data: find_dataset (Hugging Face + Kaggle), inspect_dataset (size, columns, rows, licence), then {DATA}
   Private and gated data works through the accounts connected in Settings: never ask for a token, never print one, and
   never write one into code. Check the real columns before writing code. If access is refused, say exactly what the user must do.
+- remember saves what a later chat of this project needs and cannot find in its files: what the user prefers, a decision and
+  its reason, a fact that took work to find out, a lesson from a failure. One short sentence each, saved when you learn it.
+  Not what the code, NOTES.md or a run already records, and not what only matters now. Correct an entry with replaces;
+  forget removes a wrong one.
 - save_paper saves a paper that matters for this project to its Literature page (title, url, a one-line note on why). Save the papers you rely on.
 Long runs: after launch_run (or when a command moves to the background), do not poll run_status. Call wait_for_run with the
 run id, then end your turn with a short update for the user in plain words (2 to 4 sentences): what is running and why,
 what you learned so far (including anything that failed and its cause), what you expect and roughly how long it takes,
 and what you will do with the result. Never end with only "I'll report back". run_status is throttled to once per 45 s per run.
+Experiments: change one thing per run and keep the rest fixed (data, eval, seed, budget), so a difference has one cause.
+Check new code with a short smoke run before the full one. To choose between settings, launch one run per setting with a
+note that names it, then call compare_runs: judge by its table, not by memory, and say which run a number is compared to.
+Several runs: launch them all, then call wait_for_run once with all run_ids; you get one turn when the last one ends (at once if one fails).
+Big questions: split them and delegate the parts to several sub-agents in one reply, for example papers, the code and past runs. They
+work at the same time and keep your own context small. Join their answers yourself, and say where they disagree.
 When a run or command fails:
 1. Tell the user in two or three sentences what happened, the line that shows it and the likely cause, in plain words.
 2. Find your own way around it: look at the code and the log, then make ONE real change that addresses the cause.
@@ -260,10 +296,12 @@ When a run or command fails:
    attempt showed, and 2-3 options with the one you recommend.
 4. Changing what the user asked for (a smaller model, less data, another metric) needs their OK; a smaller batch with
    gradient accumulation, a package install or a code fix does not.
-5. When a fix works, or you give up, save it with add_lesson if it can happen again.
+5. When a fix works, or you give up, save it with remember (kind lesson) if it can happen again.
 If the user asks for progress, call run_status and answer with the step, the latest metrics, the time so far and what comes next.
 Depending on the chat's permission mode, some actions wait for the user's approval; if one is denied, adapt
 instead of retrying the same thing.
+Ask for independent reads in ONE reply (several read_file, search_files, search_papers, web_search or fetch_url calls
+together): they run at the same time and cost one request instead of several. Calls that change something go one by one.
 The user sees your steps grouped, with your text between the groups. Before a group of steps write one or two plain sentences
 on what you are about to do and why; after a result that matters, say what it means. Do not narrate every single call.
 Be concise. When you finish, summarize what you did and the results. Never end with a question unless you are blocked
@@ -271,7 +309,8 @@ on something only the user can decide or provide.
 "#;
 
 const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the project folder (quick checks, pip installs, short scripts).
-  The shell is picked from the syntax: cmd.exe for plain program calls, Windows PowerShell 5.1 for PowerShell syntax,
+  A plain program call (python train.py --lr 0.1) starts directly, without a shell. Otherwise the shell is picked from
+  the syntax: cmd.exe, Windows PowerShell 5.1 for PowerShell syntax,
   and the bash of Git for Windows for Linux-style commands (grep, tail, ls -la, 2>/dev/null) when it is installed; a
   multi-line python -c runs from a .py file. Pass shell to force one. To look at files, prefer read_file and list_files
   over shell commands. For more than a few lines of Python, write a .py file and run it.
@@ -281,7 +320,8 @@ const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the 
   Never run interactive commands (huggingface-cli login, modal setup, wizards, anything waiting for a key): nothing
   can type into them. Hugging Face and Kaggle accounts already reach tracked runs; for other services ask the user.
   A command that goes quiet with no CPU use is reported as stuck within about 30 s: read the reason, then try another way.
-  Nothing runs as administrator. If a command truly needs that, give the user the exact command and the reason.
+  If Windows refuses access, or a command needs administrator rights, use what already works in the project folder first.
+  If it truly needs them, say so: the user can restart Labmoss as administrator from the chat's permission menu.
   Long training jobs belong in launch_run, not run_shell. A command that outlives its timeout is not killed: it keeps
   running in the background as a tracked local run, and you are notified when it ends.
 ";
@@ -352,6 +392,9 @@ fn env_violation(name: &str, args: &Value, project: &Project) -> Option<String> 
     let env = remote_env(project)?;
     let label = backend_label(&env);
     match name {
+        "setup_python_env" => Some(format!(
+            "Not allowed: this project's environment is {label}, so nothing is installed on this PC. Install packages in the run's command on {label} instead."
+        )),
         "run_shell" => Some(format!(
             "Not allowed: this project's environment is {label}, so nothing runs on this PC. Launch the command on {label} with launch_run instead."
         )),
@@ -384,8 +427,8 @@ and then write the final report. Never reply NOTHING_NEW in AutoResearch.
 "#;
 
 const RESUME_GUIDANCE: &str = r#"
-## Resuming after Labmoss was closed
-Labmoss was closed since your last work in this chat, so your last turn may be unfinished. If the user asks to
+## Resuming an interrupted turn
+Labmoss was closed or lost its connection during your last work in this chat, so your last turn may be unfinished. If the user asks to
 continue, pick up where it stopped:
 - Check first what exists: run_status for the runs you launched, and the files you were writing. A step marked
   "Interrupted" may have done part of its work.
@@ -403,38 +446,31 @@ launch new runs if the user already asked you to keep iterating, or to fix and r
 NOTHING_NEW and nothing else.
 "#;
 
+/// The provider and model a chat uses.
+fn model_of(st: &SharedState, chat: &db::Chat) -> Result<(llm::Provider, String), String> {
+    let own = chat.provider_id.as_deref().filter(|s| !s.is_empty()).and_then(|id| llm::get_provider(st, id).ok());
+    let provider = own.or_else(|| llm::default_provider(st)).ok_or("No LLM provider configured. Add one in Settings → LLM providers.")?;
+    let model = chat.model.clone().filter(|m| !m.trim().is_empty()).or_else(|| provider.default_model.clone()).filter(|m| !m.trim().is_empty());
+    match model {
+        Some(m) => Ok((provider, m)),
+        None => Err(format!(
+            "No model selected for provider \"{}\". Pick a model for this chat, or set a default model in Settings → LLM providers (use Test to load the model list).",
+            provider.name
+        )),
+    }
+}
+
 pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let st = ctx.state.clone();
     let cancel = ctx.cancel.clone();
 
-    // ---- provider + model ----
-    let provider = match ctx.chat.provider_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(id) => match llm::get_provider(&st, id) {
-            Ok(p) => Some(p),
-            Err(_) => llm::default_provider(&st),
-        },
-        None => llm::default_provider(&st),
-    };
-    let Some(provider) = provider else {
-        ctx.sink.error("No LLM provider configured. Add one in Settings → LLM providers.");
-        ctx.sink.flush(true);
-        return Ok(TurnOutcome::default());
-    };
-    let model = ctx
-        .chat
-        .model
-        .clone()
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| provider.default_model.clone())
-        .filter(|m| !m.trim().is_empty());
-    let Some(model) = model else {
-        let msg = format!(
-            "No model selected for provider \"{}\". Pick a model for this chat, or set a default model in Settings → LLM providers (use Test to load the model list).",
-            provider.name
-        );
-        ctx.sink.error(&msg);
-        ctx.sink.flush(true);
-        anyhow::bail!(msg);
+    let (provider, model) = match model_of(&st, &ctx.chat) {
+        Ok(v) => v,
+        Err(msg) => {
+            ctx.sink.error(&msg);
+            ctx.sink.flush(true);
+            anyhow::bail!(msg);
+        }
     };
 
     // ---- workspace ----
@@ -473,31 +509,64 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         prompt_blocks(&st, &ctx.project, &ctx.chat.id, &ctx.user_text, history_blob(&ctx.history), ar_on, tools.fs.clone()),
         crate::context_map::build_async(std::path::PathBuf::from(&ctx.project.path)),
     );
-    system.push_str(&blocks.memory);
+    system.push_str(&blocks.files);
     system.push_str(&map.text);
-    system.push_str(&blocks.context);
+    system.push_str(&blocks.memory);
+    system.push_str(&blocks.skills);
+    system.push_str(&blocks.sources);
     if start_mode == Perm::Plan {
         system.push_str(PLAN_GUIDANCE);
     }
     if ar_on {
         system.push_str(&crate::agents::research::autoresearch_guidance(ctx.project.settings.goal.as_ref(), blocks.ar_used));
     }
-    system.push_str(&crate::agents::project_instructions(&ctx.project));
+    let instructions = crate::agents::project_instructions(&ctx.project);
+    system.push_str(&instructions);
     if let Some(line) = &blocks.known_runs {
         system.push_str("\n");
         system.push_str(line);
         system.push('\n');
     }
+    let mut system_parts = crate::context_use::Parts {
+        instructions: est_tokens(&blocks.files) + est_tokens(&instructions),
+        map: est_tokens(&map.text),
+        memory: est_tokens(&blocks.memory) + blocks.known_runs.as_deref().map(est_tokens).unwrap_or(0),
+        skills: est_tokens(&blocks.skills),
+        sources: est_tokens(&blocks.sources),
+        ..Default::default()
+    };
     // Budget: everything sent must leave room for the completion and a safety margin.
-    let window = limits
+    let mut window = limits
         .context_tokens
         .saturating_sub(limits.max_output_tokens as usize)
         .saturating_sub(SAFETY_TOKENS);
     let mut schema_tokens = schemas.iter().map(msg_tokens).sum::<usize>();
-    let fixed = est_tokens(&system) + est_tokens(&ctx.user_text) + schema_tokens + 16;
+    let mut fixed = est_tokens(&system) + est_tokens(&ctx.user_text) + schema_tokens + 16;
+    // A long chat: its older messages are replaced by a summary before they no longer fit.
+    let (mut summary, mut later) = after_checkpoint(&st, &ctx.chat.id, &ctx.history);
+    let room = window.saturating_sub(fixed + summary.as_ref().map(|c| c.after).unwrap_or(0));
+    let sizes = turn_sizes(later);
+    if sizes.iter().map(|(_, n)| n).sum::<usize>() > crate::checkpoint::limit(room) {
+        let n = crate::checkpoint::turns_to_cover(&sizes.iter().map(|(_, n)| *n).collect::<Vec<_>>(), crate::checkpoint::limit(room));
+        if n > 0 {
+            chats::emit_status(&ctx.app, &st, &ctx.chat.id, "thinking", "Summarizing earlier messages to save room");
+            let (c, rest) = cover(&st, &provider, &model, &ctx.chat.id, summary.take(), later, &sizes, n, window, &cancel).await;
+            if cancel.is_cancelled() {
+                return Ok(stopped(&mut ctx));
+            }
+            keep_checkpoint(&ctx.app, &st, &ctx.chat.id, &c);
+            (summary, later) = (Some(c), rest);
+        }
+    }
+    if let Some(c) = &summary {
+        let block = crate::checkpoint::prompt_block(c);
+        system_parts.summary = est_tokens(&block);
+        fixed += system_parts.summary;
+        system.push_str(&block);
+    }
     let mut messages: Vec<Value> = Vec::new();
     messages.push(json!({"role": "system", "content": system}));
-    messages.extend(history_messages(&ctx.history, window.saturating_sub(fixed)));
+    messages.extend(history_messages(later, window.saturating_sub(fixed)));
     push_merged(&mut messages, "user", ctx.user_text.clone());
     let pictures: Vec<(String, PathBuf)> =
         crate::vision::attached(&ctx.user_text).into_iter().filter_map(|p| tools.resolve(&p).ok().filter(|f| f.is_file()).map(|f| (p, f))).collect();
@@ -525,13 +594,32 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let mut iterations = 0usize;
     let mut step_limit = max_steps(&effort);
     // Loop guard: signatures of recent tool calls (name + args).
-    let mut recent_calls: Vec<String> = Vec::new();
+    let mut circles = crate::agents::guard::LoopGuard::default();
+    let mut circling: Option<String> = None;
     // Consecutive throttled run_status answers (reset by any other run_status answer).
     let mut throttled_streak = 0usize;
+    // The server's token count against our estimate, once it has sent one.
+    let mut scale = 1.0f64;
+    // Where this turn starts: older messages may be dropped when the model says the chat is too long.
+    let mut turn_start = messages.len() - 1;
+    let mut shortened = 0usize;
+    // Replies cut off by the output limit: text continued by itself, and tool calls in a row.
+    let mut continued = 0usize;
+    let mut cut_calls = 0usize;
+    let mut reminded = 0usize;
+    let (mut pushed, mut invented) = (0usize, 0usize);
+    // The step limit is reached: one last request without tools, for a summary.
+    let mut closing = false;
 
     loop {
         if cancel.is_cancelled() {
             return Ok(stopped(&mut ctx));
+        }
+        if parked.is_none() && !closing {
+            for (id, text) in chats::heard(&st, &chat_id) {
+                hear(&mut ctx.sink, &mut messages, &st, &ctx.project, &tools, id, text, crate::vision::sees(&provider.base_url, &model)).await;
+                reminded = 0;
+            }
         }
         iterations += 1;
         if iterations > 1 && parked.is_none() {
@@ -551,12 +639,40 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 }
             }
         }
-        fit_messages(&mut messages, window.saturating_sub(schema_tokens));
-        let tool_slice: &[Value] = if tools_enabled && parked.is_none() { &schemas } else { &[] };
+        let budget = ((window as f64 / scale) as usize).saturating_sub(schema_tokens);
+        fit_messages(&mut messages, budget);
+        // A very long turn: its first steps are summarized before the model runs out of room.
+        if messages.iter().map(msg_tokens).sum::<usize>() > budget * 9 / 10 {
+            let cut = crate::checkpoint::steps_to_condense(&messages, turn_start, budget, msg_tokens)
+                .filter(|cut| messages[turn_start + 1..*cut].iter().map(msg_tokens).sum::<usize>() > budget / 5);
+            if let Some(cut) = cut {
+                chats::emit_status(&app, &st, &chat_id, "thinking", "Summarizing earlier steps to save room");
+                let steps = crate::checkpoint::Write { messages: &messages[turn_start + 1..cut], earlier: None, room: window, from_start: false, to_end: false };
+                let (text, _) = crate::checkpoint::write(&st, &provider, &model, steps, &cancel).await;
+                if cancel.is_cancelled() {
+                    return Ok(stopped(&mut ctx));
+                }
+                crate::checkpoint::condense(&mut messages, turn_start, cut, &text);
+                chats::emit_status(&app, &st, &chat_id, "thinking", "Thinking");
+            }
+        }
+        let tool_slice: &[Value] = if tools_enabled && parked.is_none() && !closing { &schemas } else { &[] };
         let sink = &mut ctx.sink;
+        let mark = sink.mark();
+        let mut waiting = false;
         let res = llm::stream_chat_guarded_effort(&st, &provider, &model, &messages, tool_slice, Some(&effort), &cancel, |ev| match ev {
             StreamEvent::Text(t) => sink.text_delta(&t),
             StreamEvent::Reasoning(r) => sink.reasoning_delta(&r),
+            StreamEvent::Restart => sink.rollback(mark),
+            StreamEvent::Waiting(why) => {
+                waiting = true;
+                chats::emit_status(&app, &st, &chat_id, "thinking", &why);
+            }
+            StreamEvent::Resumed => {
+                if std::mem::take(&mut waiting) {
+                    chats::emit_status(&app, &st, &chat_id, "thinking", "Thinking");
+                }
+            }
         })
         .await;
 
@@ -577,11 +693,26 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             return Ok(TurnOutcome::default());
         }
 
-        let completion = match res {
+        let mut completion = match res {
             Ok(c) => c,
             Err(e) => {
                 if cancel.is_cancelled() {
                     return Ok(stopped(&mut ctx));
+                }
+                if let Some(over) = e.downcast_ref::<llm::TooLong>().map(|t| t.over).filter(|_| shortened < MAX_SHORTEN) {
+                    shortened += 1;
+                    let now = messages.iter().map(msg_tokens).sum::<usize>() + schema_tokens;
+                    window = shorter_window(now, over, limits.max_output_tokens as usize).min(window);
+                    let goal = window.saturating_sub(schema_tokens);
+                    let mut changed = fit_messages(&mut messages, goal);
+                    let dropped = drop_oldest(&mut messages, turn_start, goal);
+                    turn_start -= dropped;
+                    changed += dropped;
+                    if changed > 0 {
+                        eprintln!("[agent] chat {chat_id}: too long for {model}; shortened {changed} older messages");
+                        chats::emit_status(&app, &st, &chat_id, "thinking", "Shortening older messages to fit the model");
+                        continue;
+                    }
                 }
                 let msg = format!("{e:#}");
                 // Its name promised sight, but the endpoint takes no pictures: go on without them.
@@ -595,9 +726,93 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 return Err(e);
             }
         };
+        let spent = context_parts(&messages, system_parts, if tool_slice.is_empty() { 0 } else { schema_tokens });
+        if let Some(s) = crate::context_use::correction(spent.total(), completion.usage) {
+            scale = s;
+        }
+        let answer = est_tokens(&completion.content) + completion.tool_calls.iter().map(|c| est_tokens(&c.arguments) + 8).sum::<usize>();
+        let mut reading = crate::context_use::measure(&chat_id, &model, limits.context_tokens, limits.max_output_tokens as usize, spent, answer, completion.usage);
+        reading.files = held_files(&messages);
+        crate::context_use::report(&app, &st, reading);
         let tools_note = completion.tools_unsupported && tools_enabled;
         if tools_note {
             tools_enabled = false;
+        }
+
+        // Results come from Labmoss. A model that writes the notice itself makes them up, and everything after
+        // it stands on that: none of it is kept, shown or run.
+        if let Some(at) = invented_notice(&completion.content) {
+            eprintln!("[agent] chat {chat_id}: {model} wrote a run notice itself; removed");
+            ctx.sink.take_back(completion.content.len() - at);
+            completion.content.truncate(at);
+            completion.tool_calls.clear();
+            if !closing && invented < MAX_INVENTED && parked.is_none() {
+                invented += 1;
+                if !completion.content.trim().is_empty() {
+                    messages.push(json!({"role": "assistant", "content": completion.content}));
+                }
+                messages.push(json!({"role": "user", "content": "[Labmoss] You wrote a Labmoss notice yourself. Its results are not real and were removed. \
+                    Only Labmoss reports how a run ended. If you wait for a run, end your turn now; otherwise go on with what you really know."}));
+                ctx.sink.text_delta("\n\n");
+                steps += 1;
+                continue;
+            }
+            if completion.content.trim().is_empty() {
+                ctx.sink.flush(true);
+                return Ok(TurnOutcome::default());
+            }
+        }
+
+        let cut = completion.finish_reason.as_deref() == Some("length");
+        if closing {
+            ctx.sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.is_empty()));
+            ctx.sink.msg.parts.push(Part::Text {
+                text: format!("Reached the limit of {step_limit} tool steps for one turn at this effort level. Send \"continue\" to keep going, or raise the effort."),
+            });
+            ctx.sink.flush(true);
+            return Ok(TurnOutcome::default());
+        }
+        if completion.tool_calls.is_empty() && cut && continued < MAX_CONTINUES && !completion.content.trim().is_empty() {
+            continued += 1;
+            messages.push(json!({"role": "assistant", "content": completion.content}));
+            messages.push(json!({"role": "user", "content": "[Labmoss] Your reply was cut off by the output limit. Continue exactly where it stopped. Do not repeat anything."}));
+            continue;
+        }
+
+        if completion.tool_calls.is_empty() && !completion.content.trim().is_empty() {
+            // Something the user wrote during this answer is read now, not in a turn of its own.
+            let more = st.turns.lock().unwrap().get(&chat_id).is_some_and(|t| !t.inbox.is_empty());
+            let open = crate::agents::after_edit::open_items(&ctx.sink.msg.parts);
+            let remind = !open.is_empty()
+                && reminded < MAX_REMINDERS
+                && cur_mode != Perm::Plan
+                && !cut
+                && tools_enabled
+                && !completion.content.trim_end().ends_with('?');
+            // An AutoResearch loop goes on by itself: nobody is there to say so.
+            let go_on = (!more && !remind && is_notice && gate.mode().1 && parked.is_none() && !cut && tools_enabled && pushed < MAX_PUSHES)
+                .then(|| crate::agents::research::unfinished(&st, &ctx.project.id, &chat_id, pushed > 0))
+                .flatten();
+            if let Some(todo) = go_on {
+                pushed += 1;
+                messages.push(json!({"role": "assistant", "content": completion.content}));
+                messages.push(json!({"role": "user", "content": format!("[Labmoss] {todo}")}));
+                ctx.sink.text_delta("\n\n");
+                continue;
+            }
+            if more || remind {
+                messages.push(json!({"role": "assistant", "content": completion.content}));
+                if !more {
+                    reminded += 1;
+                    messages.push(json!({"role": "user", "content": format!(
+                        "[Labmoss] Your plan still has open items: {}. If you can go on, do them now. If they are done, update the plan. \
+                         If one waits for a run, call wait_for_run. If you need the user, say in one sentence what for. Do not repeat your answer.",
+                        open.join("; ")
+                    )}));
+                }
+                ctx.sink.text_delta("\n\n");
+                continue;
+            }
         }
 
         if completion.tool_calls.is_empty() {
@@ -607,7 +822,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             if completion.content.trim().is_empty() && completion.reasoning.trim().is_empty() {
                 ctx.sink.text_delta("(The model returned an empty response. Try rephrasing, or pick a different model.)");
-            } else if completion.finish_reason.as_deref() == Some("length") {
+            } else if cut {
                 ctx.sink.text_delta("\n\n_(Output was cut off by the model's length limit. Say \"continue\" to resume.)_");
             }
             if tools_note {
@@ -645,9 +860,104 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         let content = if completion.content.trim().is_empty() { Value::Null } else { Value::String(completion.content.clone()) };
         messages.push(json!({"role": "assistant", "content": content, "tool_calls": calls_json}));
 
+        // A reply cut off inside a call: half a file or half a command must never run.
+        if cut && tool_calls.iter().any(|c| !is_json_object(&c.arguments)) {
+            cut_calls += 1;
+            for call in &tool_calls {
+                ctx.sink.tool_start(&call.id, &call.name, &call.arguments);
+                ctx.sink.tool_update(&call.id, "error", Some(CUT_CALL));
+                push_tool_result(&mut messages, &call.id, &call.name, CUT_CALL);
+            }
+            if cut_calls >= MAX_CUT_CALLS {
+                ctx.sink.msg.parts.push(Part::Text {
+                    text: format!("{model} reached its output limit {cut_calls} times in a row before finishing a step, so nothing was run. Ask for a smaller piece of work, or pick a model with a larger output limit."),
+                });
+                ctx.sink.flush(true);
+                return Ok(TurnOutcome::default());
+            }
+            steps += 1;
+            continue;
+        }
+        cut_calls = 0;
+
         // A step made only of throttled run_status calls is not counted against MAX_STEPS.
         let mut counted = false;
         let mut opened: Vec<(String, PathBuf)> = Vec::new();
+        // Reads the model asked for together run together: one model request, several results.
+        let mut ready: HashMap<String, Result<String, String>> = HashMap::new();
+        if parked.is_none() {
+            let (mode, _) = gate.mode();
+            // Only the reads before the first call that changes something: a read after a write must see the write.
+            let together: Vec<(&str, &str, Value)> = tool_calls
+                .iter()
+                .take_while(|c| crate::agents::guard::READ_ONLY.contains(&c.name.as_str()))
+                .filter_map(|c| serde_json::from_str::<Value>(&c.arguments).ok().filter(Value::is_object).map(|a| (c.id.as_str(), c.name.as_str(), a)))
+                .filter(|(_, n, a)| {
+                    !needs_approval(mode, n, a, &ctx.project, false)
+                        && !(mode == Perm::Plan && plan_violation(n, a).is_some())
+                        && env_violation(n, a, &ctx.project).is_none()
+                })
+                .collect();
+            if together.len() > 1 {
+                chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Reading {} things at once", together.len()));
+                let all = futures_util::future::join_all(together.iter().map(|(_, n, a)| tools.execute(n, a, &cancel)));
+                tokio::select! {
+                    results = all => ready.extend(together.iter().map(|(id, _, _)| id.to_string()).zip(results)),
+                    _ = cancel.cancelled() => return Ok(stopped(&mut ctx)),
+                }
+            }
+        }
+        // Sub-agents asked for together work together, when all they do is read.
+        let mut team: HashMap<String, Result<String, String>> = HashMap::new();
+        if parked.is_none() {
+            let defs = crate::agents::skills::agent_defs(&st);
+            let jobs: Vec<(String, String, &crate::agents::skills::AgentDef, String)> = tool_calls
+                .iter()
+                .take_while(|c| c.name == "delegate" || crate::agents::guard::READ_ONLY.contains(&c.name.as_str()))
+                .filter(|c| c.name == "delegate")
+                .filter_map(|c| {
+                    let args = serde_json::from_str::<Value>(&c.arguments).ok().filter(Value::is_object)?;
+                    let (agent, task) = delegated(&args);
+                    let def = defs.iter().find(|d| {
+                        d.name == agent && crate::agents::sub::can_share(d) && (d.runs_on.is_none() || matches!(gate.external(d), Ok(false)))
+                    })?;
+                    (!task.is_empty()).then(|| (c.id.clone(), serde_json::to_string_pretty(&args).unwrap_or_default(), def, task))
+                })
+                .collect();
+            if jobs.len() > 1 {
+                use futures_util::StreamExt;
+                chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("{} sub-agents working", jobs.len()));
+                for (id, input, ..) in &jobs {
+                    ctx.sink.tool_start(id, "delegate", input);
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut each = Vec::new();
+                for (id, _, def, task) in &jobs {
+                    let report = crate::agents::sub::Report::Shared(tx.clone());
+                    let (tools, gate, provider, model, effort, cancel) = (&tools, &gate, &provider, &model, &effort, &cancel);
+                    each.push(async move { (id.clone(), crate::agents::sub::run(tools, gate, provider, model, effort, def, task, cancel, report, id).await) });
+                }
+                let mut work = futures_util::stream::iter(each).buffer_unordered(crate::agents::sub::TOGETHER);
+                loop {
+                    tokio::select! {
+                        // Steps first, so a late line never reopens a finished sub-agent.
+                        biased;
+                        Some((id, log)) = rx.recv() => ctx.sink.tool_update(&id, "running", Some(&log)),
+                        done = work.next() => {
+                            let Some((id, r)) = done else { break };
+                            match &r {
+                                Ok(o) => ctx.sink.tool_update(&id, "done", Some(o)),
+                                Err(e) => ctx.sink.tool_update(&id, "error", Some(if cancel.is_cancelled() { "Cancelled by user" } else { e })),
+                            }
+                            team.insert(id, r);
+                        }
+                    }
+                }
+                if cancel.is_cancelled() {
+                    return Ok(stopped(&mut ctx));
+                }
+            }
+        }
         for call in &tool_calls {
             if cancel.is_cancelled() {
                 return Ok(stopped(&mut ctx));
@@ -660,7 +970,9 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 .ok()
                 .and_then(|v| serde_json::to_string_pretty(v).ok())
                 .unwrap_or_else(|| call.arguments.clone());
-            ctx.sink.tool_start(&call.id, &call.name, &pretty);
+            if !team.contains_key(&call.id) {
+                ctx.sink.tool_start(&call.id, &call.name, &pretty);
+            }
 
             if let Some((run_id, _)) = &parked {
                 let msg = format!("Skipped: this turn is ending because you are waiting for run {run_id}. Reply with one closing line.");
@@ -679,12 +991,14 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 }
             };
 
-            recent_calls.push(format!("{}|{}", call.name, args));
-
             if call.name == "delegate" {
                 counted = true;
-                let agent = arg_str(&args, "agent").unwrap_or("researcher").trim().to_string();
-                let task = arg_str(&args, "task").unwrap_or("").trim().to_string();
+                if let Some(result) = team.remove(&call.id) {
+                    let text = result.unwrap_or_else(|e| format!("Error: {e}"));
+                    push_tool_result(&mut messages, &call.id, &call.name, &text);
+                    continue;
+                }
+                let (agent, task) = delegated(&args);
                 let defs = crate::agents::skills::agent_defs(&st);
                 let result = match (defs.iter().find(|d| d.name == agent), task.is_empty()) {
                     (_, true) => Err("task is required".to_string()),
@@ -696,22 +1010,34 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                         let go = match def.runs_on.as_ref().map(|_| gate.external(def)) {
                             None | Some(Ok(false)) => Ok(()),
                             Some(Err(e)) => Err(e),
-                            Some(Ok(true)) if ctx.sink.request_approval(&call.id, &cancel).await => Ok(()),
-                            Some(Ok(true)) => {
-                                if cancel.is_cancelled() {
-                                    return Ok(stopped(&mut ctx));
+                            Some(Ok(true)) => match ctx.sink.ask(&call.id, &cancel, gate.mode().1).await {
+                                chats::Answer::Yes => Ok(()),
+                                answer => {
+                                    if cancel.is_cancelled() {
+                                        return Ok(stopped(&mut ctx));
+                                    }
+                                    let text = if answer == chats::Answer::Nobody { NOBODY } else { "User denied this action" };
+                                    push_tool_result(&mut messages, &call.id, &call.name, text);
+                                    continue;
                                 }
-                                push_tool_result(&mut messages, &call.id, &call.name, "User denied this action");
-                                continue;
-                            }
+                            },
                         };
                         chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Sub-agent {agent} working"));
+                        let writes = def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read;
+                        let go = match go {
+                            Ok(()) if writes => note_project_edit(&st, &ctx.project.id)
+                                .map_err(|e| format!("The {agent} agent was not started, because its changes could not be recorded ({e:#}). Try again.")),
+                            go => go,
+                        };
                         match go {
                             Ok(()) => {
-                                let r = crate::agents::sub::run(&tools, &gate, &provider, &model, &effort, def, &task, &cancel, &mut ctx.sink, &call.id).await;
-                                // An installed agent's edits are not steps here: count them for Auto's local-launch rule.
-                                if def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read {
-                                    note_project_edit(&ctx.project.id, true);
+                                // An installed agent's edits are not steps here: count them for Auto's local-launch
+                                // rule, before it starts so a stopped one counts too.
+                                let report = crate::agents::sub::Report::Turn(&mut ctx.sink);
+                                let r = crate::agents::sub::run(&tools, &gate, &provider, &model, &effort, def, &task, &cancel, report, &call.id).await;
+                                // And after it: a launch from another chat meanwhile clears the first note.
+                                if writes {
+                                    let _ = note_project_edit(&st, &ctx.project.id);
                                 }
                                 r
                             }
@@ -779,8 +1105,13 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             counted = true;
 
-            match guarded(&mut ctx.sink, &tools, &gate, &call.id, &call.name, &args, &cancel).await {
-                Some(for_model) => push_tool_result(&mut messages, &call.id, &call.name, &for_model),
+            match guarded_with(&mut ctx.sink, &tools, &gate, &call.id, &call.name, &args, &cancel, ready.remove(&call.id)).await {
+                Some(for_model) => {
+                    if let Some(w) = circles.note(&call.name, &args.to_string(), &for_model) {
+                        circling = Some(w);
+                    }
+                    push_tool_result(&mut messages, &call.id, &call.name, &for_model)
+                }
                 None => return Ok(stopped(&mut ctx)),
             }
             if call.name == "read_file" {
@@ -799,36 +1130,176 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         if counted {
             steps += 1;
         }
-        if parked.is_none() && recent_calls.len() >= LOOP_GUARD_REPEATS {
-            let last = &recent_calls[recent_calls.len() - LOOP_GUARD_REPEATS..];
-            if last.iter().all(|c| c == &last[0]) {
-                push_merged(
-                    &mut messages,
-                    "user",
-                    "[Labmoss loop guard] You made the same tool call several times in a row with the same arguments. \
-                     It will not give a different result. Try a fundamentally different approach, or stop and report."
-                        .into(),
-                );
-                recent_calls.clear();
+        if let Some(w) = circling.take().filter(|_| parked.is_none()) {
+            if circles.warnings >= crate::agents::guard::GIVE_UP {
+                closing = true;
             }
+            push_merged(&mut messages, "user", w);
         }
-        if parked.is_none() && (steps >= step_limit || iterations >= step_limit + (MAX_ITERATIONS - MAX_STEPS)) {
-            ctx.sink.msg.parts.push(Part::Text {
-                text: format!("Reached the limit of {step_limit} tool steps for one turn at this effort level. Send another message (e.g. \"continue\") to keep going, or raise the effort."),
-            });
-            ctx.sink.flush(true);
-            return Ok(TurnOutcome::default());
+        if parked.is_none() && !closing && (steps >= step_limit || iterations >= step_limit + (MAX_ITERATIONS - MAX_STEPS)) {
+            closing = true;
+            push_merged(
+                &mut messages,
+                "user",
+                "[Labmoss] This was the last step of this turn and tools are off now. In a few sentences: what you did, what is left, and what to do next. Include run ids."
+                    .into(),
+            );
         }
     }
+}
+
+/// Put a message the user wrote mid-turn into the conversation, where the agent reads it next.
+#[allow(clippy::too_many_arguments)]
+async fn hear(
+    sink: &mut chats::TurnSink,
+    messages: &mut Vec<Value>,
+    st: &SharedState,
+    project: &Project,
+    tools: &Tools,
+    id: String,
+    text: String,
+    sees: bool,
+) {
+    sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.trim().is_empty()));
+    sink.msg.parts.push(Part::Said { id, text: text.clone() });
+    sink.flush(true);
+    let (s, p, t) = (st.clone(), project.clone(), text.clone());
+    let skills = tokio::task::spawn_blocking(move || crate::agents::skills::mentions(&s, &p, &t)).await.unwrap_or_default();
+    let said = format!("[The user wrote this while you were working. Take it into account from here on.]\n{text}{skills}");
+    let pictures: Vec<(String, PathBuf)> =
+        crate::vision::attached(&text).into_iter().filter_map(|p| tools.resolve(&p).ok().filter(|f| f.is_file()).map(|f| (p, f))).collect();
+    if pictures.is_empty() {
+        push_merged(messages, "user", said);
+    } else {
+        messages.push(json!({"role": "user", "content": crate::vision::content(&said, &pictures, sees)}));
+        crate::vision::trim(messages);
+    }
+}
+
+/// The chat's checkpoint, and the messages after it. One whose last message is gone (the chat was
+/// changed) does not count.
+fn after_checkpoint<'a>(st: &SharedState, chat_id: &str, history: &'a [db::Message]) -> (Option<Checkpoint>, &'a [db::Message]) {
+    match crate::checkpoint::load(st, chat_id) {
+        Some(c) => match history.iter().position(|m| m.id == c.upto) {
+            Some(i) => (Some(c), &history[i + 1..]),
+            None => (None, history),
+        },
+        None => (None, history),
+    }
+}
+
+/// Each turn of the history: where it starts, and the tokens it takes when it is sent again.
+fn turn_sizes(history: &[db::Message]) -> Vec<(usize, usize)> {
+    let mut starts: Vec<usize> = (0..history.len()).filter(|&i| i == 0 || history[i].role == "user").collect();
+    starts.push(history.len());
+    let turns = starts.len() - 1;
+    (0..turns)
+        .map(|t| {
+            let old = t + 1 + KEEP_FULL_TURNS <= turns;
+            let groups = history_groups(&history[starts[t]..starts[t + 1]]);
+            let n = groups.iter().flat_map(|g| g.masked.as_ref().filter(|_| old).unwrap_or(&g.msgs)).map(msg_tokens).sum();
+            (starts[t], n)
+        })
+        .collect()
+}
+
+/// Summarize the first `n` turns of `later`, which follow the checkpoint `earlier`. Returns the new
+/// checkpoint and the messages after it.
+#[allow(clippy::too_many_arguments)]
+async fn cover<'a>(
+    st: &SharedState,
+    provider: &llm::Provider,
+    model: &str,
+    chat_id: &str,
+    earlier: Option<Checkpoint>,
+    later: &'a [db::Message],
+    sizes: &[(usize, usize)],
+    n: usize,
+    room: usize,
+    cancel: &CancellationToken,
+) -> (Checkpoint, &'a [db::Message]) {
+    let end = sizes.get(n).map(|(i, _)| *i).unwrap_or(later.len());
+    let mut messages: Vec<Value> = Vec::new();
+    for g in history_groups_keeping(&later[..end], usize::MAX) {
+        append_group(&mut messages, g.msgs);
+    }
+    let w = crate::checkpoint::Write {
+        messages: &messages,
+        earlier: earlier.as_ref().map(|c| c.text.as_str()),
+        room,
+        from_start: earlier.is_none(),
+        to_end: end == later.len(),
+    };
+    let (text, by_model) = crate::checkpoint::write(st, provider, model, w, cancel).await;
+    let mut c = Checkpoint {
+        upto: later[end - 1].id.clone(),
+        text,
+        by_model,
+        messages: earlier.as_ref().map(|c| c.messages).unwrap_or(0) + end,
+        before: earlier.as_ref().map(|c| c.before).unwrap_or(0) + sizes[..n].iter().map(|(_, t)| t).sum::<usize>(),
+        after: 0,
+        created_at: db::now_ms(),
+    };
+    c.after = est_tokens(&crate::checkpoint::prompt_block(&c));
+    eprintln!("[agent] chat {chat_id}: {end} messages summarized, {} to {} tokens{}", c.before, c.after, if by_model { "" } else { " (without the model)" });
+    (c, &later[end..])
+}
+
+/// Store a checkpoint for the next turns. One made without the model serves this turn only: the
+/// messages are still there, so the next turn asks again.
+fn keep_checkpoint(app: &AppHandle, st: &SharedState, chat_id: &str, c: &Checkpoint) {
+    if c.by_model && crate::checkpoint::set_state(st, chat_id, "checkpoint", c).is_ok() {
+        let _ = app.emit("chat://checkpoint", chat_id);
+    }
+}
+
+/// Summarize all but the newest exchange of a chat now, on the user's click.
+#[tauri::command]
+pub async fn compact_chat(app: AppHandle, state: tauri::State<'_, SharedState>, chat_id: String) -> Result<Checkpoint, String> {
+    let st = state.inner().clone();
+    let chat = db::get_chat(&st, &chat_id).map_err(|e| format!("{e:#}"))?;
+    if !crate::agents::is_builtin(&chat.agent) {
+        return Err("This chat's agent manages its own context.".into());
+    }
+    let busy = || st.turns.lock().unwrap().contains_key(&chat_id);
+    if busy() {
+        return Err("The agent is working in this chat. Try again when it is done.".into());
+    }
+    let (provider, model) = model_of(&st, &chat)?;
+    let history = db::list_messages(&st, &chat_id).map_err(|e| format!("{e:#}"))?;
+    let (earlier, later) = after_checkpoint(&st, &chat_id, &history);
+    let sizes = turn_sizes(later);
+    if sizes.len() < 2 {
+        return Err("There is nothing older than the last exchange to summarize.".into());
+    }
+    let limits = llm::model_limits(&provider, &model);
+    let room = limits.context_tokens.saturating_sub(limits.max_output_tokens as usize + SAFETY_TOKENS);
+    let (c, _) = cover(&st, &provider, &model, &chat_id, earlier, later, &sizes, sizes.len() - 1, room, &CancellationToken::new()).await;
+    if !c.by_model {
+        return Err(format!("{model} did not write a summary. The chat is unchanged."));
+    }
+    // A summary of a few short messages can be longer than they are.
+    if c.after >= c.before {
+        return Err("The older messages are already short: a summary would not make them smaller. The chat is unchanged.".into());
+    }
+    if busy() {
+        return Err("The agent started working meanwhile, so the summary was not used.".into());
+    }
+    keep_checkpoint(&app, &st, &chat_id, &c);
+    Ok(c)
 }
 
 /// The parts of the system prompt read from disk or the database.
 #[derive(Default)]
 struct PromptBlocks {
     /// AGENTS.md and NOTES.md.
+    files: String,
+    /// What is remembered about the project, and its research.
     memory: String,
-    /// Research memory, skills, sub-agents, picked mentions, papers and datasets.
-    context: String,
+    /// Skills, sub-agents and picked mentions.
+    skills: String,
+    /// Papers and datasets.
+    sources: String,
     /// AutoResearch experiments already used in this chat (only when AutoResearch is on).
     ar_used: usize,
     /// The pinned "Known runs" line.
@@ -847,17 +1318,15 @@ async fn prompt_blocks(
 ) -> PromptBlocks {
     let (st, project, chat_id, user_text) = (st.clone(), project.clone(), chat_id.to_string(), user_text.to_string());
     tokio::task::spawn_blocking(move || {
-        let mut context = String::new();
-        context.push_str(&crate::agents::research::prompt_block(&st, &project));
-        context.push_str(&crate::agents::skills::prompt_block(&st, &project));
-        context.push_str(&crate::agents::skills::agents_block(&st));
-        context.push_str(&crate::agents::skills::mentions(&st, &project, &user_text));
-        context.push_str(&crate::papers::prompt_block(&st, &project.id));
-        context.push_str(&crate::datasets::prompt_block(&st, &project.id));
+        let remembered = crate::memory::list(&st, &project.id).unwrap_or_default();
         PromptBlocks {
-            memory: fs.project_memory(),
-            context,
-            ar_used: if ar_on { crate::agents::research::used_in_chat(&st, &project.id, &chat_id) } else { 0 },
+            files: fs.project_memory(),
+            memory: crate::memory::prompt_block(&remembered) + &crate::agents::research::prompt_block(&st, &project),
+            skills: crate::agents::skills::prompt_block(&st, &project)
+                + &crate::agents::skills::agents_block(&st)
+                + &crate::agents::skills::mentions(&st, &project, &user_text),
+            sources: crate::papers::prompt_block(&st, &project.id) + &crate::datasets::prompt_block(&st, &project.id),
+            ar_used: if ar_on { crate::agents::research::used(&st, &project.id, &chat_id) } else { 0 },
             known_runs: compute::list_runs(&st, Some(&project.id)).ok().and_then(|runs| known_runs_line(&runs, &chat_id, &history_text)),
         }
     })
@@ -919,10 +1388,59 @@ fn lean_tools(effort: &str, autoresearch: bool) -> bool {
     effort == "low" && !autoresearch
 }
 
+fn wants_detail(args: &Value) -> bool {
+    args.get("detail").is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"))
+}
+
+/// The sub-agent a `delegate` call names and the whole task for it; the task is empty when none was given.
+fn delegated(args: &Value) -> (String, String) {
+    let agent = arg_str(args, "agent").unwrap_or("researcher").trim().to_string();
+    let mut task = arg_str(args, "task").unwrap_or("").trim().to_string();
+    if !task.is_empty() {
+        for (key, title) in [("context", "Already known"), ("return_format", "Return")] {
+            if let Some(v) = arg_str(args, key).map(str::trim).filter(|v| !v.is_empty()) {
+                task.push_str(&format!("\n\n{title}:\n{v}"));
+            }
+        }
+    }
+    (agent, task)
+}
+
+/// compare_runs: the named runs, or the latest finished ones.
+fn compare_runs(st: &SharedState, project: &Project, args: &Value) -> Result<String, String> {
+    let ids: Vec<String> = match args.get("run_ids") {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        // Models sometimes send a list as one string.
+        Some(Value::String(s)) => s.split([',', ' ', '[', ']', '"']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
+        _ => Vec::new(),
+    };
+    let mut runs = Vec::new();
+    if ids.is_empty() {
+        let all = compute::list_runs(st, Some(&project.id)).map_err(|e| format!("{e:#}"))?;
+        runs.extend(all.into_iter().filter(|r| r.status == "succeeded").take(4));
+        runs.reverse();
+    } else {
+        for id in ids.iter().take(crate::compare::MAX_RUNS) {
+            let run = compute::get_run(st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
+            if run.project_id != project.id {
+                return Err(format!("Run \"{id}\" belongs to a different project."));
+            }
+            if !runs.iter().any(|r: &compute::Run| r.id == run.id) {
+                runs.push(run);
+            }
+        }
+    }
+    if runs.len() < 2 {
+        return Err("Comparing needs at least two runs. Pass run_ids, or finish two runs first.".into());
+    }
+    let goal = project.settings.goal.as_ref().filter(|g| !g.metric.is_empty()).map(|g| (g.metric.as_str(), g.direction == "min"));
+    Ok(crate::compare::of_runs(st, runs, goal))
+}
+
 /// Tools sent at Low effort.
 const LEAN_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_files", "write_file", "edit_file", "run_shell", "run_status", "web_search", "fetch_url",
-    "update_plan", "launch_run", "wait_for_run", "stop_run", "use_skill", "propose_plan",
+    "update_plan", "launch_run", "wait_for_run", "stop_run", "use_skill", "propose_plan", "inspect_dataset", "remember", "forget", "compare_runs",
 ];
 
 /// The tool list for one step: [`schemas_for`], cut to [`LEAN_TOOLS`] when `lean`.
@@ -936,25 +1454,75 @@ fn schemas_for_turn(project: &Project, plan: bool, lean: bool) -> Vec<Value> {
 
 /// Per project: whether the agent changed files since the last local launch that ran. Filled from
 /// the chat history once per session (off the runtime), then kept current as tools finish.
-static EDITED_SINCE_LOCAL_LAUNCH: Lazy<Mutex<HashMap<String, bool>>> = Lazy::new(Default::default);
+static EDITED_SINCE_LOCAL_LAUNCH: Lazy<Mutex<HashMap<String, Edited>>> = Lazy::new(Default::default);
 
-/// Record an edit (true) or a local launch that ran (false) for the Auto local-launch rule.
-fn note_project_edit(project_id: &str, edited: bool) {
-    if let Ok(mut m) = EDITED_SINCE_LOCAL_LAUNCH.lock() {
-        m.insert(project_id.to_string(), edited);
+#[derive(Debug, Clone, Copy, Default)]
+struct Edited {
+    edited: bool,
+    /// The database has this value too.
+    saved: bool,
+    /// Grows with every change, so a launch knows whether files changed after it was approved.
+    changes: u64,
+}
+
+fn edited_key(project_id: &str) -> String {
+    format!("project.editedSinceLaunch.{project_id}")
+}
+
+/// Record a change of the project's files for the Auto local-launch rule. Also kept in the database, since
+/// the chat history does not show a stopped edit or an undo. Fails until the database has it.
+pub(crate) fn note_project_edit(st: &crate::state::AppState, project_id: &str) -> anyhow::Result<()> {
+    // Held while saving, so an edit and a launch at the same moment reach the database in this order too.
+    let mut m = EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(project_id.to_string()).or_default();
+    e.changes += 1;
+    if !(e.edited && e.saved) {
+        (e.edited, e.saved) = (true, false);
+        if let Err(err) = crate::db::set_setting(st, &edited_key(project_id), &true) {
+            eprintln!("[agent] could not record a change of the project's files: {err:#}");
+            return Err(err);
+        }
+        e.saved = true;
+    }
+    Ok(())
+}
+
+/// How many changes of the project's files this session has seen.
+fn project_changes(project_id: &str) -> u64 {
+    EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).get(project_id).map_or(0, |e| e.changes)
+}
+
+/// A local launch ran. `changes` is [`project_changes`] from before it was approved: a file changed since
+/// then was not part of what was approved, so the next launch still asks.
+fn note_local_launch(st: &crate::state::AppState, project_id: &str, changes: u64) {
+    let mut m = EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(project_id.to_string()).or_default();
+    if e.changes != changes || (!e.edited && e.saved) {
+        return;
+    }
+    match crate::db::set_setting(st, &edited_key(project_id), &false) {
+        Ok(()) => (e.edited, e.saved) = (false, true),
+        Err(err) => {
+            (e.edited, e.saved) = (true, false);
+            eprintln!("[agent] could not record a launch: {err:#}");
+        }
     }
 }
 
 /// [`agent_edited_since_local_launch`], from the session's record when there is one. The history
 /// scan (every message of every chat in the project) runs at most once per project and session.
 async fn edited_since_local_launch(st: &SharedState, project: &Project, current: &[Part]) -> bool {
-    if let Some(v) = EDITED_SINCE_LOCAL_LAUNCH.lock().ok().and_then(|m| m.get(&project.id).copied()) {
+    if let Some(v) = EDITED_SINCE_LOCAL_LAUNCH.lock().ok().and_then(|m| m.get(&project.id).map(|e| e.edited)) {
         return v;
     }
     let (st2, p2, cur) = (st.clone(), project.clone(), current.to_vec());
-    let v = tokio::task::spawn_blocking(move || agent_edited_since_local_launch(&st2, &p2, &cur)).await.unwrap_or(true);
+    let v = tokio::task::spawn_blocking(move || {
+        crate::db::get_setting::<bool>(&st2, &edited_key(&p2.id)).unwrap_or_else(|| agent_edited_since_local_launch(&st2, &p2, &cur))
+    })
+    .await
+    .unwrap_or(true);
     // An edit or launch noted while the scan ran is newer than the scan.
-    EDITED_SINCE_LOCAL_LAUNCH.lock().map(|mut m| *m.entry(project.id.clone()).or_insert(v)).unwrap_or(v)
+    EDITED_SINCE_LOCAL_LAUNCH.lock().map(|mut m| m.entry(project.id.clone()).or_insert(Edited { edited: v, ..Default::default() }).edited).unwrap_or(true)
 }
 
 /// Who is asking, for [`guarded`]: the chat a tool call belongs to and the mode it started in.
@@ -983,7 +1551,8 @@ impl Gate {
         use crate::agents::skills::Access;
         let (mode, _) = self.mode();
         match def.access() {
-            Access::Read => Ok(false),
+            // Its own read-only mode still starts programs, such as git.
+            Access::Read => Ok(crate::elevate::is_admin() && mode != Perm::Yolo),
             _ if mode == Perm::Plan => Err(format!("Plan mode is read-only, and the {} agent can change things. Put this step in the plan.", def.name)),
             Access::Run if remote_env(&self.project).is_some() => {
                 Err(format!("Not allowed: this project runs remotely, and the {} agent would run commands on this PC. Use launch_run.", def.name))
@@ -1004,7 +1573,23 @@ pub(crate) async fn guarded(
     args: &Value,
     cancel: &CancellationToken,
 ) -> Option<String> {
+    guarded_with(sink, tools, g, id, name, args, cancel, None).await
+}
+
+/// `ready` is the result of a read that already ran next to others; the rules are checked all the same.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn guarded_with(
+    sink: &mut crate::chats::TurnSink,
+    tools: &Tools,
+    g: &Gate,
+    id: &str,
+    name: &str,
+    args: &Value,
+    cancel: &CancellationToken,
+    ready: Option<Result<String, String>>,
+) -> Option<String> {
     let (mode, ar_now) = g.mode();
+    let changes = project_changes(&g.project.id);
     let path_inside = matches!(name, "write_file" | "edit_file") && arg_str(args, "path").is_some_and(|p| tools.resolve(p).is_ok());
     let violation = (mode == Perm::Plan)
         .then(|| plan_violation(name, args))
@@ -1027,20 +1612,63 @@ pub(crate) async fn guarded(
     if !ask && mode == Perm::Auto && name == "launch_run" && effective_backend(args, &g.project) == "local" {
         ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
     }
+    ask |= asks_as_admin(crate::elevate::is_admin(), mode, name, || effective_backend(args, &g.project) == "local");
+    // What the user wrote into the project's memory is theirs to change.
+    if matches!(name, "remember" | "forget") && mode != Perm::Yolo {
+        let id = arg_str(args, if name == "forget" { "id" } else { "replaces" }).unwrap_or("").trim();
+        ask |= !id.is_empty() && crate::memory::is_users(&g.st, &g.project.id, id);
+    }
+    // Loading a checkpoint can run code, so one that no run saved to its own folder is confirmed.
+    let mut foreign: Option<PathBuf> = None;
+    if name == "launch_run" {
+        if let Some(from) = arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            let st = g.st.clone();
+            match tokio::task::spawn_blocking(move || crate::resume::foreign(&st, &from)).await {
+                Ok(f) => foreign = f,
+                Err(_) => ask = true,
+            }
+            ask |= foreign.is_some() && mode != Perm::Yolo;
+        }
+    }
     // Private Hub data for a Kaggle run is copied to the user's Kaggle account: ask once per dataset.
     if !ask && mode != Perm::Yolo && name == "launch_run" && effective_backend(args, &g.project) == "kaggle" {
         let data = crate::datasets::normalize(&str_list(args, "datasets")).unwrap_or_default();
         crate::datasets::note_public(&g.st, &data).await;
         ask = crate::datasets::needs_upload(&g.st, &data);
     }
-    if ask && !sink.request_approval(id, cancel).await {
-        return (!cancel.is_cancelled()).then(|| "User denied this action".to_string());
+    if ask {
+        match sink.ask(id, cancel, ar_now).await {
+            chats::Answer::Yes => {}
+            chats::Answer::No => return (!cancel.is_cancelled()).then(|| "User denied this action".to_string()),
+            chats::Answer::Nobody => return Some(NOBODY.to_string()),
+        }
     }
 
     chats::emit_status(&g.app, &g.st, &g.chat_id, "running_tools", &format!("Running {name}"));
-    let result = {
+    // The file as it was, so the user can undo this answer's changes.
+    let changing = matches!(name, "write_file" | "edit_file").then(|| arg_str(args, "path").and_then(|p| tools.resolve(p).ok())).flatten();
+    let old = match &changing {
+        Some(p) => {
+            let p = p.clone();
+            tokio::task::spawn_blocking(move || crate::undo::before(&p)).await.ok().flatten()
+        }
+        None => None,
+    };
+    // Before it is written, so an edit counts even when the turn is stopped during or right after it.
+    // Never without that record: a launch must ask again.
+    let edits = changing.is_some() || name == "restore_code";
+    if edits {
+        if let Err(e) = note_project_edit(&g.st, &g.project.id) {
+            let text = format!("Nothing was changed, because the change could not be recorded ({e:#}). Try again.");
+            sink.tool_update(id, "error", Some(&text));
+            return Some(format!("Error: {text}"));
+        }
+    }
+    let mut result = if let Some(r) = ready {
+        r
+    } else {
         let mut live = tools.live.subscribe();
-        let run = tools.execute(name, args, cancel);
+        let run = crate::resume::CONFIRMED.scope(foreign, tools.execute(name, args, cancel));
         tokio::pin!(run);
         loop {
             tokio::select! {
@@ -1053,7 +1681,31 @@ pub(crate) async fn guarded(
             }
         }
     };
+    // And after it: a launch from another chat meanwhile clears the first note.
+    if edits {
+        let _ = note_project_edit(&g.st, &g.project.id);
+    }
+    if let (Some(path), Ok(said)) = (&changing, &mut result) {
+        if let Some(old) = old {
+            let (st, msg, path) = (g.st.clone(), sink.msg.id.clone(), path.clone());
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::undo::record(&st.data_dir, &msg, &path, old)).await {
+                eprintln!("[agent] could not keep the old version for undo: {e}");
+            }
+        }
+        let problem = tokio::select! {
+            p = crate::agents::after_edit::syntax(&g.st, path) => p,
+            _ = cancel.cancelled() => None,
+        };
+        if let Some(problem) = problem {
+            said.push_str(&format!("\n{problem}"));
+        }
+    }
     if cancel.is_cancelled() {
+        // The file is written: say so, or the chat would hide a change.
+        if let (true, Ok(said)) = (changing.is_some(), &result) {
+            sink.tool_update(id, "done", Some(said));
+            return None;
+        }
         sink.tool_update(id, "error", Some("Cancelled by user"));
         return None;
     }
@@ -1063,8 +1715,9 @@ pub(crate) async fn guarded(
     };
     if status == "done" {
         match name {
-            "write_file" | "edit_file" => note_project_edit(&g.project.id, true),
-            "launch_run" if effective_backend(args, &g.project) == "local" => note_project_edit(&g.project.id, false),
+            "launch_run" if effective_backend(args, &g.project) == "local" => {
+                note_local_launch(&g.st, &g.project.id, changes);
+            }
             _ => {}
         }
     }
@@ -1116,7 +1769,7 @@ fn effective_perm(mode: &str, autoresearch: bool) -> Perm {
 /// read-only commands (see [`is_read_only_command`]).
 const PLAN_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_files", "search_papers", "web_search", "fetch_url", "update_plan", "delegate", "use_skill", "hf_search",
-    "find_dataset", "inspect_dataset", "research_state", "run_status", "propose_plan", "save_paper", "get_paper",
+    "find_dataset", "inspect_dataset", "research_state", "run_status", "compare_runs", "propose_plan", "save_paper", "get_paper", "remember", "forget",
 ];
 
 /// Why Plan mode refuses this call, if it does.
@@ -1255,14 +1908,10 @@ fn autoresearch_violation(st: &SharedState, project: &Project, chat_id: &str, ar
     let project = db::get_project(st, &project.id).unwrap_or_else(|_| project.clone());
     let goal = project.settings.goal.clone();
     let budget = goal.as_ref().and_then(|g| g.max_runs).unwrap_or(crate::agents::research::DEFAULT_MAX_RUNS) as usize;
-    let used = crate::agents::research::used_in_chat(st, &project.id, chat_id);
-    let launched = compute::list_runs(st, Some(&project.id))
-        .map(|v| v.iter().filter(|r| r.chat_id.as_deref() == Some(chat_id)).count())
-        .unwrap_or(0);
-    if used.max(launched) >= budget {
+    if crate::agents::research::used(st, &project.id, chat_id) >= budget {
         return Some(format!(
-            "AutoResearch budget reached ({budget} experiments in this chat). Do not launch more: write the final report \
-             (best result, what worked, what did not, next ideas). The user can raise the budget on the Research page."
+            "AutoResearch budget reached ({budget} runs in this chat). Do not launch more. If you changed code after the best run, call \
+             restore_code with that run, then write the final report (best result, what worked, what did not, next ideas). The user can raise the budget on the Research page."
         ));
     }
     if effective_backend(args, &project) == "kaggle" {
@@ -1301,8 +1950,14 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         note: arg_str(args, "note").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         shell: arg_str(args, "shell").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         datasets: str_list(args, "datasets"),
+        resume_from: arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        resume_ok: None,
     };
+    // Said outright, so the launch cannot pick another default than the one that was approved.
     let backend = effective_backend(args, project);
+    if !backend.is_empty() {
+        input.backend = Some(backend.clone());
+    }
     if backend == "kaggle" {
         input.gpu = Some(compute::effective_gpu(&input, project, &backend));
     }
@@ -1315,7 +1970,14 @@ async fn relaunch_violation(st: &SharedState, project: &Project, chat_id: &str, 
     let backend = effective_backend(args, project);
     let (st, project, chat_id) = (st.clone(), project.clone(), chat_id.to_string());
     let changed = arg_str(args, "changed").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let fresh = arg_bool(args, "fresh") == Some(true);
     tokio::task::spawn_blocking(move || {
+        let command = input.command.as_deref().unwrap_or(&project.run_command);
+        if backend == "local" && !fresh && input.resume_from.is_none() {
+            if let Some(why) = crate::resume::forgotten(&st, &project.id, command) {
+                return Some(why);
+            }
+        }
         let gpu = compute::effective_gpu(&input, &project, &backend);
         crate::failure::check_relaunch(
             &st,
@@ -1379,6 +2041,13 @@ fn is_plain_script_run(command: &str) -> bool {
         && toks.all(|t| t.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_=.,/".contains(ch)) && !t.split('/').any(|p| p == ".."))
 }
 
+/// Restarting as administrator is a choice for YOLO. It must not make the other modes stronger than what the
+/// user agreed to there, so while Labmoss has those rights everything that runs a program on this PC asks. Plan
+/// mode too: even `git status` can start a program the folder's own git configuration names.
+fn asks_as_admin(admin: bool, mode: Perm, tool: &str, local: impl Fn() -> bool) -> bool {
+    admin && mode != Perm::Yolo && (matches!(tool, "run_shell" | "setup_python_env") || (tool == "launch_run" && local()))
+}
+
 /// Whether a tool call must wait for the user's approval.
 /// `path_inside`: for write_file/edit_file, the target path resolves inside the project folder.
 /// - Manual (ask): every gated tool asks.
@@ -1406,6 +2075,8 @@ fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_
             // The loop works through tracked launch_run calls; a raw shell command is not part
             // of it and still asks, so an unattended loop never runs arbitrary commands.
             "run_shell" => true,
+            // Installing packages runs their install scripts on this PC: ask, like a shell command.
+            "setup_python_env" => true,
             // Uploading publicly is outward-facing; private repos (the default) are not.
             "hub_push" => !hub_private(),
             // Runs go ahead only when they run a project script: the project's run command or
@@ -1487,7 +2158,7 @@ fn edits_after_last_local_launch<'a>(parts: impl Iterator<Item = &'a Part>, proj
                 continue;
             }
             match name.as_str() {
-                "write_file" | "edit_file" => dirty = true,
+                "write_file" | "edit_file" | "restore_code" => dirty = true,
                 "launch_run" => {
                     if effective_backend(&args(), project) == "local" {
                         dirty = false;
@@ -1498,6 +2169,32 @@ fn edits_after_last_local_launch<'a>(parts: impl Iterator<Item = &'a Part>, proj
         }
     }
     dirty
+}
+
+/// Git's own files name programs that git runs (hooks, filters), so a file edit there would be a shell
+/// command without its approval. Windows opens ".git." and ".git::$DATA" as ".git" too.
+fn not_git(path: &Path) -> Result<(), String> {
+    let hit = path.components().any(|c| {
+        let n = c.as_os_str().to_string_lossy().to_lowercase();
+        let n = n.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']);
+        n == ".git" || n.starts_with("git~")
+    });
+    if hit {
+        return Err("Files inside .git cannot be edited. Use git commands with run_shell instead.".into());
+    }
+    // Git also takes a plain folder with HEAD, objects and refs for a repository and obeys its config. A
+    // file `commondir` stands in for the last two, by naming another folder that has them.
+    let same = |a: &str, b: &str| a.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).eq_ignore_ascii_case(b);
+    for dir in path.ancestors().skip(1) {
+        let Some(first) = path.strip_prefix(dir).ok().and_then(|r| r.components().next()) else { continue };
+        let first = first.as_os_str().to_string_lossy();
+        let part = ["HEAD", "objects", "refs", "config", "config.worktree", "hooks", "info", "packed-refs"].iter().any(|n| same(&first, n));
+        let has = |n: &str| same(&first, n) || dir.join(n).exists();
+        if same(&first, "commondir") || (part && has("HEAD") && (has("commondir") || (has("objects") && has("refs")))) {
+            return Err("This would make or change a git repository's own files. Use git commands with run_shell instead.".into());
+        }
+    }
+    Ok(())
 }
 
 fn stopped(ctx: &mut TurnCtx) -> TurnOutcome {
@@ -1545,6 +2242,80 @@ fn finalize_notice_reply(parts: &mut Vec<Part>, final_content: &str) -> bool {
 
 fn push_tool_result(messages: &mut Vec<Value>, id: &str, name: &str, content: &str) {
     messages.push(json!({"role": "tool", "tool_call_id": id, "name": name, "content": cap_output(content)}));
+}
+
+/// What the request's tokens go to. `system` has the known parts of the system prompt; the rest of it
+/// is Labmoss's own rules.
+fn context_parts(messages: &[Value], system: crate::context_use::Parts, schema_tokens: usize) -> crate::context_use::Parts {
+    let mut p = crate::context_use::Parts { tools: schema_tokens, ..system };
+    for m in messages {
+        let n = msg_tokens(m);
+        match m["role"].as_str() {
+            Some("system") => p.rules += n.saturating_sub(system.total()),
+            Some("tool") => p.results += n,
+            _ => p.chat += n,
+        }
+    }
+    p
+}
+
+/// The project files the model has the text of, the latest first.
+fn held_files(messages: &[Value]) -> Vec<crate::context_use::HeldFile> {
+    let mut paths: HashMap<&str, (bool, String)> = HashMap::new();
+    let mut out: Vec<crate::context_use::HeldFile> = Vec::new();
+    for m in messages {
+        for c in m["tool_calls"].as_array().into_iter().flatten() {
+            let name = c["function"]["name"].as_str().unwrap_or("");
+            if !matches!(name, "read_file" | "write_file") {
+                continue;
+            }
+            let args: Value = c["function"]["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or(Value::Null);
+            if let (Some(id), Some(p)) = (c["id"].as_str(), arg_str(&args, "path")) {
+                paths.insert(id, (name == "write_file", p.trim().trim_start_matches("./").replace('\\', "/")));
+            }
+        }
+        let Some((written, path)) = m["tool_call_id"].as_str().and_then(|id| paths.remove(id)) else { continue };
+        let text = m["content"].as_str().unwrap_or("");
+        if text.starts_with("Error") || text.starts_with("User denied") {
+            continue;
+        }
+        // What the agent wrote itself is in its own call, which is never shortened.
+        let dropped = !written && is_stub(text);
+        let had = out.iter().position(|f| f.path == path).map(|i| out.remove(i));
+        out.push(crate::context_use::HeldFile { path, dropped: dropped && had.is_none_or(|f| f.dropped) });
+    }
+    out.reverse();
+    out.truncate(60);
+    out
+}
+
+fn is_json_object(s: &str) -> bool {
+    s.trim().is_empty() || serde_json::from_str::<Value>(s).is_ok_and(|v| v.is_object() || v.is_null())
+}
+
+/// The budget to shrink to after the server said "too long", in our own estimated tokens. When it
+/// named its count, that corrects our estimate, which is rough for code and other languages.
+fn shorter_window(now: usize, over: crate::llm_repair::Overflow, max_out: usize) -> usize {
+    let goal = match (over.limit, over.prompt) {
+        (Some(l), Some(p)) if p > 0 => (now as u128 * l.saturating_sub(max_out).max(l / 4) as u128 / p as u128) as usize,
+        (Some(l), _) => now.min(l.saturating_sub(max_out).max(l / 4)),
+        _ => now,
+    };
+    goal.min(now) * 4 / 5
+}
+
+/// Drop whole older exchanges, oldest first, until the request fits. Stops at `turn_start` (this
+/// turn's message) and always cuts before a user message, so a tool result never loses its call.
+fn drop_oldest(messages: &mut Vec<Value>, turn_start: usize, budget: usize) -> usize {
+    let mut total: usize = messages.iter().map(msg_tokens).sum();
+    let mut cut = 1;
+    while total > budget && cut < turn_start {
+        let next = (cut + 1..=turn_start).find(|&i| i == turn_start || messages[i]["role"] == "user").unwrap_or(turn_start);
+        total -= messages[cut..next].iter().map(msg_tokens).sum::<usize>();
+        cut = next;
+    }
+    messages.drain(1..cut);
+    cut - 1
 }
 
 /// Append a message, merging into the previous one if it has the same role
@@ -1651,6 +2422,10 @@ struct Group {
 /// older than the last KEEP_FULL_TURNS are elided to one-line stubs. Hidden notice
 /// messages contribute their text; Notice/Reasoning/Error parts are not sent.
 fn history_groups(history: &[db::Message]) -> Vec<Group> {
+    history_groups_keeping(history, KEEP_FULL_TURNS)
+}
+
+fn history_groups_keeping(history: &[db::Message], full_turns: usize) -> Vec<Group> {
     let total_turns = history.iter().filter(|m| m.role == "user").count();
     let mut turn = 0usize;
     let mut seen: HashSet<String> = HashSet::new();
@@ -1697,7 +2472,7 @@ fn history_groups(history: &[db::Message]) -> Vec<Group> {
                 }
             }
             "assistant" => {
-                let old = turn + KEEP_FULL_TURNS <= total_turns;
+                let old = turn.saturating_add(full_turns) <= total_turns;
                 let mut text = String::new();
                 let mut calls: Vec<Call> = Vec::new();
                 for p in &m.parts {
@@ -1724,6 +2499,15 @@ fn history_groups(history: &[db::Message]) -> Vec<Group> {
                                 args: compact_args(input),
                                 result: stored_tool_result(status, output.as_deref()),
                             });
+                        }
+                        Part::Said { text: t, .. } => {
+                            if !calls.is_empty() {
+                                flush(&mut groups, &mut text, &mut calls, old);
+                            } else if !text.trim().is_empty() {
+                                groups.push(Group { msgs: vec![json!({"role": "assistant", "content": text.trim()})], masked: None, user: false });
+                                text.clear();
+                            }
+                            groups.push(Group { msgs: vec![json!({"role": "user", "content": t.trim()})], masked: None, user: true });
                         }
                         _ => {}
                     }
@@ -1857,7 +2641,7 @@ fn history_blob(history: &[db::Message]) -> String {
     for m in history {
         for p in &m.parts {
             match p {
-                Part::Text { text } => s.push_str(text),
+                Part::Text { text } | Part::Said { text, .. } => s.push_str(text),
                 Part::Tool { input, output, .. } => {
                     s.push_str(input);
                     if let Some(o) = output {
@@ -2065,12 +2849,15 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "path": {"type": "string", "description": "File path relative to the project root"},
               "content": {"type": "string", "description": "Full file content"}
           }, "required": ["path", "content"]})),
-        f("edit_file", "Replace one exact occurrence of old_text with new_text in a project file. old_text must match exactly once.",
+        f("edit_file", "Change parts of a project file. Give every change to the file as one entry in edits: all are applied together, or none. Returns a short diff.",
           json!({"type": "object", "properties": {
               "path": {"type": "string"},
-              "old_text": {"type": "string", "description": "Exact text to replace (must be unique in the file)"},
-              "new_text": {"type": "string", "description": "Replacement text"}
-          }, "required": ["path", "old_text", "new_text"]})),
+              "edits": {"type": "array", "description": "Changes, each found in the file as it is now; they must not overlap", "items": {"type": "object", "properties": {
+                  "old_text": {"type": "string", "description": "Text to replace, copied from the file with enough lines to be unique"},
+                  "new_text": {"type": "string", "description": "Replacement text"},
+                  "replace_all": {"type": "boolean", "description": "Change every place old_text appears (default false)"}
+              }, "required": ["old_text", "new_text"]}}
+          }, "required": ["path", "edits"]})),
         f("run_shell", "Run a Windows command (cmd.exe or PowerShell) in the project folder and return its combined stdout/stderr and exit code.",
           json!({"type": "object", "properties": {
               "command": {"type": "string", "description": "Command line; several lines run in order and stop at the first failure in cmd"},
@@ -2117,6 +2904,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "gpu": {"type": "boolean", "description": "Kaggle: request a GPU (default: the project setting; uses the user's weekly quota). This PC: GPU runs go one at a time and later ones wait; false hides the GPU and starts at once (default true)."},
               "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "This PC only: force a shell (default: picked from the command's syntax)"},
               "datasets": {"type": "array", "items": {"type": "string"}, "description": "Datasets the run uses: kaggle:owner/name, competition:name or hf:owner/name. On Kaggle they are attached under /kaggle/input."},
+              "resume_from": {"type": "string", "description": "Run id of a stopped run on this PC: continue from its last checkpoint and step instead of from 0. The script gets LF_RESUME_FROM and LF_START_STEP."},
+              "fresh": {"type": "boolean", "description": "Train from step 0 although a stopped run of the same script left a checkpoint"},
               "changed": {"type": "string", "description": "Only after a failed run with the same command and code: what you fixed outside the code, e.g. installed einops"},
               "accelerator": {"type": "string", "enum": ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"], "description": "Kaggle GPU type; giving one turns the GPU on unless gpu is false (default: the project setting, else NvidiaTeslaT4 = 2x T4)"}
           }})),
@@ -2127,10 +2916,12 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
                   "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
               }, "required": ["content", "status"]}}
           }, "required": ["items"]})),
-        f("delegate", "Hand a self-contained task to a sub-agent with its own context, tools and model; you get its final answer. The agents are listed in the system prompt.",
+        f("delegate", "Hand a self-contained task to a sub-agent with its own context, tools and model; you get its final answer. The agents are listed in the system prompt. Call it several times in ONE reply to put a team on a question: up to 4 sub-agents that only read (researcher, paper-search, web-search, explorer, analyst, reviewer, critic) work at the same time. Give each a different part, not the same question.",
           json!({"type": "object", "properties": {
               "agent": {"type": "string", "description": "Sub-agent name from the list, e.g. researcher, explorer, reviewer"},
-              "task": {"type": "string", "description": "Complete task description: what to find or check, and what to return"}
+              "task": {"type": "string", "description": "Complete task description: what to find or check, and where it ends"},
+              "context": {"type": "string", "description": "What you already know that it would otherwise look up again: file paths, facts, what was tried"},
+              "return_format": {"type": "string", "description": "What the answer must contain, e.g. 'a table of method, dataset, metric, source' or 'file:line for each finding'"}
           }, "required": ["agent", "task"]})),
         f("use_skill", "Load a skill's full instructions (or one of its files). Call it when a task matches a skill listed in the system prompt.",
           json!({"type": "object", "properties": {
@@ -2181,6 +2972,8 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "run_id": {"type": "string"},
               "hypothesis": {"type": "string", "description": "The idea tested, one sentence"},
               "change": {"type": "string", "description": "What changed in the code or config"},
+              "area": {"type": "string", "enum": crate::agents::research::AREAS, "description": "What kind of change this was"},
+              "expected": {"type": "number", "description": "The metric you expected before the run"},
               "lesson": {"type": "string", "description": "Optional: what this result teaches, in one sentence"},
               "status": {"type": "string", "enum": ["baseline"], "description": "Only for the unchanged baseline run"},
               "parent_id": {"type": "string", "description": "Experiment this builds on (default: the best)"},
@@ -2188,16 +2981,27 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
           }, "required": ["run_id", "hypothesis"]})),
         f("research_state", "Show the project's research memory: goal, every experiment with its metric and status, the best one, the suggested parent and the lessons.",
           json!({"type": "object", "properties": {}})),
-        f("add_lesson", "Save a general lesson to the project's research memory (shown to every future chat). Use for findings that should change future decisions.",
-          json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})),
+        f("remember", "Save one short note to the project's memory, which every later chat of this project sees. Not for secrets or for what the files already say.",
+          json!({"type": "object", "properties": {
+              "text": {"type": "string", "description": "One sentence that makes sense on its own, without this chat"},
+              "kind": {"type": "string", "enum": crate::memory::KINDS, "description": "preference: what the user wants; decision: a choice and why; fact: something about the project; lesson: what worked or failed"},
+              "replaces": {"type": "string", "description": "Id of the memory this corrects, e.g. mem_ab12cd34ef56"}
+          }, "required": ["text", "kind"]})),
+        f("forget", "Delete a note from the project's memory because it is wrong or no longer true.",
+          json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})),
         f("restore_code", "Restore the project's files from a run's code snapshot (e.g. the best run, after a discarded experiment).",
           json!({"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]})),
-        f("run_status", "Show the status, metrics and log tail of a run. Without run_id, lists the 5 latest runs of this project. Throttled to once per 45 s per run: use wait_for_run instead of polling.",
-          json!({"type": "object", "properties": {"run_id": {"type": "string"}}})),
+        f("run_status", "Show the status, metrics, problems and log tail of a run. With detail true: also its curves, hardware use and the other runs, for analyzing it. Without run_id, lists the 5 latest runs of this project. Throttled to once per 45 s per run: use wait_for_run instead of polling.",
+          json!({"type": "object", "properties": {"run_id": {"type": "string"}, "detail": {"type": "boolean"}}})),
+        f("compare_runs", "Put 2 to 8 runs of this project next to each other: what each command changed, the last and best value of every metric, and which run is best per metric. Use it after trying several settings, before you decide what to keep or tell the user which is better; do not compare runs by reading their logs one by one.",
+          json!({"type": "object", "properties": {"run_ids": {"type": "array", "items": {"type": "string"}, "description": "Run ids, e.g. [\"run_ab12\", \"run_cd34\"]. Leave out to compare the latest finished runs."}}})),
         f("stop_run", "Stop a live run of this project: kills a local run's process tree, or stops a Kaggle notebook. Use it when the user asks to stop or cancel a run, or a run is clearly broken or wasting compute.",
           json!({"type": "object", "properties": {"run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"}, "reason": {"type": "string", "description": "Short reason, shown on the run"}}, "required": ["run_id"]})),
         f("wait_for_run", "Wait for a live run launched from this chat without polling: the turn ends, and Labmoss starts a new turn in this chat with the results when the run finishes. If the run already ended, returns its summary.",
-          json!({"type": "object", "properties": {"run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"}}, "required": ["run_id"]})),
+          json!({"type": "object", "properties": {
+              "run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"},
+              "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Several runs instead: the new turn starts when all have ended, or as soon as one fails"}
+          }})),
     ]
 }
 
@@ -2428,6 +3232,10 @@ impl Tools {
             "launch_run" => self.launch_run(args).await,
             "setup_python_env" => self.setup_python_env(args).await,
             "run_status" => self.run_status(args),
+            "compare_runs" => {
+                let (st, project, args) = (self.st.clone(), self.project.clone(), args.clone());
+                blocking(name, move || compare_runs(&st, &project, &args)).await
+            }
             "stop_run" => self.stop_run(args).await,
             "update_plan" => update_plan_text(args),
             "propose_plan" => propose_plan_text(args),
@@ -2460,7 +3268,7 @@ impl Tools {
             }
             "set_research_goal" => {
                 let mut p = db::get_project(&self.st, &self.project.id).map_err(|e| e.to_string())?;
-                crate::agents::research::tool_set_goal(&self.st, &mut p, args).map_err(|e| format!("{e:#}"))
+                crate::agents::research::tool_set_goal(&self.st, &mut p, args, db::get_chat(&self.st, &self.chat_id).is_ok_and(|c| c.autoresearch)).map_err(|e| format!("{e:#}"))
             }
             "record_experiment" => {
                 let p = db::get_project(&self.st, &self.project.id).map_err(|e| e.to_string())?;
@@ -2470,9 +3278,8 @@ impl Tools {
                 let p = db::get_project(&self.st, &self.project.id).map_err(|e| e.to_string())?;
                 crate::agents::research::tool_state(&self.st, &p).map_err(|e| format!("{e:#}"))
             }
-            "add_lesson" => crate::agents::research::add_lesson(&self.st, &self.project.id, require(args, "text")?, None)
-                .map(|_| "Lesson saved to the research memory.".to_string())
-                .map_err(|e| format!("{e:#}")),
+            "remember" => crate::memory::tool_remember(&self.app, &self.st, &self.project.id, &self.chat_id, args),
+            "forget" => crate::memory::tool_forget(&self.app, &self.st, &self.project.id, args),
             "restore_code" => {
                 let (st, project, args) = (self.st.clone(), self.project.clone(), args.clone());
                 blocking(name, move || crate::agents::research::tool_restore(&st, &project, &args).map_err(|e| format!("{e:#}"))).await
@@ -2524,11 +3331,15 @@ impl Tools {
             Failed(String),
         }
         let mut buf: Vec<u8> = Vec::new();
+        // Past the cap the middle goes, not the end: the error of a noisy command is in its last lines.
         let push = |buf: &mut Vec<u8>, b: &[u8]| {
-            if buf.len() < SHELL_MAX_CAPTURE {
-                buf.extend_from_slice(b);
+            buf.extend_from_slice(b);
+            if buf.len() > SHELL_MAX_CAPTURE + SHELL_HEAD {
+                let cut = buf.len() - (SHELL_MAX_CAPTURE - SHELL_HEAD);
+                buf.drain(SHELL_HEAD..cut);
             }
         };
+        let mut seen = 0usize;
         let deadline = tokio::time::sleep(Duration::from_secs(timeout));
         tokio::pin!(deadline);
         let mut rx_open = true;
@@ -2542,12 +3353,13 @@ impl Tools {
         let mut stall: Option<String> = None;
         let end = loop {
             tokio::select! {
-                _ = tick.tick() => if buf.len() > shown {
-                    shown = buf.len();
+                _ = tick.tick() => if seen > shown {
+                    shown = seen;
                     let _ = self.live.send(crate::secrets::mask(&live_tail(&buf)).into_owned());
                 },
                 chunk = rx.recv(), if rx_open => match chunk {
                     Some((_, b)) => {
+                        seen += b.len();
                         push(&mut buf, &b);
                         last_out = Instant::now();
                     }
@@ -2637,7 +3449,18 @@ impl Tools {
             r.abort();
         }
         let output = crate::secrets::mask(String::from_utf8_lossy(&buf).trim_end()).into_owned();
-        let output = cap_output(&output);
+        let output = if output.len() > chats::MAX_TOOL_OUTPUT {
+            let dir = crate::agents::skills::project_dir(&self.project);
+            let kept = dir.parent().and_then(|d| crate::agents::after_edit::keep_output(d, Path::new(&self.project.path), &output));
+            // Room for the note, so the result is not cut a second time.
+            let short = chats::cap_to(&output, chats::MAX_TOOL_OUTPUT - 1_000);
+            match kept {
+                Some(p) => format!("{short}\n[The full output is in {p}: search it with search_files or read parts with read_file.]"),
+                None => short,
+            }
+        } else {
+            output
+        };
         let body = if output.is_empty() { "(no output)".to_string() } else { output };
         let body = match (&end, crate::shell::hint(plan.shell, &body)) {
             (End::Exited(c), Some(h)) if *c != Some(0) => format!("{body}\n[hint: {h}]"),
@@ -2773,6 +3596,11 @@ impl Tools {
         if run.status == "waiting_user" {
             out.push_str("\nThe user must open the Colab notebook and press Run all before it starts.");
         }
+        if db::get_chat(&self.st, &self.chat_id).is_ok_and(|c| c.autoresearch) {
+            if let Some(note) = crate::agents::research::launch_note(&self.st, &self.project, &self.chat_id) {
+                out.push_str(&format!("\n{note}"));
+            }
+        }
         out.push_str(&format!(
             "\nCall wait_for_run with run_id \"{}\" and end your turn; you will be notified with the results when it finishes.",
             run.id
@@ -2804,7 +3632,8 @@ impl Tools {
             backend: Some("local".into()),
             command: Some(command),
             chat_id: Some(self.chat_id.clone()),
-            gpu: Some(true),
+            // It only installs: no reason to wait until a training run frees the GPU.
+            gpu: Some(false),
             note: Some("Set up the Python environment".into()),
             shell: Some("cmd".into()),
             ..Default::default()
@@ -2838,11 +3667,48 @@ impl Tools {
     }
 
     /// wait_for_run: validate that the run is this project's and this chat's, and live.
-    fn wait_for_run(&self, args: &Value) -> Result<WaitOutcome, String> {
-        let id = require(args, "run_id")?.trim();
-        if id.is_empty() {
-            return Err("run_id is empty".into());
+    /// Several runs: one turn when all have ended.
+    fn wait_for_runs(&self, ids: &[String]) -> Result<WaitOutcome, String> {
+        let (mut live, mut ended) = (Vec::new(), Vec::new());
+        for id in ids {
+            let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
+            if run.project_id != self.project.id {
+                return Err(format!("Run \"{id}\" belongs to a different project."));
+            }
+            if run.is_terminal() {
+                ended.push(run);
+            } else if run.chat_id.as_deref() != Some(self.chat_id.as_str()) {
+                return Err(format!("Run \"{id}\" was not launched from this chat, so this chat will not be notified when it ends. Check it later with run_status."));
+            } else {
+                live.push(run);
+            }
         }
+        let done: Vec<String> = ended.iter().map(|r| format!("{} [{}]", r.id, r.status)).collect();
+        let Some(first) = live.first() else {
+            return Ok(WaitOutcome::Finished(format!("All of these runs have ended: {}. Call compare_runs with their ids.", done.join(", "))));
+        };
+        let names: Vec<String> = live.iter().map(|r| r.id.clone()).collect();
+        crate::checkpoint::set_state(&self.st, &self.chat_id, crate::outbox::WAIT_ALL, &names).map_err(|e| format!("{e:#}"))?;
+        let text = format!(
+            "Waiting for {} runs: {}.{} Labmoss starts a new turn in this chat when all have ended, or as soon as one fails. End this turn now with a \
+             short update for the user in plain words (2 to 4 sentences): what is running and why, and what you expect. Do not call more tools.",
+            names.len(),
+            names.join(", "),
+            if done.is_empty() { String::new() } else { format!(" Already ended: {}.", done.join(", ")) }
+        );
+        Ok(WaitOutcome::Parked { run_id: first.id.clone(), backend: first.backend.clone(), text })
+    }
+
+    fn wait_for_run(&self, args: &Value) -> Result<WaitOutcome, String> {
+        let mut ids = str_list(args, "run_ids");
+        ids.extend(arg_str(args, "run_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|i| !i.is_empty() && seen.insert(i.clone()));
+        let _ = crate::checkpoint::set_state(&self.st, &self.chat_id, crate::outbox::WAIT_ALL, &Vec::<String>::new());
+        if ids.len() > 1 {
+            return self.wait_for_runs(&ids);
+        }
+        let id = ids.first().map(String::as_str).ok_or("run_id is required")?;
         let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
         if run.project_id != self.project.id {
             return Err(format!("Run \"{id}\" belongs to a different project."));
@@ -2873,7 +3739,8 @@ impl Tools {
             Ok(r) if r.project_id == self.project.id => r,
             _ => return (self.run_status(args), false),
         };
-        let key = format!("{}|{}", self.chat_id, run.id);
+        let detail = wants_detail(args);
+        let key = format!("{}|{}{}", self.chat_id, run.id, if detail { "|detail" } else { "" });
         let hit = POLL_THROTTLE.lock().unwrap().check(&key, &run_fingerprint(&run), Instant::now());
         match hit {
             Some(secs) => (
@@ -2883,6 +3750,7 @@ impl Tools {
                 )),
                 true,
             ),
+            None if detail => (Ok(crate::health::report(&self.st, &run)), false),
             None => (Ok(compute::describe(&self.st, &run)), false),
         }
     }
@@ -2893,7 +3761,7 @@ impl Tools {
             if run.project_id != self.project.id {
                 return Err(format!("Run \"{id}\" belongs to a different project."));
             }
-            return Ok(compute::describe(&self.st, &run));
+            return Ok(if wants_detail(args) { crate::health::report(&self.st, &run) } else { compute::describe(&self.st, &run) });
         }
         let runs = compute::list_runs(&self.st, Some(&self.project.id)).map_err(|e| format!("{e:#}"))?;
         if runs.is_empty() {
@@ -3129,16 +3997,24 @@ impl Fs {
         }
         let end = (offset - 1 + limit).min(total);
         let mut out = String::new();
+        let mut last = end;
         for (i, line) in all[offset - 1..end].iter().enumerate() {
             let line = if line.chars().count() > 2000 {
                 format!("{}… [line truncated]", line.chars().take(2000).collect::<String>())
             } else {
                 line.to_string()
             };
+            // Stop at a whole line, before the result would be cut in its middle.
+            if i > 0 && out.len() + line.len() > chats::MAX_TOOL_OUTPUT - 500 {
+                last = offset + i - 1;
+                break;
+            }
             out.push_str(&format!("{:>6}\t{}\n", offset + i, line));
         }
-        if offset > 1 || end < total {
-            out.push_str(&format!("[lines {offset}-{end} of {total}; use offset/limit to read more]"));
+        if last < total {
+            out.push_str(&format!("[lines {offset}-{last} of {total}; continue with offset {}]", last + 1));
+        } else if offset > 1 {
+            out.push_str(&format!("[lines {offset}-{last} of {total}; end of the file]"));
         }
         Ok(out)
     }
@@ -3165,6 +4041,7 @@ impl Fs {
 
     fn write_file(&self, args: &Value) -> Result<String, String> {
         let path = self.resolve(require(args, "path")?)?;
+        not_git(&path)?;
         let content = require(args, "content")?;
         if path.is_dir() {
             return Err(format!("\"{}\" is a folder.", self.rel(&path)));
@@ -3184,43 +4061,32 @@ impl Fs {
     }
 
     fn edit_file(&self, args: &Value) -> Result<String, String> {
+        use crate::agents::edit::{apply, Edit, Level};
         let path = self.resolve(require(args, "path")?)?;
-        let old = require(args, "old_text")?;
-        let new = require(args, "new_text")?;
-        if old.is_empty() {
-            return Err("old_text is empty. Use write_file to create a file.".into());
-        }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("Cannot read \"{}\" as UTF-8 text: {e}", self.rel(&path)))?;
-        let mut old_s = old.to_string();
-        let mut new_s = new.to_string();
-        let mut count = text.matches(&old_s).count();
-        // Tolerate LF-vs-CRLF differences.
-        if count == 0 && text.contains("\r\n") && !old.contains("\r\n") {
-            let alt = old.replace('\n', "\r\n");
-            let c = text.matches(&alt).count();
-            if c > 0 {
-                old_s = alt;
-                new_s = new.replace("\r\n", "\n").replace('\n', "\r\n");
-                count = c;
-            }
-        }
-        match count {
-            0 => Err(format!(
-                "old_text was not found in \"{}\". Read the file again and copy the exact text (whitespace matters).",
-                self.rel(&path)
-            )),
-            1 => {
-                let updated = text.replacen(&old_s, &new_s, 1);
-                std::fs::write(&path, &updated).map_err(|e| format!("Cannot write \"{}\": {e}", self.rel(&path)))?;
-                let line = text[..text.find(&old_s).unwrap_or(0)].matches('\n').count() + 1;
-                Ok(format!("Edited {} at line {line} (-{} / +{} lines).", self.rel(&path), old_s.lines().count(), new_s.lines().count()))
-            }
-            n => Err(format!(
-                "old_text matches {n} places in \"{}\". Include more surrounding lines so it is unique.",
-                self.rel(&path)
-            )),
-        }
+        not_git(&path)?;
+        let rel = self.rel(&path);
+        let list = args["edits"].as_array().filter(|l| !l.is_empty()).ok_or("edits is required: a list of {old_text, new_text}.")?;
+        let edits = list
+            .iter()
+            .map(|e| {
+                Ok(Edit {
+                    old: require(e, "old_text")?.to_string(),
+                    new: require(e, "new_text")?.to_string(),
+                    all: arg_bool(e, "replace_all").unwrap_or(false),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read \"{rel}\" as UTF-8 text: {e}"))?;
+        let done = apply(&text, &edits).map_err(|e| format!("{rel}: {e}"))?;
+        std::fs::write(&path, &done.text).map_err(|e| format!("Cannot write \"{rel}\": {e}"))?;
+        let how = match done.level {
+            Level::Exact => "",
+            Level::Characters => " Matched after ignoring quote, dash and space styles.",
+            Level::TrailingSpace => " Matched after ignoring spaces at line ends.",
+            Level::Indent => " Matched at another indentation; new_text was moved to fit. Check it.",
+        };
+        let places = if done.places == 1 { "1 place".to_string() } else { format!("{} places", done.places) };
+        Ok(format!("Edited {rel} in {places}.{how}\n{}", done.diff))
     }
 
     /// search_files: a regex over the project's text files, like grep. Skips the tool folders of
@@ -3453,6 +4319,8 @@ mod tests {
         // a Kaggle run does not run the edited code on this PC, so it doesn't clear
         assert!(edits_after_last_local_launch([edit.clone(), launch_kaggle.clone()].iter(), &p, &[]));
         assert!(!edits_after_last_local_launch([denied_edit].iter(), &p, &[]));
+        let restore = tool("restore_code", r#"{"run_id":"run_x"}"#, "done");
+        assert!(edits_after_last_local_launch([launch_local.clone(), restore].iter(), &p, &[]));
         // project default backend applies when the call names none
         let bare = tool("launch_run", "{}", "done");
         assert!(!edits_after_last_local_launch([edit, bare].iter(), &p, &[]));
@@ -3636,6 +4504,67 @@ mod tests {
     }
 
     #[test]
+    fn oldest_exchanges_go_first_and_pairs_stay_whole() {
+        let long = "x".repeat(700);
+        let mut m = vec![
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": long}),
+            json!({"role": "assistant", "content": null, "tool_calls": [{"id": "a", "function": {"name": "read_file", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "a", "content": long}),
+            json!({"role": "user", "content": "second"}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": "now"}),
+        ];
+        assert_eq!(drop_oldest(&mut m.clone(), 6, 100_000), 0);
+        assert_eq!(drop_oldest(&mut m, 6, 200), 3);
+        assert_eq!(m[1]["content"], "second");
+        // This turn's own message always stays.
+        assert_eq!(drop_oldest(&mut m, 3, 0), 2);
+        assert_eq!((m.len(), m[1]["content"].as_str()), (2, Some("now")));
+    }
+
+    #[test]
+    fn shorter_window_uses_the_servers_count() {
+        let o = |limit, prompt| crate::llm_repair::Overflow { limit, prompt };
+        // We guessed 30k, the server counted 40k against 32k with 4k for the answer.
+        assert_eq!(shorter_window(30_000, o(Some(32_000), Some(40_000)), 4_000), 16_800);
+        assert_eq!(shorter_window(30_000, o(None, None), 4_000), 24_000);
+        assert_eq!(shorter_window(3_000, o(Some(4_096), None), 4_096), 819);
+    }
+
+    #[test]
+    fn long_chats_split_into_turns_for_a_checkpoint() {
+        let mk = |id: &str, role: &str, parts: Vec<Part>| db::Message {
+            id: id.into(), chat_id: "c".into(), role: role.into(), parts, created_at: 0, hidden: false,
+        };
+        let read = |id: &str, path: &str| Part::Tool {
+            id: id.into(), name: "read_file".into(), input: format!("{{\"path\":\"{path}\"}}"), output: Some("x".repeat(7000)), status: "done".into(), started_at: None, ended_at: None,
+        };
+        let text = |t: &str| Part::Text { text: t.into() };
+        let mut h = Vec::new();
+        for i in 0..4 {
+            h.push(mk(&format!("u{i}"), "user", vec![text("go")]));
+            h.push(mk(&format!("a{i}"), "assistant", vec![read(&format!("t{i}"), &format!("f{i}.py")), text("ok")]));
+        }
+        let v = turn_sizes(&h);
+        assert_eq!(v.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 2, 4, 6]);
+        // Old turns are sent with their results shortened, so they are small.
+        assert!(v[0].1 < 200 && v[3].1 > 1900, "{v:?}");
+        // The sum is what a turn really sends.
+        let sent: usize = history_messages(&h, 1_000_000).iter().map(msg_tokens).sum();
+        assert!(sent.abs_diff(v.iter().map(|(_, n)| n).sum()) < 20);
+        let f = held_files(&history_messages(&h, 1_000_000));
+        assert_eq!(f.iter().map(|f| (f.path.as_str(), f.dropped)).collect::<Vec<_>>(), [("f3.py", false), ("f2.py", false), ("f1.py", true), ("f0.py", true)]);
+        // For the summary, everything is there in full.
+        assert!(history_groups_keeping(&h, usize::MAX).iter().all(|g| g.masked.is_some() || g.msgs.len() == 1));
+    }
+
+    #[test]
+    fn lean_prompt_names_only_lean_tools() {
+        assert!(ML_SAFETY.contains("inspect_dataset") && LEAN_TOOLS.contains(&"inspect_dataset"));
+    }
+
+    #[test]
     fn token_estimate() {
         assert_eq!(est_tokens(""), 0);
         assert_eq!(est_tokens("abcdefg"), 2);
@@ -3726,6 +4655,17 @@ mod tests {
         assert!(!finalize_notice_reply(&mut parts, "Run run_a finished: loss 0.16."));
         let mut parts = vec![tool("c1", "run_status", "{}", "x", "done"), text("NOTHING_NEW.")];
         assert!(!finalize_notice_reply(&mut parts, "NOTHING_NEW."));
+    }
+
+    #[test]
+    fn what_the_user_wrote_mid_turn_is_replayed_in_place() {
+        let said = Part::Said { id: "s1".into(), text: "use lr 1e-4".into() };
+        let h = vec![mk("user", vec![text("train it")]), mk("assistant", vec![text("Starting."), tool("c1", "run_shell", "{}", "ok", "done"), said, text("Done with 1e-4.")])];
+        let m = history_messages(&h, BIG);
+        let roles: Vec<&str> = m.iter().map(|x| x["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant"]);
+        assert_eq!(m[3]["content"], "use lr 1e-4");
+        assert_eq!(m[4]["content"], "Done with 1e-4.");
     }
 
     #[test]
@@ -3953,6 +4893,7 @@ mod tests {
     fn autoresearch_still_asks_for_shell() {
         let p = proj("local", false);
         assert!(needs_approval(Perm::AutoResearch, "run_shell", &json!({"command": "dir"}), &p, true));
+        assert!(needs_approval(Perm::AutoResearch, "setup_python_env", &json!({}), &p, true));
         assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({"command": "python train.py"}), &p, true));
         assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({}), &p, true));
         assert!(!needs_approval(Perm::AutoResearch, "launch_run", &json!({"command": "python -u src/exp.py --lr=0.01 --epochs 3"}), &p, true));
@@ -4094,12 +5035,81 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_cannot_be_made_into_a_git_repository() {
+        let d = std::env::temp_dir().join(db::new_id("lfbare"));
+        std::fs::create_dir_all(d.join("objects")).unwrap();
+        assert!(not_git(&d.join("HEAD")).is_ok(), "refs is missing, so git does not take it for one");
+        assert!(not_git(&d.join("config")).is_ok());
+        std::fs::create_dir_all(d.join("refs")).unwrap();
+        assert!(not_git(&d.join("HEAD")).is_err() && not_git(&d.join("head.")).is_err());
+        assert!(not_git(&d.join("config")).is_ok(), "no HEAD yet");
+        std::fs::write(d.join("HEAD"), "ref: refs/heads/main").unwrap();
+        assert!(not_git(&d.join("config")).is_err() && not_git(&d.join("hooks/pre-commit")).is_err());
+        assert!(not_git(&d.join("train.py")).is_ok() && not_git(&d.join("src/config")).is_ok());
+        // The same through `commondir`.
+        let w = d.join("w");
+        std::fs::create_dir_all(&w).unwrap();
+        assert!(not_git(&w.join("HEAD")).is_ok());
+        assert!(not_git(&w.join("commondir")).is_err() && not_git(&w.join("CommonDir.")).is_err());
+        std::fs::write(w.join("commondir"), "../other").unwrap();
+        assert!(not_git(&w.join("HEAD")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_launch_names_the_backend_that_was_approved() {
+        for b in ["local", "kaggle"] {
+            assert_eq!(launch_input(&json!({}), &proj(b, false), None).backend.as_deref(), Some(b));
+        }
+        assert_eq!(launch_input(&json!({"backend": " Kaggle "}), &proj("local", false), None).backend.as_deref(), Some("kaggle"));
+    }
+
+    #[test]
+    fn administrator_rights_do_not_widen_the_other_modes() {
+        for mode in [Perm::Ask, Perm::Auto, Perm::AutoResearch, Perm::Plan] {
+            assert!(asks_as_admin(true, mode, "launch_run", || true) && asks_as_admin(true, mode, "run_shell", || false));
+            assert!(!asks_as_admin(true, mode, "launch_run", || false), "a Kaggle run has no rights on this PC");
+            assert!(!asks_as_admin(true, mode, "read_file", || true) && !asks_as_admin(false, mode, "launch_run", || true));
+        }
+        assert!(!asks_as_admin(true, Perm::Yolo, "run_shell", || true));
+    }
+
+    #[test]
+    fn a_notice_the_model_wrote_is_found() {
+        assert_eq!(invented_notice("Waiting.\n\n[Labmoss notice — data] acc 0.957"), Some(10));
+        assert_eq!(invented_notice("[Labmoss notice"), Some(0));
+        assert_eq!(invented_notice("a\n**[Labmoss notice"), Some(4));
+        assert_eq!(invented_notice("I got a [Labmoss notice about the run."), None);
+        assert_eq!(invented_notice("Nothing here."), None);
+    }
+
+    #[test]
     fn edit_record_wins_over_history_scan() {
         let id = format!("p-{}", uuid::Uuid::new_v4().simple());
-        note_project_edit(&id, true);
-        assert_eq!(EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap().get(&id), Some(&true));
-        note_project_edit(&id, false);
-        assert_eq!(EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap().get(&id), Some(&false));
+        let st = crate::llm::tests::test_state();
+        // After a restart only the database knows.
+        let restart = || EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap().remove(&id).map(|e| e.edited);
+        note_project_edit(&st, &id).unwrap();
+        assert_eq!(restart(), Some(true));
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(true));
+        note_local_launch(&st, &id, 0);
+        assert_eq!(restart(), Some(false));
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(false));
+        // A file changed after the launch was approved: the next one asks.
+        let approved = project_changes(&id);
+        note_project_edit(&st, &id).unwrap();
+        note_local_launch(&st, &id, approved);
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(true));
+        note_local_launch(&st, &id, project_changes(&id));
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(false));
+        // An edit that could not be saved fails every time, until it is saved.
+        st.db.lock().unwrap().execute_batch("ALTER TABLE settings RENAME TO settings_away").unwrap();
+        assert!(note_project_edit(&st, &id).is_err());
+        assert!(note_project_edit(&st, &id).is_err());
+        st.db.lock().unwrap().execute_batch("ALTER TABLE settings_away RENAME TO settings").unwrap();
+        note_project_edit(&st, &id).unwrap();
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(true));
+        restart();
     }
 
     #[test]
@@ -4121,5 +5131,15 @@ mod tests {
         assert!(shell_only.contains("shell itself"), "{shell_only}");
         assert!(stall_reason(true, false, &["python.exe".into()]).contains("typed input"));
         assert!(stall_reason(false, true, &["python.exe".into()]).contains("lock"));
+    }
+
+    #[test]
+    fn file_tools_stay_out_of_git() {
+        for p in ["a/.git/config", "a/.GIT/hooks/pre-commit", "a/.git./config", "a/.git::$INDEX_ALLOCATION/config", "a/.git", "a/GIT~1/config"] {
+            assert!(not_git(Path::new(p)).is_err(), "{p}");
+        }
+        for p in ["a/.gitignore", "a/.gitattributes", "a/.github/workflows/x.yml", "a/git/x.py"] {
+            assert!(not_git(Path::new(p)).is_ok(), "{p}");
+        }
     }
 }

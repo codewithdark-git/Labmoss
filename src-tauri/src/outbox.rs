@@ -43,6 +43,7 @@ pub fn spawn(app: AppHandle, st: SharedState) {
     }
     tauri::async_runtime::spawn(async move {
         sweep(&app, &st);
+        let mut looked = tokio::time::Instant::now();
         loop {
             let woke = tokio::time::timeout(FALLBACK_SWEEP, rx.recv()).await;
             if let Ok(None) = woke {
@@ -52,6 +53,10 @@ pub fn spawn(app: AppHandle, st: SharedState) {
                 // Coalesce a burst (several runs ending together, turn end + notice).
                 tokio::time::sleep(DEBOUNCE).await;
                 while rx.try_recv().is_ok() {}
+            }
+            if looked.elapsed() >= FALLBACK_SWEEP {
+                looked = tokio::time::Instant::now();
+                crate::health::watch_long_runs(&app, &st);
             }
             sweep(&app, &st);
         }
@@ -94,6 +99,9 @@ fn sweep(app: &AppHandle, st: &SharedState) {
                 continue;
             }
         };
+        if more_to_come(st, &chat_id, &pending) {
+            continue; // the end of the next run of the batch looks again
+        }
         if !chats::is_armed(&chat_id) {
             let card = build_card(&pending);
             let reason = pending.last().map(notice_title).unwrap_or_default();
@@ -116,6 +124,25 @@ fn sweep(app: &AppHandle, st: &SharedState) {
             eprintln!("[outbox] notice turn for {chat_id} not started: {e:#}");
         }
     }
+}
+
+/// Key of the runs a chat waits for together (`wait_for_run` with several ids).
+pub const WAIT_ALL: &str = "waitRuns";
+
+/// A chat that waits for a batch of runs gets one turn when all have ended, not one per run. A run
+/// that failed, or any other notice, does not wait: the same error usually ends the rest too.
+fn more_to_come(st: &SharedState, chat_id: &str, pending: &[Notice]) -> bool {
+    let ids: Vec<String> = crate::checkpoint::get_state(st, chat_id, WAIT_ALL).unwrap_or_default();
+    let status = |id: &str| crate::compute::get_run(st, id).ok().map(|r| (r.is_terminal(), r.status == "succeeded"));
+    hold(&ids, pending, status)
+}
+
+/// `status` gives (ended, succeeded) of a run, `None` when it is gone.
+fn hold(ids: &[String], pending: &[Notice], status: impl Fn(&str) -> Option<(bool, bool)>) -> bool {
+    ids.iter().any(|id| status(id).is_some_and(|s| !s.0))
+        && pending.iter().all(|n| {
+            n.kind == "terminal" && n.run_id.as_ref().is_some_and(|r| ids.contains(r) && status(r).is_some_and(|s| s.1))
+        })
 }
 
 /// What one delivery turn carries.
@@ -241,7 +268,9 @@ pub fn notice_title(n: &Notice) -> String {
             t
         }
         "attention" => {
-            if p_str(p, "backend") == Some("kaggle") || n.run_id.is_some() {
+            if let Some(t) = p_str(p, "title") {
+                t.to_string()
+            } else if p_str(p, "backend") == Some("kaggle") || n.run_id.is_some() {
                 "Kaggle needs attention".into()
             } else {
                 "Needs attention".into()
@@ -452,6 +481,30 @@ fn agent_text(older: &[Notice], recent: &[Notice], closing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_of_runs_gets_one_turn() {
+        let n = |run: &str, kind: &str| Notice {
+            id: run.into(),
+            chat_id: "c".into(),
+            run_id: Some(run.into()),
+            kind: kind.into(),
+            payload: serde_json::json!({}),
+            created_at: 0,
+            delivered_turn_id: None,
+        };
+        let ids = ["a".to_string(), "b".to_string()];
+        let st = |a: (bool, bool), b: (bool, bool)| move |r: &str| match r { "a" => Some(a), "b" => Some(b), _ => None };
+        // One ended well, the other still runs: wait.
+        assert!(hold(&ids, &[n("a", "terminal")], st((true, true), (false, false))));
+        // The last one ended, one failed, something else happened, or nothing is waited for: go.
+        assert!(!hold(&ids, &[n("a", "terminal"), n("b", "terminal")], st((true, true), (true, true))));
+        assert!(!hold(&ids, &[n("a", "terminal")], st((true, false), (false, false))));
+        assert!(!hold(&ids, &[n("b", "attention")], st((true, true), (false, false))));
+        assert!(!hold(&ids, &[n("x", "terminal")], st((true, true), (false, false))));
+        assert!(!hold(&[], &[n("a", "terminal")], st((true, true), (false, false))));
+    }
+
     use serde_json::json;
 
     fn notice(id: &str, kind: &str, payload: Value) -> Notice {

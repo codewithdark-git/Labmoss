@@ -8,6 +8,14 @@
 
 **[Download Labmoss →](https://github.com/codewithdark-git/Labmoss/releases/latest)** for Windows 10 and 11.
 
+Or install it from PowerShell. The script checks the download against the SHA-256 that GitHub lists:
+
+```powershell
+irm https://raw.githubusercontent.com/codewithdark-git/Labmoss/main/install.ps1 | iex
+```
+
+*The installer is not signed yet, so Windows SmartScreen may warn about one downloaded with a browser. The code and the [build](.github/workflows/release.yml) are public.*
+
 *Labmoss was called LabForge until version 0.5.0. Installing it replaces LabForge and keeps your projects, chats and keys.*
 
 ## Why Labmoss
@@ -35,8 +43,11 @@
 
 ### One project at a time
 - The home screen lists your projects and asks what to work on. Opening a project turns the sidebar into that project: Runs, Research, Literature, Skills, Settings and its chats, with search.
-- **Files, Terminal and Tasks** open in one resizable right panel: a file tree and viewer (code, Markdown, CSV, notebooks with their outputs, images, PDFs) that follows the agent's edits live, a PowerShell terminal in the project folder, and the active runs with the chat's plan and sub-agents.
-- Light and dark themes, keyboard shortcuts throughout, and short, quiet motion.
+- **Overview, Files and Terminal** open in one resizable right panel.
+  - **Overview** shows where runs go, the git branch, your instructions, the project's memory, what the agent has in view, the changed files (read them line by line and commit) and everything that is running. Click a sub-agent to see its steps, or a run to open its page.
+  - **Files** is a tree and viewer (code, Markdown, CSV, notebooks with their outputs, images, PDFs) that follows the agent's edits live.
+  - **Terminal** is PowerShell in the project folder.
+- Six colour themes (Moss, Ocean, Orchid, Ember, Midnight, Graphite), each light and dark, keyboard shortcuts throughout, and short, quiet motion.
 
 ### Dashboard
 - Every project at a glance: its latest run, key metric and compute used this week.
@@ -50,10 +61,15 @@
 - **Plan mode** reads files, papers, the web and read-only commands, then proposes a plan card with **Run this plan** and **Revise**.
 - **Attach files** with **+**, by dropping or pasting them. They are copied into the project's `inputs/` folder.
 - The agent reads PDFs page by page, sees a compact map of the project at the start of every turn (**Context** shows it), and can stop a run on request, on Kaggle too.
+- **Write to the agent while it works.** It reads your message before its next step.
+- **Undo file changes** under an answer puts the files the agent edited back as they were.
+- **Memory:** the agent keeps preferences, decisions, facts and lessons about the project, and every new chat starts with them. You can edit them.
+- **Context you can read:** how full the model's window is, what fills it, which files are in view, and an outline of the code it starts every turn with. The oldest part of a long chat becomes a summary instead of being cut off.
+- Request limits and lost connections do not end the work: Labmoss waits, tries again and goes on.
 - Agent output stays compact: the answer first, and the steps folded into one line ("Worked for 2m · 9 steps") that expands.
 - Long runs park the chat; the result arrives as a short report, once, without polling.
-- **Effort** (Low, Medium, High, XHigh, Ultra) sets how many steps the agent may take; Ultra combines the ML Intern, AutoResearch and the research memory.
-- **ML Intern**: an agent persona for ML work that looks up papers, Hub models and datasets before writing training code, smoke-tests first, then launches the real run.
+- **Effort** (Low, Medium, High, XHigh, Ultra) sets how many steps the agent may take; Ultra adds AutoResearch and the research memory.
+- **One agent** for the whole job: it looks up papers, models and datasets, smoke-tests first, then launches the real run.
 - Each step shows in plain language with its duration, plus the agent's live plan and any sub-agent's progress.
 
 ### Literature
@@ -62,13 +78,18 @@
 
 ### Research and AutoResearch
 - Set a goal (metric, direction, target); AutoResearch establishes a baseline, then proposes, runs and records one change at a time until it reaches the target or uses its run budget.
+- Settings that differ only in a value run as a batch: the agent launches them together, gets one turn when the last one ends (at once if one fails), and compares them.
+- When ideas run out it asks a team at the same time: papers, the best run's curves, and the code. A critic tries to refute a surprising gain before it is kept.
+- Labmoss works out from the results which kind of change pays off, and tells the agent when to keep going, try another part or change direction.
 - The Research page charts every experiment, marks the best one, and keeps short lessons that every later chat sees.
 - The agent can restore the code of the best run after a failed idea.
 
 ### Skills and sub-agents
-- Skills are `SKILL.md` playbooks (Agent Skills format). Five come bundled; create your own or install one from GitHub, globally or per project.
+- Skills are `SKILL.md` playbooks (Agent Skills format). Five come bundled; create your own, or browse the Labmoss library and any public GitHub repository, read a skill and install it, for every project or one.
 - Type **/** in the message box to pick a skill or an agent.
+- The [library](library/README.md) has skills, agents and plugins for ML work.
 - The agent can hand a self-contained task to a sub-agent (researcher, explorer, reviewer, or your own) and gets back only the answer. Each one can have its own model, or run on an agent you have installed (Claude Code, Codex, OpenCode, Pi), held to the tools you gave it.
+- Sub-agents that only read work at the same time, up to four at once, so a big question is split into parts instead of answered one step after another.
 
 ### Hugging Face
 - Connect a token to search Hub models, datasets and papers, and push each run (run card, metrics, log, checkpoints; never your code) to a repo, by hand or automatically when a run succeeds.
@@ -77,6 +98,13 @@
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.
 - **Resources in the side panel:** CPU and memory of the run's own process on this PC, or per-GPU utilization, memory, power and temperature on Kaggle (sampled with `nvidia-smi` every 5 s).
 - Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue. They are sent one at a time, and after 30 minutes in the queue Labmoss offers another accelerator or a CPU.
+- **Sweeps:** write values in braces (`python train.py --lr {1e-3,3e-4}`) to start one run per combination.
+- **Compare runs:** what each command changed, results with the best marked, and every metric as one chart with a line per run. The agent has the same comparison as a tool.
+- **Run again with changes** from a run's menu.
+- **Ask about a run while it trains** (Ctrl+Shift+A). The side chat reads the run's log, numbers and script; it cannot start or change anything.
+- **Problems are named early:** a loss that is NaN, climbs or no longer improves, overfitting, an idle GPU, with what to do about each.
+- **A stopped local run continues at its last checkpoint,** and a script that would start over is refused before it runs.
+- Downloads and uploads show how much is done, the speed and the time left.
 - Failed runs show what went wrong, the line of the log that says so, and what to do.
 
 ### Settings
@@ -100,10 +128,12 @@ To use Kaggle, install the CLI (`pip install kaggle`) and paste your API token i
 `npm run e2e` drives a running dev app through its own commands, so Kaggle and Hugging Face calls use the tokens saved in the app. It covers:
 
 - credentials and the Kaggle quota;
-- a local run;
+- a local run, and continuing a stopped one;
+- watching, asking about and steering work while it runs, and undoing an answer's edits;
 - small and large Kaggle runs, including the code-dataset path for projects over Kaggle's 1 MB notebook limit, plus queue timing;
 - stopping a Kaggle run;
 - file uploads, the viewer and the project map;
+- project memory, chat summaries, git changes and the skill library;
 - papers from several sources, datasets and failure recovery;
 - sub-agents, and runs waiting for their turn on Kaggle;
 - real agent turns: Plan mode, reading a PDF and `save_paper`;

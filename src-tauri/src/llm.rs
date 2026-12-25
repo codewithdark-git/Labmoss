@@ -176,7 +176,11 @@ pub fn save_provider(state: State<'_, SharedState>, input: ProviderInput) -> Cmd
         if !key.is_empty() {
             crate::secrets::set(&key_name(&id), key)
                 .map_err(|e| format!("Could not save the API key to Windows Credential Manager: {e:#}"))?;
+            crate::model_check::forget(st, &id); // another key may reach other models
         }
+    }
+    if existing.as_ref().is_some_and(|r| r.base_url != base_url) {
+        crate::model_check::forget(st, &id);
     }
 
     {
@@ -201,6 +205,7 @@ pub fn delete_provider(state: State<'_, SharedState>, id: String) -> CmdResult<(
             .map_err(|e| format!("Could not delete provider: {e}"))?;
     }
     crate::secrets::delete(&key_name(&id));
+    crate::model_check::forget(&state, &id);
     if db::get_setting::<String>(&state, "builtin.providerId").as_deref() == Some(id.as_str()) {
         let _ = db::set_setting(&state, "builtin.providerId", &Value::Null);
     }
@@ -223,6 +228,7 @@ pub async fn test_provider(state: State<'_, SharedState>, id: String) -> CmdResu
                     params![id, serde_json::to_string(&models).unwrap_or_else(|_| "[]".into())],
                 );
             }
+            crate::model_check::prune(&st, &id, &models);
             Ok(ProviderTest { ok: true, models, error: None })
         }
         Err(e) => Ok(ProviderTest { ok: false, models: vec![], error: Some(e) }),
@@ -256,6 +262,10 @@ async fn fetch_models(st: &SharedState, p: &Provider) -> Result<Vec<String>, Str
     } else {
         return Err(format!("Unexpected /models response (no data[] list): {}", short(&body, 200)));
     };
+    let windows: serde_json::Map<String, Value> = list.iter().filter_map(listed_window).collect();
+    if !windows.is_empty() {
+        let _ = db::set_setting(st, &listed_context_key(p), &windows);
+    }
     let mut models: Vec<String> = list
         .iter()
         .filter_map(|m| match m {
@@ -274,12 +284,28 @@ async fn fetch_models(st: &SharedState, p: &Provider) -> Result<Vec<String>, Str
     Ok(models)
 }
 
+/// Setting that keeps the windows a provider's model list names.
+fn listed_context_key(p: &Provider) -> String {
+    format!("llm.contextListed.{}", p.id)
+}
+
+/// (model id, context window) when the model list says it. OpenRouter, vLLM, LM Studio, Groq and
+/// Mistral each have their own name for it.
+fn listed_window(m: &Value) -> Option<(String, Value)> {
+    let id = m.get("id").or_else(|| m.get("name")).or_else(|| m.get("model"))?.as_str()?;
+    let n = ["context_length", "context_window", "max_model_len", "max_context_length", "loaded_context_length"]
+        .iter()
+        .filter_map(|k| m.get(*k).and_then(|v| v.as_u64()))
+        .filter(|n| (1024..=20_000_000).contains(n))
+        .min()?;
+    Some((id.to_string(), Value::from(n)))
+}
+
 fn describe_reqwest_error(e: &reqwest::Error, base: &str) -> String {
     if e.is_timeout() {
         format!("Timed out connecting to {base}. Check the URL and your network.")
     } else if e.is_connect() {
-        let local = base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]");
-        if local {
+        if on_this_pc(base) {
             format!("Could not connect to {base}. Is the local server (Ollama / LM Studio) running?")
         } else {
             format!("Could not connect to {base}: {e}")
@@ -373,7 +399,17 @@ pub fn model_limits_for(st: &SharedState, provider: &Provider, model: &str) -> M
         Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
     };
-    limits_from(provider, model, ov)
+    let mut l = limits_from(provider, model, ov);
+    // What the server itself said beats our table, not the user's own number.
+    if ov.is_none() {
+        let listed = || db::get_setting::<serde_json::Map<String, Value>>(st, &listed_context_key(provider))?.get(model)?.as_u64().map(|n| n as usize);
+        if let Some(n) = db::get_setting::<usize>(st, &learned_context_key(provider, model)).or_else(listed) {
+            let (context_tokens, max_output_tokens) =
+                crate::llm_guard::apply_context_override((l.context_tokens, l.max_output_tokens), Some(n as f64));
+            l = ModelLimits { context_tokens, max_output_tokens };
+        }
+    }
+    l
 }
 
 fn limits_from(provider: &Provider, model: &str, override_ctx: Option<f64>) -> ModelLimits {
@@ -416,8 +452,16 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// Tokens of one request, as the server counted them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt: usize,
+    pub completion: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Completion {
+    pub usage: Option<Usage>,
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
@@ -430,10 +474,71 @@ pub struct Completion {
 pub enum StreamEvent {
     Text(String),
     Reasoning(String),
+    /// The answer was cut off and is being asked for again: drop what this call streamed.
+    Restart,
+    /// Nothing is arriving for a reason worth showing ("Reconnecting, try 2 of 10").
+    Waiting(String),
+    /// The wait is over.
+    Resumed,
 }
 
-/// Max silence between stream chunks before we give up.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Silence allowed before the first chunk (big models think or load first), and between chunks.
+const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Tries for a provider that takes the request but never answers, or fails inside the stream.
+const MAX_STALLS: u32 = 2;
+
+/// The provider stayed unreachable through every reconnect. The turn is paused, not failed.
+#[derive(Debug)]
+pub struct ConnectionLost(pub String);
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ConnectionLost {}
+
+/// The conversation does not fit the model's window. The caller shortens it and asks again.
+#[derive(Debug)]
+pub struct TooLong {
+    pub over: crate::llm_repair::Overflow,
+    pub message: String,
+}
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for TooLong {}
+
+/// Setting that keeps the window a server named when it refused a request.
+fn learned_context_key(provider: &Provider, model: &str) -> String {
+    format!("llm.contextLearned.{}.{model}", provider.id)
+}
+
+/// A stream that broke before its end.
+#[derive(Debug)]
+struct Dropped(String);
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Dropped {}
+
+/// The provider reported an error inside the stream.
+#[derive(Debug)]
+struct StreamFault(String);
+impl std::fmt::Display for StreamFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for StreamFault {}
+
+fn on_this_pc(base: &str) -> bool {
+    base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]")
+}
 
 /// Stream a chat completion. Text/reasoning deltas go to `on`; the full result is returned.
 /// The agent loop's entry point: `stream_chat` plus the open-model tool-call guard
@@ -490,6 +595,20 @@ pub async fn stream_chat_guarded_effort(
                 g::bump(endpoint, model, g::Counter::LeakedRepaired);
             }
         }
+        // Small slips in names and types are put right here instead of asking again.
+        if !tools.is_empty() {
+            let mut fixed = 0;
+            for tc in c.tool_calls.iter_mut() {
+                let notes = crate::llm_repair::repair_call(tc, tools);
+                if !notes.is_empty() {
+                    eprintln!("[llm] {model}: repaired {} ({})", tc.name, notes.join(", "));
+                    fixed += 1;
+                }
+            }
+            if fixed > 0 {
+                repairs.push("arguments");
+            }
+        }
         // (4) ids: non-empty, unique across this turn's history
         let mut used = g::history_call_ids(&msgs);
         g::normalize_ids(&mut c.tool_calls, &mut used);
@@ -510,7 +629,9 @@ pub async fn stream_chat_guarded_effort(
         };
 
         let will_reask_empty = empty && !empty_reasked;
-        let will_reask_schema = !errors.is_empty() && !schema_reasked;
+        // A call cut off by the output limit would be cut off again: the caller explains instead.
+        let cut = c.finish_reason.as_deref() == Some("length");
+        let will_reask_schema = !errors.is_empty() && !schema_reasked && !cut;
         if empty {
             g::bump(endpoint, model, g::Counter::EmptyStop);
             if will_reask_empty {
@@ -645,6 +766,10 @@ fn reasoning_param(preset: &str, base_url: &str, model: &str, effort: &str) -> O
 static NO_REASONING: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
     once_cell::sync::Lazy::new(Default::default);
 
+/// Endpoints that refused `stream_options` in this session.
+static NO_USAGE: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+    once_cell::sync::Lazy::new(Default::default);
+
 pub async fn stream_chat(
     st: &SharedState,
     provider: &Provider,
@@ -657,7 +782,7 @@ pub async fn stream_chat(
     stream_chat_effort(st, provider, model, messages, tools, None, cancel, on).await
 }
 
-/// One streamed request (with retries for rate limits and parameter quirks). `effort` adds the
+/// One streamed request (with retries for dropped connections, rate limits and parameter quirks). `effort` adds the
 /// provider's reasoning parameter; a provider that rejects it is retried once without it, and the
 /// pair is remembered for the session.
 #[allow(clippy::too_many_arguments)]
@@ -678,9 +803,12 @@ async fn stream_chat_effort(
         .and_then(|e| reasoning_param(&provider.preset, &provider.base_url, model, e))
         .filter(|_| !NO_REASONING.lock().map(|s| s.contains(&reasoning_key)).unwrap_or(false));
     let mut reasoning_dropped = false;
+    // Ask for the token count; dropped for servers that do not know the parameter.
+    let mut ask_usage = !NO_USAGE.lock().map(|s| s.contains(&provider.base_url)).unwrap_or(false);
+    let mut usage_dropped = false;
     let mut use_tools = !tools.is_empty();
     let mut tools_unsupported = false;
-    let max_out = model_limits_for(st, provider, model).max_output_tokens;
+    let mut max_out = model_limits_for(st, provider, model).max_output_tokens;
     let mut token_param = if provider.base_url.contains("api.openai.com") {
         TokenParam::MaxCompletionTokens
     } else {
@@ -688,6 +816,30 @@ async fn stream_chat_effort(
     };
     let mut retries: u32 = 0;
     let mut waited = Duration::ZERO;
+    let mut drops: u32 = 0;
+    let mut stalls: u32 = 0;
+    let endpoint = provider.base_url.as_str();
+    // Wait out a dropped connection and ask again, or give up with ConnectionLost.
+    macro_rules! reconnect {
+        ($why:expr) => {{
+            let why: String = $why;
+            let Some(d) = g::reconnect_delay(drops, on_this_pc(endpoint)) else {
+                if on_this_pc(endpoint) {
+                    bail!("{why}");
+                }
+                return Err(anyhow::Error::new(ConnectionLost(format!(
+                    "Lost the connection to {} and could not reconnect after {drops} tries. Everything done so far is kept. Send \"continue\" when the internet is back and the agent picks up from here. ({why})",
+                    provider.name
+                ))));
+            };
+            drops += 1;
+            eprintln!("[llm] {}: {why}; reconnect {drops}/{} in {} s", provider.name, g::RECONNECT_TRIES, d.as_secs());
+            on(StreamEvent::Restart);
+            on(StreamEvent::Waiting(format!("Connection lost. Reconnecting, try {drops} of {}", g::RECONNECT_TRIES)));
+            g::backoff_sleep(d, cancel).await?;
+            continue;
+        }};
+    }
     loop {
         let mut body = json!({
             "model": model,
@@ -706,7 +858,13 @@ async fn stream_chat_effort(
         if let Some((k, v)) = &reasoning {
             body[*k] = v.clone();
         }
-        g::acquire(st, cancel).await?;
+        if ask_usage {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+        g::acquire(st, endpoint, false, cancel, |d| {
+            on(StreamEvent::Waiting(format!("Waiting {} s to stay under the request limit", d.as_secs().max(1))))
+        })
+        .await?;
         g::bump(&provider.base_url, model, g::Counter::Request);
         let url = format!("{}/chat/completions", provider.base_url);
         let mut req = st
@@ -723,8 +881,16 @@ async fn stream_chat_effort(
         let resp = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),
             r = tokio::time::timeout(Duration::from_secs(120), req.send()) => match r {
-                Err(_) => bail!("{} did not respond within 120 s.", provider.name),
-                Ok(Err(e)) => bail!("{}", describe_reqwest_error(&e, &provider.base_url)),
+                Err(_) => {
+                    stalls += 1;
+                    if stalls > MAX_STALLS {
+                        bail!("{} did not respond within 120 s, {stalls} times in a row. The model may be overloaded; try another one.", provider.name);
+                    }
+                    on(StreamEvent::Waiting(format!("{} is slow to answer. Asking again", provider.name)));
+                    continue;
+                }
+                Ok(Err(e)) if e.is_builder() => bail!("{}", describe_reqwest_error(&e, endpoint)),
+                Ok(Err(e)) => reconnect!(describe_reqwest_error(&e, endpoint)),
                 Ok(Ok(r)) => r,
             },
         };
@@ -737,13 +903,41 @@ async fn stream_chat_effort(
                 t = resp.text() => t.unwrap_or_default(),
             };
             let code = status.as_u16();
-            if code == 429 || code == 503 {
+            // Asked first: these texts also name max_tokens, tools and functions, which the checks
+            // below would take for a missing feature.
+            if let Some(over) = crate::llm_repair::overflow(code, &text) {
+                if let Some(n) = over.limit {
+                    let _ = db::set_setting(st, &learned_context_key(provider, model), &n);
+                }
+                // Only the room asked for the answer is too much: ask for less.
+                if let Some(room) = over.room().map(|r| r as u32).filter(|r| *r < max_out && token_param != TokenParam::Omit) {
+                    max_out = room;
+                    continue;
+                }
+                let size = over.limit.map(|n| format!(" ({n} tokens)")).unwrap_or_default();
+                return Err(anyhow::Error::new(TooLong {
+                    over,
+                    message: format!(
+                        "This conversation no longer fits {model}'s context window{size}. Start a new chat, or pick a model with a larger window."
+                    ),
+                }));
+            }
+            // 500 is often a real refusal, so it gets fewer tries than an overloaded server.
+            if matches!(code, 429 | 502 | 503 | 504 | 520..=524 | 529) || (code == 500 && retries < 3) {
                 if code == 429 {
                     g::bump(&provider.base_url, model, g::Counter::Http429);
                 }
                 if let Some(d) = g::backoff_delay(retries, retry_after, waited, g::jitter()) {
                     retries += 1;
                     waited += d;
+                    if code == 429 {
+                        g::hold(endpoint, d);
+                    }
+                    on(StreamEvent::Waiting(if code == 429 {
+                        format!("{} asked to slow down. Continuing in {} s", provider.name, d.as_secs().max(1))
+                    } else {
+                        format!("{} is busy. Trying again in {} s", provider.name, d.as_secs().max(1))
+                    }));
                     eprintln!("[llm] {} returned HTTP {code}; retry {retries}/{} in {:.1} s", provider.name, g::MAX_RETRIES, d.as_secs_f64());
                     g::backoff_sleep(d, cancel).await?;
                     continue;
@@ -760,6 +954,11 @@ async fn stream_chat_effort(
                 bail!(msg);
             }
             let lower = text.to_lowercase();
+            if (code == 400 || code == 422) && ask_usage && lower.contains("stream_options") {
+                ask_usage = false;
+                usage_dropped = true;
+                continue;
+            }
             // The reasoning parameter is an extra: an endpoint that names it in a refusal gets the
             // request again without it.
             let names_reasoning = ["reasoning", "thinking", "chat_template"].iter().any(|w| lower.contains(w));
@@ -791,13 +990,28 @@ async fn stream_chat_effort(
                 reasoning_dropped = true;
                 continue;
             }
+            if (code == 400 || code == 422) && ask_usage {
+                ask_usage = false;
+                usage_dropped = true;
+                continue;
+            }
             let mut msg = format!("{} returned {}", provider.name, http_error_message(status, &text));
             match status.as_u16() {
                 401 | 403 => msg.push_str(". Check the API key in Settings → LLM providers."),
-                404 => msg.push_str(&format!(". Check the base URL and that the model '{model}' exists.")),
+                404 => {
+                    if lower.contains("model") || lower.contains("function") {
+                        crate::model_check::learned(st, &provider.id, model, Some("Not available on your account"));
+                    }
+                    msg.push_str(&format!(". Check the base URL and that the model '{model}' exists."))
+                }
                 _ => {}
             }
             bail!(msg);
+        }
+        if usage_dropped {
+            if let Ok(mut s) = NO_USAGE.lock() {
+                s.insert(provider.base_url.clone());
+            }
         }
         if reasoning_dropped {
             eprintln!("[llm] {} / {model} refused the reasoning parameter; not sending it again this session", provider.name);
@@ -805,8 +1019,22 @@ async fn stream_chat_effort(
                 s.insert(reasoning_key.clone());
             }
         }
-        let mut c = read_completion(resp, cancel, &mut on).await?;
+        on(StreamEvent::Resumed);
+        let mut c = match read_completion(resp, cancel, &mut on).await {
+            Ok(c) => c,
+            Err(e) if e.is::<Dropped>() => reconnect!(e.to_string()),
+            Err(e) if e.is::<StreamFault>() && stalls < MAX_STALLS => {
+                stalls += 1;
+                eprintln!("[llm] {}: {e}; asking again ({stalls}/{MAX_STALLS})", provider.name);
+                on(StreamEvent::Restart);
+                on(StreamEvent::Waiting(format!("{} stopped with an error. Asking again", provider.name)));
+                g::backoff_sleep(Duration::from_secs(2), cancel).await?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         c.tools_unsupported = tools_unsupported;
+        crate::model_check::learned(st, &provider.id, model, None);
         return Ok(c);
     }
 }
@@ -821,6 +1049,7 @@ struct PartialCall {
 
 #[derive(Default)]
 struct Accum {
+    usage: Option<Usage>,
     content: String,
     reasoning: String,
     calls: Vec<PartialCall>,
@@ -920,7 +1149,11 @@ impl Accum {
                 .and_then(|m| m.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| err.to_string());
-            bail!("The provider reported an error mid-stream: {}", short(&msg, 400));
+            return Err(anyhow::Error::new(StreamFault(format!("The provider reported an error mid-stream: {}", short(&msg, 400)))));
+        }
+        // The last chunk, often one without choices, carries the count for the whole request.
+        if let Some(n) = v["usage"]["prompt_tokens"].as_u64() {
+            self.usage = Some(Usage { prompt: n as usize, completion: v["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize });
         }
         let Some(choices) = v.get("choices").and_then(|c| c.as_array()) else { return Ok(()) };
         for ch in choices {
@@ -957,6 +1190,7 @@ impl Accum {
             })
             .collect();
         Completion {
+            usage: self.usage,
             content: self.content,
             reasoning: self.reasoning,
             tool_calls,
@@ -974,18 +1208,22 @@ async fn read_completion(
     let mut stream = resp.bytes_stream();
     let mut parser = SseParser::default();
     let mut acc = Accum::default();
+    let mut limit = FIRST_CHUNK_TIMEOUT;
 
     while !parser.done {
         let next = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),
-            n = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => n,
+            n = tokio::time::timeout(limit, stream.next()) => n,
         };
         let chunk = match next {
-            Err(_) => bail!("The provider stopped sending data for {} s; giving up.", IDLE_TIMEOUT.as_secs()),
+            Err(_) => return Err(anyhow::Error::new(Dropped(format!("No data arrived for {} s", limit.as_secs())))),
             Ok(None) => break,
-            Ok(Some(Err(e))) => bail!("The response stream broke: {e}"),
+            // The answer was complete; only the closing bytes were lost.
+            Ok(Some(Err(_))) if acc.finish_reason.is_some() => break,
+            Ok(Some(Err(e))) => return Err(anyhow::Error::new(Dropped(format!("The answer was cut off: {e}")))),
             Ok(Some(Ok(b))) => b,
         };
+        limit = IDLE_TIMEOUT;
         parser.feed(&chunk, &mut acc, on)?;
     }
     parser.finish(&mut acc, on)?;
@@ -1088,8 +1326,17 @@ impl SseParser {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn model_lists_name_their_window() {
+        let w = |v: Value| listed_window(&v).map(|(id, n)| (id, n.as_u64().unwrap()));
+        assert_eq!(w(json!({"id": "a", "context_length": 131072})), Some(("a".into(), 131072)));
+        assert_eq!(w(json!({"id": "b", "max_model_len": 32768, "max_context_length": 65536})), Some(("b".into(), 32768)));
+        assert_eq!(w(json!({"id": "c", "context_length": 0})), None);
+        assert_eq!(w(json!({"id": "d"})), None);
+    }
 
     #[test]
     fn base_url_rules() {
@@ -1196,7 +1443,7 @@ mod tests {
         (format!("http://{addr}/v1"), seen)
     }
 
-    fn test_state() -> SharedState {
+    pub(crate) fn test_state() -> SharedState {
         let dir = std::env::temp_dir().join(format!("lf-llm-test-{}", uuid::Uuid::new_v4().simple()));
         let conn = db::open(&dir.join("t.db")).unwrap();
         let st: SharedState = std::sync::Arc::new(crate::state::AppState {
@@ -1300,6 +1547,43 @@ mod tests {
         assert_eq!(seen[0]["reasoning"], json!({"effort": "high"}));
         assert!(seen[1].get("reasoning").is_none());
         assert!(seen[2].get("reasoning").is_none(), "remembered for the session");
+    }
+
+    /// Content-Length promises more than arrives: the connection drops mid-answer, and the
+    /// next try starts the answer over.
+    #[tokio::test]
+    async fn dropped_stream_starts_the_answer_over() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (extra, text) in [(500usize, "half an ans"), (0, "whole answer")] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut tmp = [0u8; 65536];
+                let _ = sock.read(&mut tmp).await;
+                let body = format!("data: {}\n\n", json!({"choices":[{"delta":{"content": text}, "finish_reason": if extra == 0 { json!("stop") } else { Value::Null }}]}));
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() + extra);
+                let _ = sock.write_all(format!("{head}{body}").as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let st = test_state();
+        let provider = Provider {
+            id: format!("test-{}", uuid::Uuid::new_v4().simple()), name: "Mock".into(), preset: "custom".into(), base_url: base,
+            default_model: None, models: vec![], has_key: false, enabled: true,
+        };
+        let msgs = vec![json!({"role":"user","content":"hi"})];
+        let (mut text, mut restarts, mut waits) = (String::new(), 0, Vec::new());
+        let c = stream_chat(&st, &provider, "m", &msgs, &[], &CancellationToken::new(), |ev| match ev {
+            StreamEvent::Text(t) => text.push_str(&t),
+            StreamEvent::Restart => { restarts += 1; text.clear() }
+            StreamEvent::Waiting(w) => waits.push(w),
+            _ => {}
+        })
+        .await
+        .unwrap();
+        assert_eq!((c.content.as_str(), text.as_str(), restarts), ("whole answer", "whole answer", 1));
+        assert!(waits[0].contains("try 1 of 10"), "{waits:?}");
     }
 
     #[tokio::test]

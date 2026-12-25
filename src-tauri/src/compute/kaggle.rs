@@ -99,9 +99,21 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
 
     compute::append_log(&app, &st, &run.id, &format!("[labmoss] packing {} for Kaggle\n", project.path));
     let (proj_dir, snap2) = (PathBuf::from(&project.path), snap.clone());
-    let (files, _) = tokio::task::spawn_blocking(move || compute::make_snapshot(&proj_dir, &snap2))
+    let (files, _, left_out) = tokio::task::spawn_blocking(move || compute::make_snapshot_noting(&proj_dir, &snap2))
         .await
         .map_err(|e| anyhow!("snapshot task failed: {e}"))??;
+    if !left_out.is_empty() {
+        let more = if left_out.len() > 8 { format!(" and {} more", left_out.len() - 8) } else { String::new() };
+        compute::append_log(
+            &app,
+            &st,
+            &run.id,
+            &format!(
+                "[labmoss] not sent to Kaggle, too large: {}{more}. If the run needs them, attach them as a Kaggle dataset.\n",
+                left_out.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
     let zipped = std::fs::metadata(&snap).map(|m| m.len()).unwrap_or(0);
     if zipped > MAX_SNAPSHOT {
         bail!(
@@ -1395,6 +1407,28 @@ mod receipt_tests {
 }
 
 async fn download_output(st: &SharedState, run: &Run, user: &str, slug: &str, out_dir: &Path) -> anyhow::Result<()> {
+    // Kaggle does not say how much there is, so only what has arrived is shown.
+    let t = crate::transfers::Transfer::start("download", "Run results", "Kaggle", Some(&run.id), None);
+    let fetch = fetch_output(st, run, user, slug, out_dir);
+    tokio::pin!(fetch);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            r = &mut fetch => {
+                if r.is_ok() {
+                    t.finish();
+                }
+                return r;
+            }
+            _ = tick.tick() => {
+                let dir = out_dir.to_path_buf();
+                t.at(tokio::task::spawn_blocking(move || crate::hf::dir_size(&dir)).await.unwrap_or(0));
+            }
+        }
+    }
+}
+
+async fn fetch_output(st: &SharedState, run: &Run, user: &str, slug: &str, out_dir: &Path) -> anyhow::Result<()> {
     let (cred_user, key) = kaggle_auth::credentials(st).ok_or_else(|| anyhow!("Kaggle credentials are missing"))?;
     let cli = kaggle_auth::kaggle_cli_async(st).await.ok_or_else(|| anyhow!("the Kaggle CLI is not installed"))?;
     let env = cli_env(st, &run.id, &cred_user, &key)?;
@@ -1439,7 +1473,7 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
                     .filter(|t| !t.trim().is_empty());
                 if let Some(text) = full {
                     compute::append_log(app, st, &run.id, "\n[labmoss] ---- full Kaggle run log (could not line it up with the live log above) ----\n");
-                    compute::append_log(app, st, &run.id, &text);
+                    compute::append_log_again(app, st, &run.id, &text);
                     if !text.ends_with('\n') {
                         compute::append_log(app, st, &run.id, "\n");
                     }
@@ -1457,13 +1491,13 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
     let kernel_log = kernel_log_path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| strip_res_lines(&parse_kernel_log(&t)));
     if let Some(bytes) = &runner_log {
         compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle run log ----\n");
-        compute::append_log(app, st, &run.id, &String::from_utf8_lossy(bytes));
+        compute::append_log_again(app, st, &run.id, &String::from_utf8_lossy(bytes));
     }
     // The notebook's own log shows failures that happened before/around the runner.
     if runner_log.is_none() || !has_receipt {
         if let Some(text) = kernel_log.filter(|t| !t.trim().is_empty()) {
             compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle notebook log ----\n");
-            compute::append_log(app, st, &run.id, &text);
+            compute::append_log_again(app, st, &run.id, &text);
             if !text.ends_with('\n') {
                 compute::append_log(app, st, &run.id, "\n");
             }
@@ -1810,15 +1844,19 @@ async fn upload_staged(
     );
     let dir_arg = dir.display().to_string();
     let message = format!("Labmoss run {run_id}");
-    let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", up.folders, "-q"];
+    let sized = dir.to_path_buf();
+    let size = tokio::task::spawn_blocking(move || crate::hf::dir_size(&sized)).await.unwrap_or(0);
+    let what = if up.what == "code dataset" { "Project code" } else { up.title.as_str() };
+    let t = crate::transfers::Transfer::start("upload", what, "Kaggle", Some(run_id), Some(size));
+    let version_args = ["datasets", "version", "-p", dir_arg.as_str(), "-m", message.as_str(), "-r", up.folders];
     let mut out = if before.is_some() {
-        run_cli(cli, &version_args, env, up.timeout).await?
+        run_cli_watched(cli, &version_args, env, up.timeout, Some(&t)).await?
     } else {
-        run_cli(cli, &["datasets", "create", "-p", &dir_arg, "-r", up.folders, "-q"], env, up.timeout).await?
+        run_cli_watched(cli, &["datasets", "create", "-p", &dir_arg, "-r", up.folders], env, up.timeout, Some(&t)).await?
     };
     if before.is_none() && upload_failed(&out) && out.text.to_lowercase().contains("already") {
         // Created in the meantime (or the status check missed it): add a version instead.
-        out = run_cli(cli, &version_args, env, up.timeout).await?;
+        out = run_cli_watched(cli, &version_args, env, up.timeout, Some(&t)).await?;
     }
     if upload_failed(&out) {
         let text = out.text.trim();
@@ -1836,6 +1874,8 @@ async fn upload_staged(
         );
     }
 
+    t.at(size);
+    t.note("Kaggle is processing the files");
     // Wait for the new version to be processed. With a version number, wait until it moves
     // past the one seen before the upload; without one, a fresh "ready" after the upload.
     let old_version = before.as_ref().and_then(|b| b.version);
@@ -1864,6 +1904,7 @@ async fn upload_staged(
                         None => format!("[labmoss] {} ready\n", up.what),
                     },
                 );
+                t.finish();
                 return Ok(());
             }
             last = s.status;
@@ -1881,7 +1922,9 @@ async fn upload_staged(
 
 /// A `datasets create/version` call that did not work.
 fn upload_failed(out: &CliOutput) -> bool {
-    !out.ok || out.text.to_lowercase().contains("error")
+    // The progress lines name files, and a file may be called errors.csv.
+    let says = |l: &str| !["Starting upload", "Upload successful", "Skipping"].iter().any(|p| l.trim_start().starts_with(p)) && l.to_lowercase().contains("error");
+    !out.ok || out.text.lines().any(says)
 }
 
 fn handle_ref(run: &Run) -> Option<(String, String)> {
@@ -2027,6 +2070,17 @@ pub(crate) struct CliOutput {
 
 /// Run the Kaggle CLI with a timeout; the whole process tree is killed on timeout.
 pub(crate) async fn run_cli(cli: &proc::Launch, args: &[&str], env: &[(String, String)], timeout: Duration) -> anyhow::Result<CliOutput> {
+    run_cli_watched(cli, args, env, timeout, None).await
+}
+
+/// [`run_cli`] whose progress bars feed a transfer.
+async fn run_cli_watched(
+    cli: &proc::Launch,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+    t: Option<&crate::transfers::Transfer>,
+) -> anyhow::Result<CliOutput> {
     let mut c = proc::command_for(cli);
     // Credentials come only from `env`; an inherited token would override them.
     c.env_remove("KAGGLE_API_TOKEN");
@@ -2039,17 +2093,15 @@ pub(crate) async fn run_cli(cli: &proc::Launch, args: &[&str], env: &[(String, S
     let child = c.spawn().context("could not start the Kaggle CLI")?;
     let pid = child.id();
     proc::tie_to_app(pid);
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    match tokio::time::timeout(timeout, crate::transfers::output(child, t)).await {
         Ok(res) => {
-            let out = res.context("the Kaggle CLI failed")?;
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let (status, stdout, stderr) = res.context("the Kaggle CLI failed")?;
             let text = if stderr.trim().is_empty() {
-                stdout.into_owned()
+                stdout
             } else {
                 format!("{}\n{}", stdout.trim_end(), stderr.trim_end())
             };
-            Ok(CliOutput { ok: out.status.success(), text })
+            Ok(CliOutput { ok: status.success(), text })
         }
         Err(_) => {
             if let Some(pid) = pid {
