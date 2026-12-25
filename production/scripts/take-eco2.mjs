@@ -1,0 +1,10 @@
+import { connect, sleep, take } from "./cap.mjs";
+const app = await connect(); const T = await take(app, "eco2"); const NAV = "nav button, aside button"; const blur = () => app.js("document.activeElement?.blur()");
+const ok = async (n, f) => { try { await f(); } catch (e) { console.log(n, String(e).slice(0, 160)); } };
+await ok("gpu", async () => { for (let i = 0; i < 9; i++) { await app.cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: 1000, y: 600, deltaX: 0, deltaY: 100 }); await sleep(260); await T.frame("scroll" + i); } });
+console.log((await app.js("document.querySelector('main').innerText")).slice(-900));
+await ok("compare", async () => { await T.click({ text: "Compare", css: "main button" }, "compare", { settle: 700, after: 1 }); for (const y of [340, 430, 565]) await T.click({ x: 400, y }, "pick", { settle: 700, after: 1 }); await sleep(800); await T.frame("compared"); await T.click({ text: "Done", css: "main button" }, "done", { settle: 500, after: 1 }); });
+await ok("data", async () => { await T.click({ css: NAV, text: "New chat" }, "New chat", { settle: 1200, after: 1 }); await T.click({ css: "textarea" }, "composer"); await T.type("Find three public handwritten digit datasets on Hugging Face that could give us more training images. Compare size and licence in a short table. Do not download anything or change files.", 9); await T.click({ css: "button[aria-label*=Send]" }, "send", { settle: 600, after: 2 });
+  let idle = 0; const end = Date.now() + 170000; while (Date.now() < end && idle < 4) { const s = await app.invoke("chat_statuses"); idle = s.every((c) => c.state === "idle") ? idle + 1 : 0; await T.frame(s.map((c) => c.state).join()); await sleep(3000); } });
+await blur(); await T.frame("datasets"); console.log((await app.js("document.querySelector('main').innerText")).slice(0, 2500));
+T.save(); app.close();

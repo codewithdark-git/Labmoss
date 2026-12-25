@@ -31,7 +31,7 @@ It runs locally. A local NVIDIA GPU is used when present; without one, remote co
 **Rules carried over from upstream:**
 
 - Secrets never live in the database or in plain files. They are stored in Credential Manager and injected through environment variables at spawn time.
-- Each run is a snapshot with an id. The runner protocol is: write a `started` file, write the log, then write `exit.json` atomically.
+- Each run has an id. Remote runs start from a snapshot of the folder; local runs work in the folder itself. The runner protocol is: write a `started` file, write the log, then write `exit.json` atomically.
 - Metrics are parsed from log lines of the form `::lf:: {"step":10,"loss":1.23}`. The upstream form `::orx::` is also accepted.
 - The user's own agent configuration is never edited. Agents run in the project folder with a LabForge system prompt appended.
 

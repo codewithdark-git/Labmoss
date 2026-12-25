@@ -26,6 +26,10 @@ export function effectiveProvider(providers: Provider[], providerId?: string | n
 }
 
 const MAX_PER_PROVIDER = 200;
+const OPEN = "lf:choose-model";
+
+/** Opens the composer's model menu, for a chat whose model does not work. */
+export const openModelPicker = () => { window.dispatchEvent(new Event(OPEN)); };
 
 export default function ModelPicker({
   providers, providerId, defaultProviderId, model, onChange, disabled, loading,
@@ -44,7 +48,15 @@ export default function ModelPicker({
   useEffect(() => {
     for (const id of ids.split(" ").filter(Boolean)) void checkModels(id).catch(() => {});
   }, [ids, open]);
-  const currentModel = (model && model.trim()) || current?.defaultModel || "";
+  const currentModel = (model && model.trim()) || (current && (checks[current.id]?.defaultModel ?? current.defaultModel)) || "";
+  const failing = !!current && !!currentModel && !modelWorks(checks[current.id], currentModel);
+
+  useEffect(() => {
+    if (disabled || loading) return;
+    const show = () => setOpen(true);
+    window.addEventListener(OPEN, show);
+    return () => window.removeEventListener(OPEN, show);
+  }, [disabled, loading]);
 
   useEffect(() => {
     if (!open) { setFilter(""); return; }
@@ -86,7 +98,9 @@ export default function ModelPicker({
   };
 
   const label = currentModel ? shortModel(currentModel) : loading ? "Loading models…" : "Choose a model";
-  const title = currentModel
+  const title = failing
+    ? `${currentModel} does not work: ${checks[current!.id]?.results[currentModel]?.reason ?? "it did not answer"}. Choose another model`
+    : currentModel
     ? `Model: ${currentModel}${current ? ` (${current.name})` : ""}`
     : "Choose the model this chat uses";
 
@@ -97,7 +111,7 @@ export default function ModelPicker({
       onOpenChange={setOpen}
       disabled={disabled || loading}
       triggerLabel={title}
-      triggerClass={cn("max-w-64", !currentModel && "text-warn hover:text-warn")}
+      triggerClass={cn("max-w-64", (!currentModel || failing) && "text-warn hover:text-warn")}
       trigger={<><Cpu className="size-3.5 shrink-0" /><span className="truncate">{label}</span><ChevronDown className="size-3 shrink-0 opacity-60" /></>}
       panelClass="w-96 max-w-[calc(100vw-2rem)]"
     >
@@ -142,6 +156,7 @@ export default function ModelPicker({
                 key={m}
                 selected={p.id === current?.id && m === currentModel}
                 onSelect={() => choose(p.id, m)}
+                hint={check?.results[m]?.tools === false ? "Cannot use tools: it can only talk, not edit or run" : undefined}
                 label={<span className="block truncate" title={m}>{m !== shortModel(m) && <span className="text-fg-subtle">{m.slice(0, m.length - shortModel(m).length)}</span>}{shortModel(m)}</span>}
               />
             ))}

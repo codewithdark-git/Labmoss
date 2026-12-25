@@ -1,6 +1,6 @@
 {
   "name": "labmoss",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Install skills, agents and plugins for Labmoss, the desktop workspace for machine learning experiments.",
   "type": "module",
   "bin": { "labmoss": "labmoss.mjs" },

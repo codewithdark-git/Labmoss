@@ -115,6 +115,8 @@ pub fn of(run: &Run, log: &str, now: i64) -> Progress {
         "preparing" if run.backend == "kaggle" => Some("Packing the code and sending it to Kaggle".to_string()),
         "preparing" => Some(preparing_step(log)),
         "queued" | "finishing" => note.map(str::to_string),
+        // Asked to stop, and still saving its files.
+        "running" if run.handle.get("stoppingAt").is_some_and(|t| t.is_i64()) => note.map(str::to_string),
         _ => None,
     };
     let elapsed_ms = run.started_at.map(|s| (run.ended_at.unwrap_or(now) - s).max(0));

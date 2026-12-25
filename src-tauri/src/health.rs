@@ -35,7 +35,7 @@ fn is_loss(k: &str) -> bool {
     k.contains("loss") || k.split(['_', '/', '-', '.', ' ']).any(|w| matches!(w, "nll" | "perplexity" | "ppl"))
 }
 
-fn is_score(k: &str) -> bool {
+pub(crate) fn is_score(k: &str) -> bool {
     ["acc", "f1", "auc", "bleu", "rouge", "iou", "map", "recall", "precision"].iter().any(|p| k.split(['_', '/', '-', '.', ' ']).any(|w| w.starts_with(p)))
 }
 
@@ -86,6 +86,13 @@ pub fn broken_line(text: &str) -> Option<&str> {
             c[2].to_lowercase().contains("nan") || !RECORD.iter().any(|w| key.contains(w))
         })
     })
+}
+
+/// The run ended with a loss that was not a number: no loss with a real value came after it.
+pub fn ended_broken(log: &str) -> bool {
+    let Some(bad) = broken_line(log) else { return false };
+    let at = bad.as_ptr() as usize - log.as_ptr() as usize + bad.len();
+    !log[at..].lines().filter_map(compute::parse_metric_line).any(|(_, kv)| kv.iter().any(|(k, _)| k.to_lowercase().contains("loss")))
 }
 
 pub fn findings(points: &[MetricPoint], samples: &[ResourceSample], log: &str, running: bool, now: i64) -> Vec<Finding> {
@@ -172,13 +179,13 @@ pub fn findings(points: &[MetricPoint], samples: &[ResourceSample], log: &str, r
                 });
             }
         }
-        if is_score(&k) && s.len() >= 5 && s.iter().all(|p| p.value == s[0].value) && s[0].value < 0.999 {
+        if is_score(&k) && s.len() >= 5 && s.iter().all(|p| p.value == s[0].value) && s[0].value < 0.95 {
             out.push(Finding {
                 level: "warn",
                 kind: "stuck_score",
                 title: format!("{key} is exactly {} every time", n(s[0].value)),
                 detail: format!("{} measurements, all the same.", s.len()),
-                hint: "The model probably predicts one class, or the evaluation does not use the trained weights. Print a few predictions.",
+                hint: "Often the model predicts one class, or the evaluation does not use the trained weights. Print a few predictions to be sure.",
             });
         }
     }
@@ -457,5 +464,18 @@ mod tests {
     fn curves_keep_the_ends_and_the_best() {
         let t = curves(&curve("val_loss", (0..101).map(|i| (i as f64 - 60.0).abs())), 5);
         assert_eq!(t, "val_loss (101 points; lowest 0 at step 600): 0:60 250:35 500:10 750:15 1000:40\n");
+    }
+}
+
+#[cfg(test)]
+mod diverged_tests {
+    use super::ended_broken;
+
+    #[test]
+    fn a_run_that_ends_in_nan_is_told_from_one_that_recovered() {
+        assert!(ended_broken("::lf:: {\"step\": 1, \"loss\": 0.5}\n::lf:: {\"step\": 2, \"loss\": NaN}\ndone\n"));
+        assert!(ended_broken("epoch 3 loss: nan\nsaved\n"));
+        assert!(!ended_broken("::lf:: {\"step\": 2, \"loss\": NaN}\n::lf:: {\"step\": 3, \"loss\": 0.4}\n"));
+        assert!(!ended_broken("best_val_loss = inf\n::lf:: {\"step\": 3, \"loss\": 0.4}\n") && !ended_broken("all good\n"));
     }
 }

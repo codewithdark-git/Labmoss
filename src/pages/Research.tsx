@@ -435,13 +435,14 @@ function ProgressSection({ overview, goal, direction }: { overview: ResearchOver
     if (byId && isNum(byId.metric)) return byId.metric;
     let b: number | null = null;
     for (const e of exps) {
-      if ((e.status === "keep" || e.status === "baseline") && isNum(e.metric) && (b == null || better(e.metric, b, direction))) b = e.metric;
+      if ((e.status === "keep" || e.status === "baseline") && !e.doubt && isNum(e.metric) && (b == null || better(e.metric, b, direction))) b = e.metric;
     }
     return b;
   }, [exps, overview.bestId, direction]);
 
-  const baseline = isNum(goal?.baseline) ? goal.baseline : exps.find((e) => e.status === "baseline" && isNum(e.metric))?.metric ?? null;
-  const target = isNum(goal?.target) ? goal.target : null;
+  const baseline = isNum(goal?.baseline) ? goal.baseline : exps.find((e) => e.status === "baseline" && !e.doubt && isNum(e.metric))?.metric ?? null;
+  // In the unit the runs report: 90.5 in the goal is 0.905 when they print fractions.
+  const target = isNum(overview.target) ? overview.target : isNum(goal?.target) ? goal.target : null;
   const delta = best != null && baseline != null ? best - baseline : null;
   const improved = delta != null && delta !== 0 && better(best as number, baseline as number, direction);
   const metricName = goal?.metric || "metric";
@@ -507,7 +508,7 @@ function ProgressChart({
     let best: number | null = null;
     return chron.map((exp, i) => {
       const y = isNum(exp.metric) ? exp.metric : null;
-      if (y != null && (exp.status === "keep" || exp.status === "baseline") && (best == null || better(y, best, direction))) best = y;
+      if (y != null && !exp.doubt && (exp.status === "keep" || exp.status === "baseline") && (best == null || better(y, best, direction))) best = y;
       return { idx: i + 1, exp, y, bestSoFar: best };
     });
   }, [experiments, direction]);
@@ -631,7 +632,7 @@ function ProgressChart({
                 );
               }
               const cy = geom.sy(p.y);
-              const kept = p.exp.status === "keep" || p.exp.status === "baseline";
+              const kept = !p.exp.doubt && (p.exp.status === "keep" || p.exp.status === "baseline");
               return kept ? (
                 <circle key={p.exp.id} cx={cx} cy={cy} r={active ? 4.5 : 3.5} fill={KEPT_COLOR} stroke="var(--lf-bg)" strokeWidth={1.5} />
               ) : (
@@ -649,7 +650,7 @@ function ProgressChart({
             <div className="w-60">
               <div className="flex items-center gap-2">
                 <span className="text-fg-subtle">#{hp.idx}</span>
-                <ExperimentStatus status={hp.exp.status} className="text-[11px]" />
+                {hp.exp.doubt ? <Status tone="warn" className="text-[11px]">Unverified</Status> : <ExperimentStatus status={hp.exp.status} className="text-[11px]" />}
                 <span className="ml-auto font-mono font-medium">{hp.y != null ? fmtMetric(hp.y) : <span className="font-sans font-normal text-fg-subtle">No value</span>}</span>
               </div>
               <div className="mt-0.5 line-clamp-3 text-fg-muted">{hp.exp.hypothesis || "No hypothesis recorded."}</div>
@@ -765,7 +766,7 @@ function ExperimentRow({
 
   const rowLabel = [
     `Experiment ${n}: ${e.hypothesis || "no hypothesis recorded"}`,
-    statusOf(e.status).label,
+    e.doubt ? "unverified" : statusOf(e.status).label,
     `${metricName} ${isNum(e.metric) ? fmtMetric(e.metric) : "no value"}`,
     delta != null ? `${signed(delta)} versus parent` : null,
     isBest ? "best" : null,
@@ -798,7 +799,9 @@ function ExperimentRow({
             {isNext && <span className="shrink-0 text-[11px] text-fg-subtle" title="Suggested parent for the next experiment">Next parent</span>}
           </div>
         </td>
-        <td><ExperimentStatus status={e.status} className="max-w-full" /></td>
+        <td title={e.doubt || undefined}>
+          {e.doubt ? <Status tone="warn" className="max-w-full">Unverified</Status> : <ExperimentStatus status={e.status} className="max-w-full" />}
+        </td>
         <td className={cn("num truncate font-mono text-xs", isBest ? "font-semibold" : undefined)}>
           {isNum(e.metric) ? fmtMetric(e.metric) : dash}
         </td>
@@ -816,6 +819,10 @@ function ExperimentRow({
               <p className="text-xs text-fg-muted">
                 {[e.area ? `Changed: ${e.area}` : null, isNum(e.expected) ? `expected ${fmtMetric(e.expected)}${isNum(e.metric) ? `, got ${fmtMetric(e.metric)}` : ""}` : null].filter(Boolean).join(" · ")}
               </p>
+            )}
+            {e.doubt && <p className="text-xs leading-relaxed text-warn">Not counted as a result: {e.doubt}</p>}
+            {isNum(e.best) && isNum(e.last) && Math.abs(e.best - e.last) > 1e-9 && (
+              <p className="text-xs text-fg-muted">Ended at {fmtMetric(e.last)}, which counts. Its best on the way was {fmtMetric(e.best)}.</p>
             )}
             {e.lesson && (
               <p className="text-xs leading-relaxed text-fg-muted">

@@ -56,8 +56,24 @@ mod tests {
     }
 }
 
+/// Signed links carry their access in the part after "?", so error texts keep only the address.
+pub fn hide_queries(text: &str) -> String {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(https?://[^\s?"'<>]+|\burl: /[^\s?"'<>]*)\?[^\s"'<>)]+"#).unwrap());
+    URL.replace_all(text, "$1?…").into_owned()
+}
+
 pub fn delete(key: &str) {
     if let Ok(e) = entry(key) {
         let _ = e.delete_credential();
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    #[test]
+    fn signed_links_lose_their_signature() {
+        let t = super::hide_queries("404 for url: https://storage.googleapis.com/a/b.zip?X-Goog-Signature=abc&x=1 (see https://kaggle.com/x) and Max retries exceeded with url: /a/b?sig=abc");
+        assert_eq!(t, "404 for url: https://storage.googleapis.com/a/b.zip?… (see https://kaggle.com/x) and Max retries exceeded with url: /a/b?…");
     }
 }

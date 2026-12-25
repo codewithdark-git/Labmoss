@@ -9,7 +9,7 @@ import { AXIS_TEXT, CHART_PAD as PAD, ChartTip, TipRow, downsample, fmtTick, nic
 import { fmtMetric, metricOrder } from "./MetricChart";
 import { Dot, ErrorNote, SectionHeader, Skeleton, cn, formatDuration, type StatusTone, FOCUS_RING } from "./ui";
 
-const toneOf = (r: Run): StatusTone => (!isTerminalRun(r.status) ? "live" : r.status === "succeeded" ? "good" : r.status === "failed" || r.status === "lost" ? "bad" : "neutral");
+const toneOf = (r: Run): StatusTone => (!isTerminalRun(r.status) ? "live" : r.status === "succeeded" ? "good" : r.status === "failed" || r.status === "lost" || r.status === "diverged" ? "bad" : "neutral");
 
 /** One clearly different hue per run, readable on the light and the dark theme. */
 const RUN_COLORS = ["#7f86f5", "#e08a3c", "#2fa58a", "#d4579a", "#3f9ade", "#b0962a", "#a05fd6", "#d85f4c"];

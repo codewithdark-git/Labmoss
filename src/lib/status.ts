@@ -11,7 +11,7 @@ import {
 import { useApp } from "./store";
 
 export const HISTORY_LEN = 60;
-export const TERMINAL_RUN: RunStatus[] = ["succeeded", "failed", "cancelled", "lost"];
+export const TERMINAL_RUN: RunStatus[] = ["succeeded", "diverged", "failed", "cancelled", "lost"];
 export const isTerminalRun = (s: RunStatus) => TERMINAL_RUN.includes(s);
 
 /** The agent is actively doing something in this chat (a turn is in flight). */
@@ -116,7 +116,7 @@ export function acceleratorLabel(id?: string | null): string {
 
 export const RUN_STATUS_TEXT: Record<RunStatus, string> = {
   submitting: "Starting", waiting_user: "Needs you", queued: "Queued", running: "Running",
-  succeeded: "Finished", failed: "Failed", cancelled: "Cancelled", lost: "Lost",
+  succeeded: "Finished", diverged: "Diverged", failed: "Failed", cancelled: "Cancelled", lost: "Lost",
 };
 
 /** The name given at launch. A run's `note` is status text ("Finished on Kaggle"), never its name. */
@@ -338,7 +338,7 @@ export function noticeSummary(n: Notice): { tone: "good" | "bad" | "warn" | "neu
   switch (n.kind) {
     case "terminal": {
       const status = pstr(p.status) ?? "finished";
-      const tone = status === "succeeded" ? "good" : status === "failed" || status === "lost" ? "bad" : "neutral";
+      const tone = status === "succeeded" ? "good" : status === "failed" || status === "lost" || status === "diverged" ? "bad" : "neutral";
       const label = RUN_STATUS_TEXT[status as RunStatus] ?? status;
       return { tone, title: `Run ${label.toLowerCase()}`, detail: what };
     }

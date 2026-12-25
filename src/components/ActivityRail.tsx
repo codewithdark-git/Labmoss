@@ -1,7 +1,7 @@
 // The Overview panel. Project first (environment, improvement, context, changes), then the work under
 // way: the agent and its sub-agents, runs, downloads and other chats, then the compute in use.
 // The dashboard already shows the quota and notices, so they are left out there.
-import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
+import { isStopping, kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useMemo, useRef, useState } from "react";
 import { ChevronRight, FlaskConical, GraduationCap, Square } from "lucide-react";
 import StatusBadge from "./StatusBadge";
@@ -26,7 +26,7 @@ import { formatPct } from "./ResourceChart";
 
 const RUN_TONE: Record<RunStatus, StatusTone> = {
   submitting: "neutral", queued: "neutral", running: "live", waiting_user: "warn",
-  succeeded: "good", failed: "bad", cancelled: "neutral", lost: "bad",
+  succeeded: "good", diverged: "bad", failed: "bad", cancelled: "neutral", lost: "bad",
 };
 
 // ---------- active runs ----------
@@ -72,7 +72,7 @@ function RunRow({ run, now }: { run: Run; now: number }) {
   if (asking) {
     return (
       <li className="px-2 py-1.5">
-        <InlineConfirm question={`Stop ${runName(run)}?`} consequence="Its results so far are kept." verb="Stop" busy={busy} onConfirm={() => void stop()} onCancel={() => setAsking(false)} returnFocus={() => stopBtn.current} />
+        <InlineConfirm question={`Stop ${runName(run)}?`} consequence={isStopping(run) ? "It is saving its files. Ending it now loses them." : "Its results so far are kept."} verb={isStopping(run) ? "End now" : "Stop"} busy={busy} onConfirm={() => void stop()} onCancel={() => setAsking(false)} returnFocus={() => stopBtn.current} />
         <ErrorNote error={error} />
       </li>
     );

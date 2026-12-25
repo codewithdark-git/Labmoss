@@ -43,6 +43,19 @@ pub struct Experiment {
     pub area: String,
     /// The metric the agent expected before the run.
     pub expected: Option<f64>,
+    /// The best value the run reported on the way. `metric` is the one that counts: the last.
+    pub best: Option<f64>,
+    pub last: Option<f64>,
+    /// Why the result cannot be relied on; empty when it was checked, None when nobody looked yet
+    /// (recorded before 0.6.1, see [`audit`]).
+    pub doubt: Option<String>,
+}
+
+impl Experiment {
+    /// A result that may lead: doubtful ones stay in the archive but nothing is compared with them.
+    fn trusted(&self) -> bool {
+        self.doubt.as_deref().is_none_or(str::is_empty)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,7 +67,7 @@ pub struct Lesson {
     pub created_at: i64,
 }
 
-const EXP_COLS: &str = "id,project_id,run_id,parent_id,chat_id,hypothesis,change,metric,status,lesson,created_at,area,expected";
+const EXP_COLS: &str = "id,project_id,run_id,parent_id,chat_id,hypothesis,change,metric,status,lesson,created_at,area,expected,best,last,doubt";
 
 fn row_exp(r: &rusqlite::Row) -> rusqlite::Result<Experiment> {
     Ok(Experiment {
@@ -71,6 +84,9 @@ fn row_exp(r: &rusqlite::Row) -> rusqlite::Result<Experiment> {
         created_at: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
         area: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
         expected: r.get(12)?,
+        best: r.get(13)?,
+        last: r.get(14)?,
+        doubt: r.get(15)?,
     })
 }
 
@@ -85,8 +101,8 @@ pub fn list(st: &AppState, project_id: &str) -> Result<Vec<Experiment>> {
 fn insert(st: &AppState, e: &Experiment) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
-        &format!("INSERT INTO experiments({EXP_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"),
-        params![e.id, e.project_id, e.run_id, e.parent_id, e.chat_id, e.hypothesis, e.change, e.metric, e.status, e.lesson, e.created_at, e.area, e.expected],
+        &format!("INSERT INTO experiments({EXP_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),
+        params![e.id, e.project_id, e.run_id, e.parent_id, e.chat_id, e.hypothesis, e.change, e.metric, e.status, e.lesson, e.created_at, e.area, e.expected, e.best, e.last, e.doubt],
     )?;
     Ok(())
 }
@@ -115,10 +131,33 @@ fn better(goal: &ResearchGoal, a: f64, b: f64) -> bool {
     if goal.direction == "min" { a < b } else { a > b }
 }
 
+/// Scores that are written as a fraction by one program and in percent by the next.
+fn has_two_units(metric: &str) -> bool {
+    let k = metric.to_lowercase();
+    crate::health::is_score(&k) || k.split(['_', '/', '-', '.', ' ']).any(|w| matches!(w, "wer" | "cer" | "eer" | "ap"))
+}
+
+/// Whether two values of a score are in different units: 90.5 and 0.54.
+fn units_differ(metric: &str, a: f64, b: f64) -> bool {
+    let (lo, hi) = if a.abs() < b.abs() { (a.abs(), b.abs()) } else { (b.abs(), a.abs()) };
+    has_two_units(metric) && lo > 0.0 && lo <= 1.0 && hi > 1.5 && hi <= 100.0
+}
+
+/// The target in the unit the runs report: a goal of 90.5 is 0.905 when the runs print fractions.
+pub fn target_of(goal: &ResearchGoal, exps: &[Experiment]) -> Option<f64> {
+    let t = goal.target?;
+    let top = exps.iter().filter(|e| e.trusted()).filter_map(|e| e.metric).filter(|m| m.is_finite()).fold(0.0f64, |a, m| a.max(m.abs()));
+    Some(match units_differ(&goal.metric, t, top) {
+        true if t.abs() > top => t / 100.0,
+        true => t * 100.0,
+        false => t,
+    })
+}
+
 /// Best kept (or baseline) experiment with a metric.
 pub fn best<'a>(goal: &ResearchGoal, exps: &'a [Experiment]) -> Option<&'a Experiment> {
     exps.iter()
-        .filter(|e| matches!(e.status.as_str(), "keep" | "baseline"))
+        .filter(|e| matches!(e.status.as_str(), "keep" | "baseline") && e.trusted())
         .filter(|e| e.metric.is_some_and(f64::is_finite))
         .fold(None, |acc: Option<&Experiment>, e| match acc {
             Some(b) if !better(goal, e.metric.unwrap(), b.metric.unwrap()) => Some(b),
@@ -127,7 +166,7 @@ pub fn best<'a>(goal: &ResearchGoal, exps: &'a [Experiment]) -> Option<&'a Exper
 }
 
 pub fn target_reached(goal: &ResearchGoal, exps: &[Experiment]) -> bool {
-    match (goal.target, best(goal, exps).and_then(|b| b.metric)) {
+    match (target_of(goal, exps), best(goal, exps).and_then(|b| b.metric)) {
         (Some(t), Some(m)) => if goal.direction == "min" { m <= t } else { m >= t },
         _ => false,
     }
@@ -137,7 +176,7 @@ pub fn target_reached(goal: &ResearchGoal, exps: &[Experiment]) -> bool {
 /// 1 + number of children, so strong but unexplored branches win (DGM-style).
 pub fn suggest_parent<'a>(goal: &ResearchGoal, exps: &'a [Experiment]) -> Option<&'a Experiment> {
     let mut kept: Vec<&Experiment> =
-        exps.iter().filter(|e| matches!(e.status.as_str(), "keep" | "baseline") && e.metric.is_some_and(f64::is_finite)).collect();
+        exps.iter().filter(|e| matches!(e.status.as_str(), "keep" | "baseline") && e.trusted() && e.metric.is_some_and(f64::is_finite)).collect();
     if kept.is_empty() {
         return None;
     }
@@ -207,6 +246,8 @@ pub struct Strategy {
 /// Decide how bold the next idea should be. After a gain, go on where it came from; after a few
 /// experiments without one, try something else; after many, leave this branch.
 pub fn strategy(goal: &ResearchGoal, exps: &[Experiment]) -> Strategy {
+    let exps: Vec<Experiment> = exps.iter().filter(|e| e.trusted()).cloned().collect();
+    let exps = exps.as_slice();
     let mut areas: Vec<AreaScore> = Vec::new();
     for e in exps.iter().filter(|e| e.status != "baseline" && !e.area.is_empty()) {
         let a = match areas.iter_mut().position(|a| a.area == e.area) {
@@ -302,6 +343,9 @@ pub fn prompt_block(st: &AppState, project: &Project) -> String {
         goal.baseline.map(|b| format!(", baseline {}", fmt(Some(b)))).unwrap_or_default(),
         goal.target.map(|t| format!(", target {}", fmt(Some(t)))).unwrap_or_default(),
     );
+    if let Some(t) = target_of(&goal, &exps).filter(|t| Some(*t) != goal.target) {
+        s.push_str(&format!("The runs report {} in another unit than the goal: the target counts as {}.\n", goal.metric, fmt(Some(t))));
+    }
     let b = best(&goal, &exps);
     match b {
         Some(b) => s.push_str(&format!(
@@ -319,7 +363,12 @@ pub fn prompt_block(st: &AppState, project: &Project) -> String {
         let crashed = exps.iter().filter(|e| e.status == "crash").count();
         s.push_str(&format!("{} experiments: {kept} kept, {} discarded, {crashed} crashed. Recent:\n", exps.len(), exps.len() - kept - crashed - exps.iter().filter(|e| e.status == "baseline").count()));
         for e in exps.iter().rev().take(8) {
-            s.push_str(&format!("- {} [{}] {}={} {}\n", e.id, e.status, goal.metric, fmt(e.metric), short(&e.hypothesis, 110)));
+            let mark = if e.trusted() { "" } else { ", unverified" };
+            s.push_str(&format!("- {} [{}{mark}] {}={} {}\n", e.id, e.status, goal.metric, fmt(e.metric), short(&e.hypothesis, 110)));
+        }
+        let doubtful = exps.iter().filter(|e| !e.trusted()).count();
+        if doubtful > 0 {
+            s.push_str(&format!("{doubtful} are unverified: do not rely on their numbers or on lessons drawn from them, and never report them as results.\n"));
         }
         if let Some(p) = suggest_parent(&goal, &exps) {
             if Some(p.id.as_str()) != b.map(|b| b.id.as_str()) {
@@ -355,10 +404,16 @@ pub fn autoresearch_guidance(goal: Option<&ResearchGoal>, used: usize) -> String
 ## AutoResearch mode is ON
 You run an autonomous research loop. The user is not watching; do not ask questions, decide.
 1. If no research goal is set, infer the metric from the code (what the eval prints) and call set_research_goal.
+   Then write a plan with update_plan: baseline, the ideas in the order you will try them, the final report. Follow it, tick off
+   each idea when it is recorded, and change the plan when a result says so.
+   You work in the project folder itself. Never copy the project or its code to another folder or file to keep a version: Labmoss
+   keeps a checkpoint of every file you change with write_file or edit_file, and restore_code goes back to the code of any run.
 2. If there is no baseline, launch the code unchanged and record it with status "baseline".
 3. Loop: pick ONE idea (build on the best or the suggested branch, use lessons, avoid discarded ideas), make a
    small focused change, launch_run, wait_for_run, then record_experiment with the run id. Labmoss decides keep or
-   discard from the metric. Before each run write down the number you expect and why; pass it as expected, with the
+   discard from the metric: the last value the run reports counts, the best one on the way is only stored next to it.
+   If the script goes back to its best checkpoint, evaluate that at the end and report it last. Only numbers in ::lf::
+   lines count, and a run with the same code and command as an earlier one is not an experiment. Before each run write down the number you expect and why; pass it as expected, with the
    area of the change. A wrong prediction teaches more than a small gain: say in the lesson why it was wrong.
    Follow "Next step" of the research memory on how bold the next idea should be. On discard, call restore_code with the best run id before the next idea.
    On a crash, first fix the cause (at most two different fixes, each checked with a short smoke run). If it still
@@ -468,46 +523,54 @@ pub fn tool_set_goal(st: &SharedState, project: &mut Project, args: &Value, ar: 
 pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Value) -> Result<String> {
     let goal = project.settings.goal.clone().ok_or_else(|| anyhow!("No research goal yet: call set_research_goal first."))?;
     let hypothesis = arg(args, "hypothesis").ok_or_else(|| anyhow!("hypothesis is required"))?;
-    let run_id = arg(args, "run_id");
-    let run = match run_id {
-        Some(id) => {
-            let r = compute::get_run(st, id).map_err(|_| anyhow!("run {id} not found"))?;
-            if r.project_id != project.id {
-                bail!("run {id} belongs to another project");
-            }
-            if !r.is_terminal() {
-                bail!("run {id} is still {}: wait for it to end (wait_for_run) before recording it", r.status);
-            }
-            Some(r)
-        }
-        None => None,
-    };
-    let exps = list(st, &project.id)?;
-    if let Some(id) = run_id {
-        if let Some(e) = exps.iter().find(|e| e.run_id.as_deref() == Some(id)) {
-            bail!("run {id} is already recorded as {} ({})", e.id, e.status);
-        }
+    let id = arg(args, "run_id").ok_or_else(|| anyhow!("run_id is required: an experiment is a run whose numbers Labmoss has read"))?;
+    let run = compute::get_run(st, id).map_err(|_| anyhow!("run {id} not found"))?;
+    if run.project_id != project.id {
+        bail!("run {id} belongs to another project");
     }
-    // What the run printed counts, not what the agent says it was.
-    let printed =
-        run.as_ref().and_then(|r| r.metrics.get(&goal.metric)).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
-    let said = args.get("metric").and_then(Value::as_f64);
-    // A number for a run that did not print the metric under its key has to be in the run's log.
-    if let (None, Some(s), Some(r)) = (printed, said, run.as_ref()) {
-        if !in_log(&compute::log_tail(st, &r.id, 200_000), s) {
+    if !run.is_terminal() {
+        bail!("run {id} is still {}: wait for it to end (wait_for_run) before recording it", run.status);
+    }
+    let exps = list(st, &project.id)?;
+    if let Some(e) = exps.iter().find(|e| e.run_id.as_deref() == Some(id)) {
+        bail!("run {id} is already recorded as {} ({})", e.id, e.status);
+    }
+    let failed = run.status != "succeeded";
+    // What the run reported counts, not what the agent says it was, and not a number that happens to be in the log.
+    let (top, last) = reported(st, &run, &goal);
+    if !failed && last.is_none() {
+        bail!(
+            "Not recorded: run {id} never reported {m}. Only a value the run itself reports counts. Print it in a line like \
+             ::lf:: {{\"step\": 10, \"{m}\": 0.5}} and run again. If this run was only a look at something, it is not an experiment: leave it out.",
+            m = goal.metric
+        );
+    }
+    if !failed {
+        if let Some(e) = same_as(st, &run, &exps) {
             bail!(
-                "Not recorded: run {} did not print {} and its log does not contain {s}. Give the number exactly as the log shows it, or run \
-                 the code so that it prints {} in an ::lf:: line.",
-                r.id, goal.metric, goal.metric
+                "Not recorded: run {id} has the same code, command and data as {} (run {}), so it tested nothing new. If you meant to change \
+                 something, the change did not reach the code: check that the edit was saved and that the script uses it, then run again. For \
+                 another seed, pass it in the command.",
+                e.id,
+                e.run_id.as_deref().unwrap_or("-")
             );
         }
     }
-    let metric = printed.or(said);
-    let failed = run.as_ref().is_some_and(|r| r.status != "succeeded");
+    let metric = last;
+    let said = args.get("metric").and_then(Value::as_f64);
     let prev_best = best(&goal, &exps).and_then(|b| b.metric);
-    let wants_baseline = arg(args, "status").is_some_and(|s| s.eq_ignore_ascii_case("baseline"));
+    if let Some((m, p)) = metric.zip(prev_best).filter(|(m, p)| !failed && units_differ(&goal.metric, *m, *p)) {
+        bail!(
+            "Not recorded: run {id} reports {} = {}, but the best result so far is {}. One is in percent, the other a fraction, so they \
+             cannot be compared. Report {} in the same unit as before and run again.",
+            goal.metric, fmt(Some(m)), fmt(Some(p)), goal.metric
+        );
+    }
+    let doubt = if failed { None } else { made_up_data(&compute::log_tail(st, id, 200_000), &format!("{hypothesis} {} {}", arg(args, "change").unwrap_or(""), goal.objective)) };
     let status = if failed || metric.is_none_or(|m| !m.is_finite()) {
         "crash"
+    } else if doubt.is_some() {
+        "discard"
     } else if prev_best.is_none() {
         // The first result is the baseline. A later "baseline" is compared like any other result:
         // a worse one must not become the code the next experiments build on.
@@ -517,7 +580,6 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
     } else {
         "discard"
     };
-    let status = if wants_baseline && prev_best.is_some() && status == "keep" { "keep" } else { status };
     let parent = arg(args, "parent_id")
         .map(str::to_string)
         .and_then(|p| exps.iter().find(|e| e.id == p || e.run_id.as_deref() == Some(&p)).map(|e| e.id.clone()))
@@ -525,7 +587,7 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
     let e = Experiment {
         id: db::new_id("exp"),
         project_id: project.id.clone(),
-        run_id: run_id.map(str::to_string),
+        run_id: Some(id.to_string()),
         parent_id: parent,
         chat_id: Some(chat_id.to_string()),
         hypothesis: hypothesis.chars().take(600).collect(),
@@ -536,24 +598,34 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
         created_at: db::now_ms(),
         area: arg(args, "area").map(str::to_lowercase).filter(|a| AREAS.contains(&a.as_str())).unwrap_or_default(),
         expected: args.get("expected").and_then(Value::as_f64).filter(|x| x.is_finite()),
+        best: top,
+        last,
+        doubt: Some(doubt.clone().unwrap_or_default()),
     };
     insert(st, &e)?;
     if !e.lesson.is_empty() {
         let _ = add_lesson(st, &project.id, &e.lesson, Some(chat_id), Some(&e.id));
     }
     let mut out = format!("Recorded {} as {}: {} = {}", e.id, e.status.to_uppercase(), goal.metric, fmt(e.metric));
+    if let Some((t, l)) = top.zip(last).filter(|(t, l)| (t - l).abs() > 1e-4 * l.abs().max(1.0)) {
+        out.push_str(&format!(" at the end (its best was {}, but the last value {} counts)", fmt(Some(t)), fmt(Some(l))));
+    }
+    if let Some(d) = &doubt {
+        out.push_str(&format!(". UNVERIFIED, so it cannot become the best: {d}"));
+    }
     match (status, prev_best) {
+        ("discard", _) if doubt.is_some() => {}
         ("keep", Some(p)) => out.push_str(&format!(" (new best, previous {}).", fmt(Some(p)))),
         ("discard", Some(p)) => out.push_str(&format!(
             " (best is still {}). Restore the best code with restore_code before trying the next idea.",
             fmt(Some(p))
         )),
-        ("crash", _) => out.push_str(". The run failed or printed no metric: read its log tail (run_status), fix the bug if it is trivial, else restore_code and move on."),
+        ("crash", _) => out.push_str(". The run failed, diverged or was stopped: read its log tail (run_status), fix the bug if it is trivial, else restore_code and move on."),
         ("baseline", _) => out.push_str(" (baseline)."),
         _ => out.push('.'),
     }
-    if let Some((s, p)) = said.zip(printed).filter(|(s, p)| (s - p).abs() > 1e-4 * p.abs().max(1.0)) {
-        out.push_str(&format!(" You gave {}, but the run's last value is {}, and that counts.", fmt(Some(s)), fmt(Some(p))));
+    if let Some((s, p)) = said.zip(last).filter(|(s, p)| (s - p).abs() > 1e-4 * p.abs().max(1.0)) {
+        out.push_str(&format!(" You gave {}, but the run reported {}, and that counts.", fmt(Some(s)), fmt(Some(p))));
     }
     if let Some((x, m)) = e.expected.zip(e.metric) {
         out.push_str(&format!(" You expected {}, it was {}.", fmt(Some(x)), fmt(Some(m))));
@@ -589,15 +661,17 @@ pub fn tool_state(st: &SharedState, project: &Project) -> Result<String> {
     }
     for e in &exps {
         out.push_str(&format!(
-            "- {} [{}] metric={} run={} parent={}\n  idea: {}\n{}{}",
+            "- {} [{}] metric={}{} run={} parent={}\n  idea: {}\n{}{}{}",
             e.id,
             e.status,
             fmt(e.metric),
+            e.best.filter(|b| Some(*b) != e.metric).map(|b| format!(" (best on the way {})", fmt(Some(b)))).unwrap_or_default(),
             e.run_id.as_deref().unwrap_or("-"),
             e.parent_id.as_deref().unwrap_or("-"),
             short(&e.hypothesis, 300),
             if e.change.is_empty() { String::new() } else { format!("  change: {}\n", short(&e.change, 300)) },
             if e.lesson.is_empty() { String::new() } else { format!("  lesson: {}\n", short(&e.lesson, 200)) },
+            if e.trusted() { String::new() } else { format!("  UNVERIFIED, do not rely on it: {}\n", e.doubt.as_deref().unwrap_or("")) },
         ));
     }
     if let Some(g) = &goal {
@@ -614,17 +688,106 @@ pub fn tool_state(st: &SharedState, project: &Project) -> Result<String> {
     Ok(out)
 }
 
-/// restore_code: put a run's code snapshot back into the project folder (files in the snapshot
-/// are overwritten; other files are left alone and listed).
-/// Whether a log shows this number, as a fraction or in percent, up to the digits it was given with.
-fn in_log(log: &str, n: f64) -> bool {
-    static NUM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-?\d+(\.\d+)?([eE][-+]?\d+)?").unwrap());
-    let near = |a: f64, b: f64| (a - b).abs() <= 5e-4 * b.abs().max(1e-6);
-    NUM.find_iter(log).filter_map(|m| m.as_str().parse::<f64>().ok()).any(|x| near(x, n) || near(x / 100.0, n))
+/// The best and the last value of the goal metric that a run reported in its ::lf:: lines.
+fn reported(st: &SharedState, run: &compute::Run, goal: &ResearchGoal) -> (Option<f64>, Option<f64>) {
+    let key = run.metrics.keys().find(|k| **k == goal.metric).or_else(|| run.metrics.keys().find(|k| k.eq_ignore_ascii_case(&goal.metric)));
+    let Some(key) = key else { return (None, None) };
+    let last = run.metrics.get(key).and_then(Value::as_f64).filter(|v| v.is_finite());
+    let top = compute::read_metrics(st, &run.id)
+        .iter()
+        .filter(|p| &p.key == key && p.value.is_finite())
+        .map(|p| p.value)
+        .chain(last)
+        .reduce(|a, b| if better(goal, b, a) { b } else { a });
+    (top, last)
 }
 
-/// Whether a code file of the run's copy is different in the project folder now.
+/// Same command, code and data. Runs from before the code was noted never match.
+fn repeats(a: &compute::Run, b: &compute::Run) -> bool {
+    let of = |r: &compute::Run, k: &str| r.handle.get(k).cloned().unwrap_or(Value::Null);
+    let words = |c: &str| c.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    a.id != b.id && of(a, "code").is_string() && ["code", "settings", "datasets", "resume"].iter().all(|k| of(a, k) == of(b, k)) && words(&a.command) == words(&b.command)
+}
+
+/// The recorded experiment this run only repeats. One that crashed does not count: running it again is a real try.
+fn same_as<'a>(st: &SharedState, run: &compute::Run, exps: &'a [Experiment]) -> Option<&'a Experiment> {
+    exps.iter().filter(|e| e.status != "crash").find(|e| {
+        e.run_id.as_deref().and_then(|id| compute::get_run(st, id).ok()).is_some_and(|r| repeats(run, &r) && !settings_differ(st, run, &r))
+    })
+}
+
+/// For runs from before 0.6.1, which have no mark of their settings files: read from the copy they kept.
+fn settings_differ(st: &SharedState, a: &compute::Run, b: &compute::Run) -> bool {
+    let read = |r: &compute::Run| -> Option<std::collections::BTreeMap<String, u32>> {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(compute::snapshot_path(st, &r.id)?).ok()?).ok()?;
+        let mut out = std::collections::BTreeMap::new();
+        for i in 0..z.len() {
+            let f = z.by_index(i).ok()?;
+            let name = f.name().to_lowercase();
+            let file = name.rsplit('/').next().unwrap_or("");
+            let settings = ["config", "param", "arg", "setting"].iter().any(|w| file.contains(w)) || r.command.to_lowercase().contains(file);
+            if file.ends_with(".json") && settings {
+                out.insert(name.clone(), f.crc32());
+            }
+        }
+        Some(out)
+    };
+    read(a).zip(read(b)).is_some_and(|(x, y)| x != y)
+}
+
+/// A run that says it trained on generated data, while the idea does not mention it. Such a result says
+/// nothing about the real data.
+fn made_up_data(log: &str, idea: &str) -> Option<String> {
+    static SAYS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(us(e|es|ing)|generat(e|ed|ing)|creat(e|ed|ing)|fall(s|ing)? back to|fallback|with|on)\b[^\n]{0,40}\b(synthetic|dummy|fake|mock|made-up|simulated)\b[^\n]{0,20}\b(data|dataset|features?|videos?|samples?|images?|clips?)\b").unwrap()
+    });
+    let idea = idea.to_lowercase();
+    if ["synthetic", "dummy", "fake", "mock", "simulated"].iter().any(|w| idea.contains(w)) {
+        return None;
+    }
+    let line = log.lines().find(|l| SAYS.is_match(l))?;
+    Some(format!("the log says the data was not real (\"{}\").", short(line.trim(), 160)))
+}
+
+/// Looks once at every experiment recorded before 0.6.1, when a number from the log, the best value on the way or a
+/// repeated run could be taken for a result. What cannot be confirmed from the run is marked and no longer leads.
+pub fn audit(st: &SharedState) -> Result<()> {
+    for project in db::list_projects(st)? {
+        let Some(goal) = project.settings.goal.as_ref().filter(|g| !g.metric.is_empty()) else { continue };
+        let exps = list(st, &project.id)?;
+        for (i, e) in exps.iter().enumerate().filter(|(_, e)| e.doubt.is_none()) {
+            let run = e.run_id.as_deref().and_then(|id| compute::get_run(st, id).ok());
+            let (top, last) = run.as_ref().map(|r| reported(st, r, goal)).unwrap_or_default();
+            let doubt = match (&run, last, e.metric) {
+                _ if e.status == "crash" => String::new(),
+                (None, ..) => "its run was deleted, so the number cannot be checked.".to_string(),
+                (Some(r), ..) if r.status == "diverged" => "the loss of its run became NaN.".into(),
+                (Some(_), None, _) => format!("its run never reported {}.", goal.metric),
+                (Some(_), Some(l), Some(m)) if (l - m).abs() > 1e-3 * l.abs().max(1e-6) => {
+                    format!("it was recorded as {}, but the run ended at {}.", fmt(Some(m)), fmt(Some(l)))
+                }
+                (Some(r), ..) => match same_as(st, r, &exps[..i]) {
+                    Some(o) => format!("it has the same code and command as {}.", o.id),
+                    None => made_up_data(&compute::log_tail(st, &r.id, 200_000), &format!("{} {} {}", e.hypothesis, e.change, goal.objective)).unwrap_or_default(),
+                },
+            };
+            let db = st.db.lock().unwrap();
+            db.execute("UPDATE experiments SET best=?2, last=?3, doubt=?4 WHERE id=?1", params![e.id, top, last, doubt])?;
+        }
+    }
+    Ok(())
+}
+
+/// Where in the list of the agent's changes the run started. None for runs from before 0.6.1.
+fn checkpoint_of(st: &SharedState, run_id: &str) -> Option<u64> {
+    compute::get_run(st, run_id).ok()?.handle.get("checkpoint")?.as_u64()
+}
+
+/// Whether the project folder holds other code now than the run used.
 fn folder_differs(st: &SharedState, project: &Project, run_id: &str) -> bool {
+    if let Some(at) = checkpoint_of(st, run_id) {
+        return crate::code_history::differs(&st.data_dir, &project.id, std::path::Path::new(&project.path), at);
+    }
     let differs = || -> Option<bool> {
         let mut z = zip::ZipArchive::new(std::fs::File::open(compute::snapshot_path(st, run_id)?).ok()?).ok()?;
         for i in 0..z.len() {
@@ -649,6 +812,8 @@ fn folder_differs(st: &SharedState, project: &Project, run_id: &str) -> bool {
 fn unrecorded(goal: &ResearchGoal, runs: &[compute::Run], exps: &[Experiment]) -> Vec<String> {
     runs.iter()
         .filter(|r| r.is_terminal() && r.metrics.contains_key(&goal.metric) && !exps.iter().any(|e| e.run_id.as_deref() == Some(&r.id)))
+        // A repeat of a recorded run is refused, so nobody is asked to record it.
+        .filter(|r| !runs.iter().any(|o| repeats(r, o) && exps.iter().any(|e| e.status != "crash" && e.run_id.as_deref() == Some(&o.id))))
         .map(|r| r.id.clone())
         .collect()
 }
@@ -699,16 +864,35 @@ pub fn unfinished(st: &SharedState, project_id: &str, chat_id: &str, asked: bool
     Some(todo.join(" "))
 }
 
+/// restore_code: go back to the code a run used, by undoing the agent's later changes. Runs from before
+/// 0.6.1 have a copy of their code instead.
 pub fn tool_restore(st: &SharedState, project: &Project, args: &Value) -> Result<String> {
     let id = arg(args, "run_id").ok_or_else(|| anyhow!("run_id is required"))?;
     let run = compute::get_run(st, id).map_err(|_| anyhow!("run {id} not found"))?;
     if run.project_id != project.id {
         bail!("run {id} belongs to another project");
     }
-    let Some(snap) = compute::snapshot_path(st, id) else {
-        bail!("run {id} has no code snapshot on this PC");
-    };
     let root = std::path::PathBuf::from(&project.path);
+    if let Some(at) = checkpoint_of(st, id) {
+        let r = crate::code_history::restore(&st.data_dir, &project.id, &root, at)?;
+        let mut out = format!("Back to the code of run {id}.");
+        for (what, files) in [
+            ("Put back", &r.back),
+            ("Removed, because they were made after it", &r.removed),
+            ("Left as they are, because someone else changed them since", &r.left),
+        ] {
+            if !files.is_empty() {
+                out.push_str(&format!(" {what}: {}.", files.join(", ")));
+            }
+        }
+        if r == Default::default() {
+            out.push_str(" Your file changes since then: none, so nothing had to be put back.");
+        }
+        return Ok(out);
+    }
+    let Some(snap) = compute::snapshot_path(st, id) else {
+        bail!("run {id} has no checkpoint of its code on this PC");
+    };
     let f = std::fs::File::open(&snap)?;
     let mut z = zip::ZipArchive::new(f)?;
     let mut restored = std::collections::HashSet::new();
@@ -765,6 +949,8 @@ pub struct ResearchOverview {
     pub best_id: Option<String>,
     pub suggested_parent_id: Option<String>,
     pub target_reached: bool,
+    /// The target in the unit the runs report.
+    pub target: Option<f64>,
     pub strategy: Option<Strategy>,
 }
 
@@ -784,7 +970,8 @@ pub fn research_overview(state: State<'_, SharedState>, project_id: String) -> C
         None => (None, None, false),
     };
     let strategy = goal.as_ref().map(|g| strategy(g, &experiments));
-    Ok(ResearchOverview { goal, experiments, lessons, best_id, suggested_parent_id, target_reached: reached, strategy })
+    let target = goal.as_ref().and_then(|g| target_of(g, &experiments));
+    Ok(ResearchOverview { goal, experiments, lessons, best_id, suggested_parent_id, target_reached: reached, target, strategy })
 }
 
 #[tauri::command]
@@ -824,7 +1011,7 @@ mod tests {
         Experiment {
             id: id.into(), project_id: "p".into(), run_id: None, parent_id: parent.map(Into::into), chat_id: None,
             hypothesis: id.into(), change: String::new(), metric: m, status: status.into(), lesson: String::new(), created_at: 0,
-            area: String::new(), expected: None,
+            area: String::new(), expected: None, best: m, last: m, doubt: Some(String::new()),
         }
     }
 
@@ -869,7 +1056,6 @@ mod tests {
         assert!(out.contains("acc = 0.6000") && out.contains("You gave 0.9500") && !out.contains("TARGET REACHED"), "{out}");
         assert!(tool_set_goal(&st, &mut p, &easier, true).is_err());
         assert_eq!(used(&st, "p", "c"), 1);
-        assert!(in_log("best val_acc=0.655 at lr 0.5", 0.655) && in_log("acc 65.5%", 0.655) && !in_log("best 0.655", 0.957));
         // Looking at the data is free.
         let look: compute::Run = serde_json::from_value(serde_json::json!({
             "id": "run_look", "projectId": "p", "chatId": "c", "backend": "local", "command": "python look.py", "status": "succeeded",
@@ -891,7 +1077,7 @@ mod tests {
             assert!(!only_looked(&g, &changed), "{changed:?}");
         }
         let made_up = serde_json::json!({"run_id": "run_look", "hypothesis": "h", "metric": 0.95});
-        assert!(tool_record(&st, &p, "c", &made_up).unwrap_err().to_string().contains("does not contain 0.95"));
+        assert!(tool_record(&st, &p, "c", &made_up).unwrap_err().to_string().contains("never reported acc"));
         let go = unfinished(&st, "p", "c").unwrap();
         assert!(go.contains("19 of 20 runs are left"), "{go}");
         // At the end the folder has to hold the best version.
@@ -920,6 +1106,59 @@ mod tests {
         assert!(unfinished(&st, "p", "c").unwrap().contains("restore_code with run_1"));
         tool_restore(&st, &p, &serde_json::json!({"run_id": "run_1"})).unwrap();
         assert_eq!(unfinished(&st, "p", "c"), None);
+    }
+
+    #[test]
+    fn only_a_real_result_is_recorded() {
+        let st = crate::llm::tests::test_state();
+        let mut p = Project { id: "p".into(), name: "p".into(), path: st.data_dir.display().to_string(), run_command: String::new(), default_backend: "local".into(), settings: Default::default(), created_at: 0 };
+        p.settings.goal = Some(goal("max", Some(90.5)));
+        db::upsert_project(&st, &p).unwrap();
+        let add = |id: &str, code: &str, status: &str, acc: f64, points: &[f64]| {
+            let run: compute::Run = serde_json::from_value(serde_json::json!({
+                "id": id, "projectId": "p", "chatId": "c", "backend": "local", "command": "python train.py", "status": status,
+                "handle": {"code": code}, "metrics": {"acc": acc}, "gpu": false, "createdAt": 1
+            }))
+            .unwrap();
+            compute::insert_run(&st, &run).unwrap();
+            let text: String = points.iter().map(|v| format!("{{\"step\":1,\"key\":\"acc\",\"value\":{v},\"t\":1}}\n")).collect();
+            std::fs::write(compute::run_dir(&st, id).join("metrics.jsonl"), text).unwrap();
+        };
+        let record = |id: &str, idea: &str| tool_record(&st, &p, "c", &serde_json::json!({"run_id": id, "hypothesis": idea}));
+        // The last value counts, also for a run that was better on the way.
+        add("run_a", "one", "succeeded", 0.42, &[0.3, 0.58, 0.42]);
+        let out = record("run_a", "baseline").unwrap();
+        assert!(out.contains("acc = 0.4200") && out.contains("best was 0.5800"), "{out}");
+        let e = &list(&st, "p").unwrap()[0];
+        assert_eq!((e.metric, e.best, e.last), (Some(0.42), Some(0.58), Some(0.42)));
+        // The goal is in percent, the runs are not.
+        assert_eq!(target_of(p.settings.goal.as_ref().unwrap(), &list(&st, "p").unwrap()), Some(0.905));
+        // The same code again is not an experiment, whatever it is called, and nobody is asked to record it.
+        add("run_b", "one", "succeeded", 0.44, &[0.44]);
+        assert!(record("run_b", "cosine annealing").unwrap_err().to_string().contains("same code"));
+        assert_eq!(launch_note(&st, &p, "c"), None);
+        // Another unit, and a run whose loss became NaN.
+        add("run_c", "two", "succeeded", 54.0, &[54.0]);
+        assert!(record("run_c", "x").unwrap_err().to_string().contains("percent"));
+        add("run_d", "three", "diverged", 0.9, &[0.9]);
+        assert!(record("run_d", "y").unwrap().contains("CRASH"));
+        // Data that is not real never leads.
+        add("run_e", "four", "succeeded", 0.8, &[0.8]);
+        std::fs::write(compute::log_path(&st, "run_e"), "XD-Violence not found, using synthetic data\n").unwrap();
+        assert!(record("run_e", "train on real XD-Violence").unwrap().contains("UNVERIFIED"));
+        assert_eq!(best(p.settings.goal.as_ref().unwrap(), &list(&st, "p").unwrap()).unwrap().run_id.as_deref(), Some("run_a"));
+        assert!(made_up_data("training on real data", "").is_none() && made_up_data("using synthetic data", "a synthetic toy task").is_none());
+        // Older records are looked at once: the best value on the way was taken for the result.
+        add("run_f", "five", "succeeded", 0.42, &[0.58, 0.42]);
+        add("run_g", "six", "succeeded", 0.5, &[0.5]);
+        for (id, run, m) in [("old_f", Some("run_f"), 0.58), ("old_g", Some("run_g"), 0.5), ("old_h", None, 0.99)] {
+            insert(&st, &Experiment { project_id: "p".into(), run_id: run.map(Into::into), doubt: None, created_at: 9_000_000_000_000, ..exp(id, "keep", Some(m), None) }).unwrap();
+        }
+        audit(&st).unwrap();
+        let all = list(&st, "p").unwrap();
+        let of = |id: &str| all.iter().find(|e| e.id == id).unwrap().doubt.clone().unwrap();
+        assert!(of("old_f").contains("ended at 0.4200") && of("old_g").is_empty() && of("old_h").contains("deleted"));
+        assert_eq!(best(p.settings.goal.as_ref().unwrap(), &all).unwrap().id, "old_g");
     }
 
     #[test]

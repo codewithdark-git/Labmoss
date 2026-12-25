@@ -315,7 +315,7 @@ function WeekStrip({ runs, active, now, gpuSeconds }: { runs: Run[] | null; acti
   const items = [
     { label: "Running now", value: String(active), color: "var(--lf-accent)", icon: Activity },
     { label: "Finished this week", value: String(n("succeeded")), color: "var(--lf-good)", icon: CircleCheck },
-    { label: "Failed this week", value: String(n("failed", "lost")), color: "var(--lf-danger)", icon: CircleX },
+    { label: "Failed this week", value: String(n("failed", "lost", "diverged")), color: "var(--lf-danger)", icon: CircleX },
     { label: "Kaggle GPU this week", value: formatHours(gpuSeconds), color: "var(--lf-accent-2)", icon: Zap },
   ];
   return (
@@ -620,7 +620,7 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
                 title="No projects yet"
                 action={<Button variant="primary" onClick={onNewProject}><Plus className="size-3.5" aria-hidden /> Add project</Button>}
               >
-                A project is a folder with your code. The agent works in it, and each run starts from a copy.
+                A project is a folder with your code. The agent and runs on this PC work in it; Kaggle runs get a copy.
               </EmptyState>
             )}
             {runsError && <div className="mt-2"><ErrorNote error={runsError} /></div>}

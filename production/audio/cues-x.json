@@ -1,0 +1,262 @@
+{
+ "duration": 40,
+ "vo": [
+  {
+   "id": "meet",
+   "t": 2.9
+  },
+  {
+   "id": "agent",
+   "t": 7.8
+  },
+  {
+   "id": "run_s",
+   "t": 15.35
+  },
+  {
+   "id": "auto_s",
+   "t": 22.85
+  },
+  {
+   "id": "brand",
+   "t": 33.25
+  },
+  {
+   "id": "free",
+   "t": 36.3
+  }
+ ],
+ "sfx": [
+  {
+   "kind": "impact",
+   "t": 0.02,
+   "gain": 0.6
+  },
+  {
+   "kind": "riser",
+   "t": 1.2,
+   "dur": 1.3,
+   "gain": 0.7
+  },
+  {
+   "kind": "impact",
+   "t": 2.5
+  },
+  {
+   "kind": "bell",
+   "t": 2.55,
+   "notes": [
+    65,
+    69,
+    72
+   ],
+   "gain": 0.7
+  },
+  {
+   "kind": "whoosh",
+   "t": 4.5,
+   "gain": 1
+  },
+  {
+   "kind": "whoosh",
+   "t": 7.5,
+   "gain": 1
+  },
+  {
+   "kind": "type",
+   "t": 8,
+   "dur": 1.75
+  },
+  {
+   "kind": "click",
+   "t": 10.25
+  },
+  {
+   "kind": "whoosh",
+   "t": 12.4,
+   "gain": 0.6
+  },
+  {
+   "kind": "whoosh",
+   "t": 15,
+   "gain": 1
+  },
+  {
+   "kind": "click",
+   "t": 16
+  },
+  {
+   "kind": "click",
+   "t": 17.45
+  },
+  {
+   "kind": "whoosh",
+   "t": 17.95,
+   "gain": 0.7
+  },
+  {
+   "kind": "whoosh",
+   "t": 20.4,
+   "gain": 0.7
+  },
+  {
+   "kind": "impact",
+   "t": 22.5,
+   "gain": 0.7
+  },
+  {
+   "kind": "click",
+   "t": 23.65
+  },
+  {
+   "kind": "whoosh",
+   "t": 24.45,
+   "gain": 0.9
+  },
+  {
+   "kind": "tick",
+   "t": 24.95,
+   "note": 62,
+   "pan": -0.5
+  },
+  {
+   "kind": "tick",
+   "t": 25.48,
+   "note": 65,
+   "pan": -0.375
+  },
+  {
+   "kind": "tick",
+   "t": 26.01,
+   "note": 67,
+   "pan": -0.25
+  },
+  {
+   "kind": "tick",
+   "t": 26.54,
+   "note": 69,
+   "pan": -0.125
+  },
+  {
+   "kind": "tick",
+   "t": 27.07,
+   "note": 72,
+   "pan": 0
+  },
+  {
+   "kind": "tick",
+   "t": 27.6,
+   "note": 74,
+   "pan": 0.125
+  },
+  {
+   "kind": "tick",
+   "t": 28.130000000000003,
+   "note": 77,
+   "pan": 0.25
+  },
+  {
+   "kind": "tick",
+   "t": 28.66,
+   "note": 79,
+   "pan": 0.375
+  },
+  {
+   "kind": "whoosh",
+   "t": 29.6,
+   "gain": 0.9
+  },
+  {
+   "kind": "impact",
+   "t": 32.5,
+   "gain": 0.9
+  },
+  {
+   "kind": "bell",
+   "t": 32.6,
+   "notes": [
+    53,
+    60,
+    65,
+    69,
+    72
+   ],
+   "gain": 1
+  },
+  {
+   "kind": "bell",
+   "t": 37.4,
+   "notes": [
+    77,
+    81
+   ],
+   "gain": 0.35
+  }
+ ],
+ "bars": [
+  {
+   "energy": 0.15,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.4,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.5,
+   "chord": "F"
+  },
+  {
+   "energy": 0.55,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.6,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.6,
+   "chord": "C"
+  },
+  {
+   "energy": 0.6,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.8,
+   "chord": "F"
+  },
+  {
+   "energy": 0.8,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.6,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.85,
+   "chord": "Bb"
+  },
+  {
+   "energy": 1,
+   "chord": "F"
+  },
+  {
+   "energy": 0.9,
+   "chord": "C"
+  },
+  {
+   "energy": 0.3,
+   "chord": "F"
+  },
+  {
+   "energy": 0.12,
+   "chord": "F"
+  },
+  {
+   "energy": 0.05,
+   "chord": "F"
+  }
+ ]
+}

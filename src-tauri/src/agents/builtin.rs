@@ -264,7 +264,7 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
 - search_files finds text or a regex in project files (path:line: text); list_files / read_file inspect the project before
   changing it. read_file returns numbered lines: read the ranges you need, not whole large files.
 - write_file creates or overwrites a whole file; edit_file changes snippets: put all changes to one file in one call.
-{SHELL}- launch_run starts a tracked experiment run (immutable snapshot of the project) on local or kaggle; run_status inspects it.
+{SHELL}- launch_run starts a tracked experiment run on local (in the project folder itself) or kaggle (from a copy of it); run_status inspects it.
 - wait_for_run parks this chat on a live run: Labmoss starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
 - search_papers searches arXiv and OpenAlex (all fields and publishers); get_paper takes a DOI, arXiv id, paper link or exact title,
@@ -450,7 +450,7 @@ NOTHING_NEW and nothing else.
 fn model_of(st: &SharedState, chat: &db::Chat) -> Result<(llm::Provider, String), String> {
     let own = chat.provider_id.as_deref().filter(|s| !s.is_empty()).and_then(|id| llm::get_provider(st, id).ok());
     let provider = own.or_else(|| llm::default_provider(st)).ok_or("No LLM provider configured. Add one in Settings → LLM providers.")?;
-    let model = chat.model.clone().filter(|m| !m.trim().is_empty()).or_else(|| provider.default_model.clone()).filter(|m| !m.trim().is_empty());
+    let model = chat.model.clone().filter(|m| !m.trim().is_empty()).or_else(|| crate::model_check::default_of(st, &provider)).filter(|m| !m.trim().is_empty());
     match model {
         Some(m) => Ok((provider, m)),
         None => Err(format!(
@@ -584,6 +584,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         chat_id: ctx.chat.id.clone(),
         start_mode,
         start_ar: ctx.chat.autoresearch,
+        denied: Default::default(),
     };
     let mut tools_enabled = true;
     let chat_id = ctx.chat.id.clone();
@@ -618,6 +619,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         if parked.is_none() && !closing {
             for (id, text) in chats::heard(&st, &chat_id) {
                 hear(&mut ctx.sink, &mut messages, &st, &ctx.project, &tools, id, text, crate::vision::sees(&provider.base_url, &model)).await;
+                // They may have changed their mind about a step they denied: it can be asked again.
+                gate.denied.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 reminded = 0;
             }
         }
@@ -1016,7 +1019,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                                     if cancel.is_cancelled() {
                                         return Ok(stopped(&mut ctx));
                                     }
-                                    let text = if answer == chats::Answer::Nobody { NOBODY } else { "User denied this action" };
+                                    let text = if answer == chats::Answer::Nobody { NOBODY } else { DENIED };
                                     push_tool_result(&mut messages, &call.id, &call.name, text);
                                     continue;
                                 }
@@ -1525,6 +1528,41 @@ async fn edited_since_local_launch(st: &SharedState, project: &Project, current:
     EDITED_SINCE_LOCAL_LAUNCH.lock().map(|mut m| m.entry(project.id.clone()).or_insert(Edited { edited: v, ..Default::default() }).edited).unwrap_or(true)
 }
 
+const DENIED: &str = "User denied this action. Do not do it in another way and do not ask for it again in this turn. Go on with what does not need it, \
+and say in your answer that it was denied and what is not done because of it.";
+
+/// What a call changes, so a denied step stays denied for the rest of the turn however it is written.
+fn denial_key(tools: &Tools, project: &Project, name: &str, args: &Value) -> String {
+    let command = || {
+        let c = arg_str(args, "command").filter(|c| !c.trim().is_empty()).unwrap_or(&project.run_command);
+        c.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    };
+    match name {
+        "write_file" | "edit_file" => {
+            let p = arg_str(args, "path").unwrap_or("");
+            format!("file:{}", tools.resolve(p).map(|p| p.display().to_string()).unwrap_or_else(|_| p.to_string()).replace('\\', "/").to_lowercase())
+        }
+        "run_shell" => format!("command:{}", command()),
+        // The same command on another machine is another question.
+        "launch_run" => format!("launch:{}:{}", effective_backend(args, project), command()),
+        "restore_code" | "setup_python_env" => name.to_string(),
+        _ => format!("{name}:{args}"),
+    }
+}
+
+/// The project's run command typed into the shell: it would run without a log, metrics or a snapshot.
+fn untracked_run(command: &str, project: &Project) -> Option<String> {
+    let script = crate::resume::script(&project.run_command)?;
+    let words: Vec<String> = command.split_whitespace().map(|w| w.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/").to_lowercase()).collect();
+    let at = words.iter().position(|w| w.trim_start_matches("./") == script)?;
+    let before = words[..at].iter().rev().find(|w| !matches!(w.as_str(), "-u" | "-o" | "-oo" | "-b"))?;
+    let runs = ["python", "py", "torchrun", "accelerate", "launch", "deepspeed"].contains(&before.rsplit('/').next().unwrap_or("").trim_end_matches(".exe").trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'));
+    let asks = words[at + 1..].iter().any(|w| matches!(w.as_str(), "-h" | "--help" | "--version"));
+    (runs && !asks).then(|| {
+        format!("Not run: {script} is this project's run command, and in the shell it would leave no log or metrics. Start it with launch_run; for a quick test, launch it with few steps.")
+    })
+}
+
 /// Who is asking, for [`guarded`]: the chat a tool call belongs to and the mode it started in.
 pub(crate) struct Gate {
     app: AppHandle,
@@ -1533,9 +1571,25 @@ pub(crate) struct Gate {
     chat_id: String,
     start_mode: Perm,
     start_ar: bool,
+    /// What the user said no to in this turn (see [`denial_key`]).
+    denied: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Gate {
+    fn refuse(&self, key: String) {
+        self.denied.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    }
+
+    fn was_refused(&self, key: &str) -> bool {
+        self.denied.lock().unwrap_or_else(|e| e.into_inner()).contains(key)
+    }
+
+    /// A shell command that names a file the user kept from being changed.
+    fn touches_refused(&self, command: &str) -> bool {
+        let c = command.to_lowercase();
+        self.denied.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| k.strip_prefix("file:").and_then(|p| p.rsplit('/').next()).is_some_and(|f| !f.is_empty() && c.contains(f)))
+    }
+
     /// The chat's mode now: switching Manual / Auto / YOLO in the composer mid-turn applies to the next
     /// call. An approval that is already waiting keeps waiting: switching to YOLO does not resolve it.
     fn mode(&self) -> (Perm, bool) {
@@ -1591,10 +1645,21 @@ pub(crate) async fn guarded_with(
     let (mode, ar_now) = g.mode();
     let changes = project_changes(&g.project.id);
     let path_inside = matches!(name, "write_file" | "edit_file") && arg_str(args, "path").is_some_and(|p| tools.resolve(p).is_ok());
+    let key = denial_key(tools, &g.project, name, args);
+    if g.was_refused(&key) {
+        let msg = "The user already denied this in this turn. Do not try it again, in any form: go on without it and say in your answer that it was denied.";
+        sink.tool_update(id, "error", Some(msg));
+        return Some(format!("Error: {msg}"));
+    }
     let violation = (mode == Perm::Plan)
         .then(|| plan_violation(name, args))
         .flatten()
         .or_else(|| env_violation(name, args, &g.project))
+        .or_else(|| (name == "run_shell").then(|| untracked_run(arg_str(args, "command").unwrap_or(""), &g.project)).flatten())
+        .or_else(|| {
+            let c = arg_str(args, "command").filter(|c| !c.trim().is_empty()).unwrap_or(&g.project.run_command);
+            (name == "launch_run").then(|| compute::wrong_place(c, &effective_backend(args, &g.project))).flatten()
+        })
         .or_else(|| (ar_now && name == "launch_run").then(|| autoresearch_violation(&g.st, &g.project, &g.chat_id, args)).flatten());
     let violation = match violation {
         None if name == "launch_run" => relaunch_violation(&g.st, &g.project, &g.chat_id, args, ar_now).await,
@@ -1613,6 +1678,8 @@ pub(crate) async fn guarded_with(
         ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
     }
     ask |= asks_as_admin(crate::elevate::is_admin(), mode, name, || effective_backend(args, &g.project) == "local");
+    // Another way to the file they just said no to is theirs to decide, in every mode.
+    ask |= name == "run_shell" && g.touches_refused(arg_str(args, "command").unwrap_or(""));
     // What the user wrote into the project's memory is theirs to change.
     if matches!(name, "remember" | "forget") && mode != Perm::Yolo {
         let id = arg_str(args, if name == "forget" { "id" } else { "replaces" }).unwrap_or("").trim();
@@ -1639,8 +1706,15 @@ pub(crate) async fn guarded_with(
     if ask {
         match sink.ask(id, cancel, ar_now).await {
             chats::Answer::Yes => {}
-            chats::Answer::No => return (!cancel.is_cancelled()).then(|| "User denied this action".to_string()),
-            chats::Answer::Nobody => return Some(NOBODY.to_string()),
+            chats::Answer::No if cancel.is_cancelled() => return None,
+            chats::Answer::No => {
+                g.refuse(key);
+                return Some(DENIED.to_string());
+            }
+            chats::Answer::Nobody => {
+                g.refuse(key);
+                return Some(NOBODY.to_string());
+            }
         }
     }
 
@@ -1688,7 +1762,13 @@ pub(crate) async fn guarded_with(
     if let (Some(path), Ok(said)) = (&changing, &mut result) {
         if let Some(old) = old {
             let (st, msg, path) = (g.st.clone(), sink.msg.id.clone(), path.clone());
-            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || crate::undo::record(&st.data_dir, &msg, &path, old)).await {
+            let (project, root) = (g.project.id.clone(), PathBuf::from(&g.project.path));
+            let kept = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                // The checkpoint an AutoResearch loop goes back to.
+                crate::code_history::record(&st.data_dir, &project, &root, &path, old.text())?;
+                Ok(crate::undo::record(&st.data_dir, &msg, &path, old)?)
+            });
+            if let Ok(Err(e)) = kept.await {
                 eprintln!("[agent] could not keep the old version for undo: {e}");
             }
         }
@@ -1951,7 +2031,7 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         shell: arg_str(args, "shell").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         datasets: str_list(args, "datasets"),
         resume_from: arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-        resume_ok: None,
+        ..Default::default()
     };
     // Said outright, so the launch cannot pick another default than the one that was approved.
     let backend = effective_backend(args, project);
@@ -1973,8 +2053,8 @@ async fn relaunch_violation(st: &SharedState, project: &Project, chat_id: &str, 
     let fresh = arg_bool(args, "fresh") == Some(true);
     tokio::task::spawn_blocking(move || {
         let command = input.command.as_deref().unwrap_or(&project.run_command);
-        if backend == "local" && !fresh && input.resume_from.is_none() {
-            if let Some(why) = crate::resume::forgotten(&st, &project.id, command) {
+        if !fresh && input.resume_from.is_none() {
+            if let Some(why) = crate::resume::forgotten(&st, &project.id, command, &backend) {
                 return Some(why);
             }
         }
@@ -2403,7 +2483,7 @@ fn stored_tool_result(status: &str, output: Option<&str>) -> String {
     match status {
         "done" => cap_output(out.unwrap_or("(no output)")),
         "error" => cap_output(&format!("Error: {}", out.unwrap_or("(no details)"))),
-        "denied" => "User denied this action".into(),
+        "denied" => out.filter(|o| o.starts_with("Not run")).unwrap_or("User denied this action. It was not done.").to_string(),
         _ => "(no result: the turn ended before this tool finished)".into(),
     }
 }
@@ -2904,7 +2984,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "gpu": {"type": "boolean", "description": "Kaggle: request a GPU (default: the project setting; uses the user's weekly quota). This PC: GPU runs go one at a time and later ones wait; false hides the GPU and starts at once (default true)."},
               "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "This PC only: force a shell (default: picked from the command's syntax)"},
               "datasets": {"type": "array", "items": {"type": "string"}, "description": "Datasets the run uses: kaggle:owner/name, competition:name or hf:owner/name. On Kaggle they are attached under /kaggle/input."},
-              "resume_from": {"type": "string", "description": "Run id of a stopped run on this PC: continue from its last checkpoint and step instead of from 0. The script gets LF_RESUME_FROM and LF_START_STEP."},
+              "resume_from": {"type": "string", "description": "Run id of a stopped run (on this PC or on Kaggle, same backend): continue from its last checkpoint and step instead of from 0. The script gets LF_RESUME_FROM and LF_START_STEP."},
               "fresh": {"type": "boolean", "description": "Train from step 0 although a stopped run of the same script left a checkpoint"},
               "changed": {"type": "string", "description": "Only after a failed run with the same command and code: what you fixed outside the code, e.g. installed einops"},
               "accelerator": {"type": "string", "enum": ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"], "description": "Kaggle GPU type; giving one turns the GPU on unless gpu is false (default: the project setting, else NvidiaTeslaT4 = 2x T4)"}
@@ -2967,7 +3047,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "baseline": {"type": "number"},
               "max_runs": {"type": "integer", "description": "Only when the user names a run limit: AutoResearch runs allowed per chat (can only be lowered)"}
           }, "required": ["metric", "direction"]})),
-        f("record_experiment", "Archive a finished run as an experiment in the project's research memory. Labmoss reads the goal metric from the run and decides keep / discard / crash against the best result.",
+        f("record_experiment", "Archive a finished run as an experiment in the project's research memory. Labmoss reads the goal metric from the run's ::lf:: lines (the last value counts) and decides keep / discard / crash against the best result.",
           json!({"type": "object", "properties": {
               "run_id": {"type": "string"},
               "hypothesis": {"type": "string", "description": "The idea tested, one sentence"},
@@ -2976,8 +3056,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "expected": {"type": "number", "description": "The metric you expected before the run"},
               "lesson": {"type": "string", "description": "Optional: what this result teaches, in one sentence"},
               "status": {"type": "string", "enum": ["baseline"], "description": "Only for the unchanged baseline run"},
-              "parent_id": {"type": "string", "description": "Experiment this builds on (default: the best)"},
-              "metric": {"type": "number", "description": "Only if the run did not print the goal metric under its key"}
+              "parent_id": {"type": "string", "description": "Experiment this builds on (default: the best)"}
           }, "required": ["run_id", "hypothesis"]})),
         f("research_state", "Show the project's research memory: goal, every experiment with its metric and status, the best one, the suggested parent and the lessons.",
           json!({"type": "object", "properties": {}})),
@@ -2989,7 +3068,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
           }, "required": ["text", "kind"]})),
         f("forget", "Delete a note from the project's memory because it is wrong or no longer true.",
           json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]})),
-        f("restore_code", "Restore the project's files from a run's code snapshot (e.g. the best run, after a discarded experiment).",
+        f("restore_code", "Go back to the code a run used (e.g. the best run, after a discarded experiment): undoes your later file changes. Files the user changed stay.",
           json!({"type": "object", "properties": {"run_id": {"type": "string"}}, "required": ["run_id"]})),
         f("run_status", "Show the status, metrics, problems and log tail of a run. With detail true: also its curves, hardware use and the other runs, for analyzing it. Without run_id, lists the 5 latest runs of this project. Throttled to once per 45 s per run: use wait_for_run instead of polling.",
           json!({"type": "object", "properties": {"run_id": {"type": "string"}, "detail": {"type": "boolean"}}})),
@@ -3663,6 +3742,12 @@ impl Tools {
             compute::append_log(&self.app, &self.st, id, &format!("\n[labmoss] stop requested by the agent: {reason}\n"));
         }
         let run = compute::cancel_run(self.app.clone(), self.st.clone(), id).await.map_err(|e| format!("{e:#}"))?;
+        if !run.is_terminal() {
+            return Ok(format!(
+                "Run {id} is stopping on Kaggle and keeps the files it saved, checkpoints too. That takes a minute or two: call wait_for_run with it before you \
+                 resume it. Calling stop_run again ends it at once and loses its files."
+            ));
+        }
         Ok(format!("Stopped run {id}.\n{}", compute::describe(&self.st, &run)))
     }
 
@@ -4307,7 +4392,7 @@ mod tests {
     #[test]
     fn auto_local_launch_asks_after_agent_edits() {
         let p = proj("local", false);
-        let tool = |name: &str, input: &str, status: &str| Part::Tool { id: "x".into(), name: name.into(), input: input.into(), output: None, status: status.into(), started_at: None, ended_at: None };
+        let tool = |name: &str, input: &str, status: &str| Part::Tool { id: "x".into(), name: name.into(), input: input.into(), output: None, status: status.into(), started_at: None, ended_at: None, waited_ms: None };
         let edit = tool("edit_file", r#"{"path":"train.py"}"#, "done");
         let launch_local = tool("launch_run", r#"{"backend":"local"}"#, "done");
         let launch_kaggle = tool("launch_run", r#"{"backend":"kaggle"}"#, "done");
@@ -4365,7 +4450,7 @@ mod tests {
         Part::Text { text: t.into() }
     }
     fn tool(id: &str, name: &str, input: &str, output: &str, status: &str) -> Part {
-        Part::Tool { id: id.into(), name: name.into(), input: input.into(), output: Some(output.into()), status: status.into(), started_at: None, ended_at: None }
+        Part::Tool { id: id.into(), name: name.into(), input: input.into(), output: Some(output.into()), status: status.into(), started_at: None, ended_at: None, waited_ms: None }
     }
     const BIG: usize = 1_000_000;
 
@@ -4538,7 +4623,7 @@ mod tests {
             id: id.into(), chat_id: "c".into(), role: role.into(), parts, created_at: 0, hidden: false,
         };
         let read = |id: &str, path: &str| Part::Tool {
-            id: id.into(), name: "read_file".into(), input: format!("{{\"path\":\"{path}\"}}"), output: Some("x".repeat(7000)), status: "done".into(), started_at: None, ended_at: None,
+            id: id.into(), name: "read_file".into(), input: format!("{{\"path\":\"{path}\"}}"), output: Some("x".repeat(7000)), status: "done".into(), started_at: None, ended_at: None, waited_ms: None,
         };
         let text = |t: &str| Part::Text { text: t.into() };
         let mut h = Vec::new();
@@ -5141,5 +5226,26 @@ mod tests {
         for p in ["a/.gitignore", "a/.gitattributes", "a/.github/workflows/x.yml", "a/git/x.py"] {
             assert!(not_git(Path::new(p)).is_ok(), "{p}");
         }
+    }
+}
+
+#[cfg(test)]
+mod launch_rule_tests {
+    use super::*;
+
+    fn project(command: &str) -> Project {
+        Project { id: "p".into(), name: "p".into(), path: "C:/x".into(), run_command: command.into(), default_backend: "local".into(), settings: Default::default(), created_at: 0 }
+    }
+
+    #[test]
+    fn the_run_command_belongs_in_a_run() {
+        let p = project("python train.py --epochs 10");
+        for c in ["python train.py", "cd sub && python3.11 -u .\\train.py --lr 1", "C:\\venv\\python.exe train.py"] {
+            assert!(untracked_run(c, &p).is_some(), "{c}");
+        }
+        for c in ["python train.py --help", "python -m py_compile train.py", "type train.py", "python eval.py", "git diff train.py"] {
+            assert!(untracked_run(c, &p).is_none(), "{c}");
+        }
+        assert!(untracked_run("python train.py", &project("")).is_none());
     }
 }

@@ -1,6 +1,6 @@
 // Runs: a filterable list of the project's runs, and a detail pane with a status stepper,
 // metrics, the resources the run actually used (CPU or GPU, never both) and a live log.
-import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
+import { filesMissing, isStopping, kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -43,7 +43,7 @@ const isLive = (s: RunState) => !isTerminalRun(s);
 /** Tone per run state; the words come from RUN_STATUS_TEXT so every screen says the same thing. */
 const TONE: Record<RunState, StatusTone> = {
   submitting: "live", waiting_user: "warn", queued: "live", running: "live",
-  succeeded: "good", failed: "bad", lost: "bad", cancelled: "neutral",
+  succeeded: "good", diverged: "bad", failed: "bad", lost: "bad", cancelled: "neutral",
 };
 const statusOf = (s: RunState): { tone: StatusTone; label: string } => ({
   tone: TONE[s] ?? "neutral",
@@ -76,7 +76,7 @@ function keyMetrics(m: Record<string, number> | null | undefined, n = 3) {
 
 type Filter = "all" | "live" | "finished" | "failed";
 const FILTER_OF = (s: RunState): Exclude<Filter, "all"> =>
-  isLive(s) ? "live" : s === "failed" || s === "lost" ? "failed" : "finished";
+  isLive(s) ? "live" : s === "failed" || s === "lost" || s === "diverged" ? "failed" : "finished";
 
 /** Interpunct-separated meta line. */
 function Meta({ items, className }: { items: ReactNode[]; className?: string }) {
@@ -173,8 +173,10 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
   useEffect(() => {
     alive.current = true;
     fetchMore();
-    const un = events.onRunLog(({ runId }) => {
+    const un = events.onRunLog(({ runId, replaced }) => {
       if (runId !== run.id) return;
+      // The full log took the place of the live one: read it from the start.
+      if (replaced) { offset.current = 0; setText(""); setTruncated(false); }
       if (timer.current) return;
       timer.current = setTimeout(() => { timer.current = null; fetchMore(); }, 250);
     });
@@ -215,7 +217,7 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
         actions={
           <>
             {truncated && (
-              <span className="pr-1 text-[11px] text-fg-subtle" title="Showing the last 2 MB. Open the run folder for the full log.">Last 2 MB</span>
+              <span className="pr-1 text-[11px] text-fg-subtle" title="Showing the end of a long log. Open the run folder for all of it.">Last {LOG_CAP / 1024} KB</span>
             )}
             <IconButton label={copied ? "Copied" : "Copy log"} onClick={() => void copyLog()} disabled={!text}>
               {copied ? <Check className="size-4 text-good" /> : <Copy className="size-4" />}
@@ -339,13 +341,35 @@ function Timeline({ run, now }: { run: Run; now: number }) {
       {p?.reason && !terminal && <p className="mt-3 text-xs text-fg-muted">{p.reason}</p>}
       <QueueHelp run={run} className="mt-3" />
       <RunProgressLine p={p} className="mt-3 max-w-md" />
-      {kt && kt.failures > 0 && (
+      {kt && !terminal && kt.checkedAt != null && (
+        <p className="mt-3 flex items-center gap-2 text-xs text-fg-subtle">
+          <span className="tabular">Kaggle was asked {shortDuration(Math.max(0, now - kt.checkedAt))} ago.</span>
+          <CheckNow runId={run.id} checkedAt={kt.checkedAt} />
+        </p>
+      )}
+      {kt && !terminal && kt.failures > 0 && (
         <p className="mt-4 text-xs leading-relaxed text-fg-subtle" title={kt.lastError ?? undefined}>
           {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. Labmoss keeps retrying with backoff.
         </p>
       )}
     </div>
   );
+}
+
+/** Ask Kaggle now instead of at the next check. Busy until an answer came in. */
+function CheckNow({ runId, checkedAt }: { runId: string; checkedAt: number }) {
+  const [asked, setAsked] = useState<number | null>(null);
+  const busy = asked === checkedAt;
+  useEffect(() => {
+    if (!busy) return;
+    const t = window.setTimeout(() => setAsked(null), 30_000);
+    return () => window.clearTimeout(t);
+  }, [busy]);
+  const ask = () => {
+    setAsked(checkedAt);
+    api.checkRun(runId).then((ok) => { if (!ok) setAsked(null); }).catch(() => setAsked(null));
+  };
+  return <Button size="sm" variant="ghost" loading={busy} onClick={ask}>Check now</Button>;
 }
 
 // ---------- detail ----------
@@ -572,10 +596,10 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
     try { await fn(); } catch (e) { setError(errText(e)); } finally { setBusy(null); }
   };
 
-  // A stopped run on this PC that saved a checkpoint can go on from its step.
+  // A stopped run that saved a checkpoint can go on from its step.
   const [checkpoint, setCheckpoint] = useState<RunCheckpoint | null>(null);
   const [askResume, setAskResume] = useState(false);
-  const canResume = !live && run.backend === "local" && run.status !== "succeeded";
+  const canResume = !live && run.backend !== "colab" && run.status !== "succeeded";
   useEffect(() => {
     let alive = true;
     setCheckpoint(null);
@@ -584,7 +608,7 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
   }, [run.id, canResume]);
   const resume = () => act("resume", async () => {
     const next = await api.launchRun({
-      projectId: run.projectId, backend: "local", command: run.command, gpu: run.gpu,
+      projectId: run.projectId, backend: run.backend, command: run.command, gpu: run.gpu, accelerator: typeof run.handle?.accelerator === "string" ? run.handle.accelerator : undefined,
       chatId: run.chatId ?? undefined, note: title || undefined, resumeFrom: run.id,
       resumeOk: checkpoint && !checkpoint.own ? checkpoint.path : undefined,
     });
@@ -645,8 +669,13 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
               </Tooltip>
               {live && (
                 <Button size="sm" variant="danger" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
-                  {busy !== "cancel" && <Square className="size-3.5 fill-current" />} Stop run
+                  {busy !== "cancel" && <Square className="size-3.5 fill-current" />} {isStopping(run) ? "End now, without its files" : "Stop run"}
                 </Button>
+              )}
+              {filesMissing(run) && (
+                <Tooltip content="Its files are still on Kaggle. Download them again." side="bottom" align="end">
+                  <Button size="sm" loading={busy === "fetch"} disabled={!!busy} onClick={() => act("fetch", async () => { await api.checkRun(run.id); })}>Get results</Button>
+                </Tooltip>
               )}
               {checkpoint?.step != null && (
                 <Tooltip content={`Trains only the steps that are left. Checkpoint: ${checkpoint.path}`} side="bottom" align="end">
@@ -728,7 +757,7 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
             </div>
           </div>
 
-          {(run.status === "failed" || run.status === "lost") && (
+          {(run.status === "failed" || run.status === "lost" || run.status === "diverged") && (
             <section aria-label="Why it failed" className="rounded-lg bg-surface px-4 py-3 shadow-sheet empty:hidden">
               <FailureDetails runId={run.id} />
             </section>

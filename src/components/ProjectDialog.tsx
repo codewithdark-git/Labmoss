@@ -4,7 +4,7 @@ import { useState, type FormEvent } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen } from "lucide-react";
 import { api, errText, type Backend, type Project } from "../lib/api";
-import { Button, Collapse, ErrorNote, Field, Input, Toggle } from "./ui";
+import { Button, Collapse, ErrorNote, Field, Input, Notice, Toggle } from "./ui";
 import { BACKENDS, BACKENDS_LABEL, ChoiceCard, ChoiceGroup, Modal } from "./dialog";
 
 // Modal, ChoiceGroup, ChoiceCard and the BACKENDS copy live in dialog.tsx; re-exported for old imports.
@@ -40,7 +40,8 @@ export default function ProjectDialog({
     }
   };
 
-  const submit = async (e?: FormEvent) => {
+  const [missing, setMissing] = useState<string | null>(null);
+  const submit = async (e?: FormEvent, createFolder = false) => {
     e?.preventDefault();
     // Enter in a field and a click on Create can both land here; create the project once.
     if (saving) return;
@@ -49,15 +50,18 @@ export default function ProjectDialog({
     if (!p) return setError("Choose the project folder (Browse) or type its full path, for example C:\\research\\my-model.");
     setSaving(true);
     setError(null);
+    setMissing(null);
     try {
       const saved = await api.saveProject({
-        name: n, path: p, runCommand: runCommand.trim(), defaultBackend: backend,
+        name: n, path: p, runCommand: runCommand.trim(), defaultBackend: backend, createFolder,
         // Omitting settings uses the defaults; send them only when the GPU switch is on.
         settings: kaggleGpu ? { kaggleGpu, instructions: "" } : undefined,
       });
       onSaved(saved);
     } catch (err) {
-      setError(errText(err));
+      const why = errText(err);
+      if (why.startsWith("This folder does not exist")) setMissing(p);
+      else setError(why);
     } finally {
       setSaving(false);
     }
@@ -75,7 +79,7 @@ export default function ProjectDialog({
       }
     >
       <form onSubmit={submit} className="space-y-5">
-        <Field label="Folder" hint="The agent works in this folder. Each run starts from a copy, so your files stay as they are.">
+        <Field label="Folder" hint="The agent works in this folder, and so do runs on this PC: what your script writes ends up here. Kaggle runs get a copy.">
           <div className="flex gap-2">
             <Input value={path} onChange={(e) => setPath(e.target.value)} placeholder="C:\research\my-model" className="min-w-0 flex-1 font-mono text-xs" spellCheck={false} autoFocus title={path || undefined} />
             <Button type="button" onClick={browse} className="shrink-0"><FolderOpen className="size-3.5" aria-hidden /> Browse</Button>
@@ -105,6 +109,15 @@ export default function ProjectDialog({
             </label>
           </Collapse>
         </div>
+        {missing === path.trim() && missing && (
+          <Notice
+            tone="warn"
+            role="alert"
+            action={<Button size="sm" type="button" disabled={saving} onClick={() => void submit(undefined, true)}>Create it</Button>}
+          >
+            This folder does not exist. Check the path, or create it as a new empty folder.
+          </Notice>
+        )}
         <ErrorNote error={error} />
         {/* Enter in any field submits. */}
         <button type="submit" className="hidden" aria-hidden tabIndex={-1} disabled={saving} />

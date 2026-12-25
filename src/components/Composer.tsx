@@ -81,19 +81,18 @@ const STATE_LABEL: Partial<Record<ChatState, string>> = {
 /**
  * States the transcript cannot show, as one quiet line above the box. Thinking and working are shown
  * once, in the transcript (the running step or the trailing dots), so they are not repeated here.
- * An error shows only with the backend's message; the turn error itself renders inline.
  */
 function StatusLine({ status }: { status?: ChatStatus }) {
   const state = status?.state;
   const msg = status?.message?.trim() ?? "";
-  const label = state === "error" ? msg : state ? STATE_LABEL[state] : undefined;
+  // The transcript has the error and what to do about it.
+  if (state === "error") return null;
+  const label = state ? STATE_LABEL[state] : undefined;
   if (!state || !label) return null;
   const title = msg && msg !== label ? `${label}: ${msg}` : label;
   return (
     <span role="status" className="inline-flex min-w-0 animate-lf-fade">
-      {state === "error"
-        ? <Status tone="bad" detail={msg} title={msg}>Error</Status>
-        : <Status tone={state === "waiting_approval" ? "warn" : "neutral"} title={title}>{label}</Status>}
+      <Status tone={state === "waiting_approval" ? "warn" : "neutral"} title={title}>{label}</Status>
     </span>
   );
 }

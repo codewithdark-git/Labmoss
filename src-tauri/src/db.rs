@@ -91,6 +91,9 @@ const COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE lessons ADD COLUMN updated_at INTEGER",
     "ALTER TABLE experiments ADD COLUMN area TEXT DEFAULT ''",
     "ALTER TABLE experiments ADD COLUMN expected REAL",
+    "ALTER TABLE experiments ADD COLUMN best REAL",
+    "ALTER TABLE experiments ADD COLUMN last REAL",
+    "ALTER TABLE experiments ADD COLUMN doubt TEXT",
 ];
 
 /// Data migrations, idempotent, run at every start after the column migrations.
@@ -373,6 +376,9 @@ pub enum Part {
         started_at: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended_at: Option<i64>,
+        /// How long it waited for the user's answer (ms): not work time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waited_ms: Option<i64>,
     },
     Error { text: String },
     /// Something the user wrote while the agent was working, where the agent read it.

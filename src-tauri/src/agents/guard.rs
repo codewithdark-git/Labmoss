@@ -32,10 +32,15 @@ fn hash(s: &str) -> [u8; 8] {
     h
 }
 
+/// The step did not happen because the user, or nobody, answered.
+pub fn refused(result: &str) -> bool {
+    result.starts_with("User denied") || result.starts_with("Not run:")
+}
+
 impl LoopGuard {
     /// Note a call and what came back. Returns what to tell the model when it is going in circles.
     pub fn note(&mut self, tool: &str, args: &str, result: &str) -> Option<String> {
-        let failed = result.starts_with("Error");
+        let failed = result.starts_with("Error") || refused(result);
         // Something changed: what was read before may now read differently.
         if !failed && matches!(tool, "write_file" | "edit_file" | "run_shell" | "launch_run" | "restore_code") {
             self.seen.clear();
@@ -98,6 +103,15 @@ mod tests {
             assert!(g.note("read_file", "a", "one").is_none());
             assert!(g.note("edit_file", "a", "Edited").is_none());
         }
+    }
+
+    #[test]
+    fn a_denied_step_is_no_progress() {
+        let mut g = LoopGuard::default();
+        for i in 0..3 {
+            assert!(g.note("edit_file", &format!("{i}"), "User denied this action. Do not").is_none());
+        }
+        assert!(g.note("edit_file", "3", "User denied this action. Do not").is_some());
     }
 
     #[test]

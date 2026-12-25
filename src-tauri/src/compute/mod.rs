@@ -26,7 +26,7 @@ use tauri::{AppHandle, Emitter};
 use crate::db;
 use crate::state::SharedState;
 
-pub const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "lost"];
+pub const TERMINAL: &[&str] = &["succeeded", "diverged", "failed", "cancelled", "lost"];
 
 /// Colab syncs through Google sign-in, which is turned off for now (mirrors
 /// GOOGLE_ENABLED in src/lib/features.ts). The Colab code stays in place.
@@ -46,7 +46,7 @@ pub struct Run {
     /// "local" | "kaggle" | "colab"
     pub backend: String,
     pub command: String,
-    /// submitting | waiting_user | queued | running | succeeded | failed | cancelled | lost
+    /// submitting | waiting_user | queued | running | succeeded | diverged | failed | cancelled | lost
     pub status: String,
     pub exit_code: Option<i64>,
     pub external_url: Option<String>,
@@ -144,7 +144,7 @@ pub fn list_runs(st: &SharedState, project_id: Option<&str>) -> Result<Vec<Run>>
 pub fn list_active_runs(st: &SharedState) -> Result<Vec<Run>> {
     let db = st.db.lock().unwrap();
     let mut stmt = db.prepare(&format!(
-        "SELECT {RUN_COLS} FROM runs WHERE status NOT IN ('succeeded','failed','cancelled','lost') ORDER BY created_at DESC"
+        "SELECT {RUN_COLS} FROM runs WHERE status NOT IN ('succeeded','diverged','failed','cancelled','lost') ORDER BY created_at DESC"
     ))?;
     let v = stmt.query_map([], row_run)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
@@ -168,6 +168,12 @@ pub(crate) fn insert_run(st: &SharedState, r: &Run) -> Result<()> {
 pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) -> Result<Run> {
     let mut r = get_run(st, id)?;
     let was_terminal = r.is_terminal();
+    let mut patch = patch;
+    // It ran to its end, but the loss was not a number any more: nothing to be proud of, or to build on.
+    if !was_terminal && patch.status.as_deref() == Some("succeeded") && crate::health::ended_broken(&log_tail(st, id, 400_000)) {
+        patch.status = Some("diverged".into());
+        patch.note = Some("It ran to the end, but the loss became NaN, so its result cannot be used".into());
+    }
     if let Some(s) = patch.status {
         // An ended run keeps its result: a stop that arrives after the process finished must not turn
         // "succeeded" into "cancelled". Only "lost" (result unknown) may still be settled.
@@ -363,20 +369,47 @@ pub fn parse_metric_line(line: &str) -> Option<(Option<f64>, Vec<(String, f64)>)
     Some((step, out))
 }
 
+/// Puts a full log that was downloaded at the end in the place of what was shown live, so no line and no
+/// metric is there twice. Labmoss's own lines are kept.
+pub fn replace_log(app: &AppHandle, st: &SharedState, run_id: &str, full: &str) {
+    let old = std::fs::read(log_path(st, run_id)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let seen = read_metrics(st, run_id);
+    // The runner on Kaggle prints such lines too, and those are in the full log already.
+    let there: std::collections::HashSet<&str> = full.lines().collect();
+    let mut own: String = old.lines().filter(|l| is_own_line(l) && !there.contains(l)).map(|l| format!("{l}\n")).collect();
+    own.push('\n');
+    if std::fs::write(log_path(st, run_id), own).is_err() {
+        return;
+    }
+    let _ = std::fs::remove_file(run_dir(st, run_id).join("metrics.jsonl"));
+    forget_metrics(run_id);
+    let _ = app.emit("run://log", serde_json::json!({ "runId": run_id, "replaced": true }));
+    append_log(app, st, run_id, full);
+    // The points keep the time they were first seen at.
+    let mut points = read_metrics(st, run_id);
+    keep_times(&mut points, &seen);
+    let text: String = points.iter().map(|p| serde_json::to_string(p).unwrap_or_default() + "\n").collect();
+    if !points.is_empty() && std::fs::write(run_dir(st, run_id).join("metrics.jsonl"), text).is_ok() {
+        forget_metrics(run_id);
+    }
+}
+
+fn keep_times(points: &mut [MetricPoint], seen: &[MetricPoint]) {
+    let id = |p: &MetricPoint| (p.step.to_bits(), p.key.clone(), p.value.to_bits());
+    let mut times: std::collections::HashMap<_, std::collections::VecDeque<i64>> = Default::default();
+    for p in seen {
+        times.entry(id(p)).or_default().push_back(p.t);
+    }
+    for p in points {
+        if let Some(t) = times.get_mut(&id(p)).and_then(|q| q.pop_front()) {
+            p.t = t;
+        }
+    }
+}
+
 /// Append raw text to the run log, ingesting any metric lines. Use for local
 /// streaming and for remote logs fetched incrementally (pass only new bytes).
 pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
-    append_log_with(app, st, run_id, text, true)
-}
-
-/// Adds a log that may repeat lines already seen live (a full log downloaded at the end): its
-/// metric lines count only when the run has no metrics yet, so no point is stored twice.
-pub fn append_log_again(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
-    let fresh = std::fs::metadata(run_dir(st, run_id).join("metrics.jsonl")).map(|m| m.len() == 0).unwrap_or(true);
-    append_log_with(app, st, run_id, text, fresh)
-}
-
-fn append_log_with(app: &AppHandle, st: &SharedState, run_id: &str, text: &str, metrics: bool) {
     if text.is_empty() {
         return;
     }
@@ -386,7 +419,7 @@ fn append_log_with(app: &AppHandle, st: &SharedState, run_id: &str, text: &str, 
         let _ = f.write_all(text.as_bytes());
     }
     let mut points = Vec::new();
-    for line in text.lines().filter(|_| metrics) {
+    for line in text.lines() {
         if let Some((step, kv)) = parse_metric_line(line) {
             let s = step.unwrap_or(f64::NAN);
             for (k, v) in kv {
@@ -394,7 +427,7 @@ fn append_log_with(app: &AppHandle, st: &SharedState, run_id: &str, text: &str, 
             }
         }
     }
-    let broken = metrics && crate::health::broken_line(text).is_some();
+    let broken = crate::health::broken_line(text).is_some();
     if points.is_empty() {
         if broken {
             crate::health::watch(app, st, run_id, true);
@@ -507,8 +540,8 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
 const MAX_FILE: u64 = 50 * 1024 * 1024;
 const MAX_TOTAL: u64 = 400 * 1024 * 1024;
 
-/// The code snapshot a run started from: `snapshot.zip` in the run folder (local and Colab runs),
-/// or the one packed for Kaggle under `kaggle/`. None for runs launched before snapshots were kept.
+/// The code sent to Kaggle for a run (`kaggle/snapshot.zip`, kept while it is needed to move the run), or the
+/// copy that AutoResearch runs on this PC made before 0.6.1.
 pub fn snapshot_path(st: &SharedState, id: &str) -> Option<PathBuf> {
     let dir = run_dir(st, id);
     [dir.join("snapshot.zip"), dir.join("kaggle").join("snapshot.zip")].into_iter().find(|p| p.is_file())
@@ -564,11 +597,6 @@ pub fn make_snapshot_noting(project_dir: &Path, dest: &Path) -> Result<(usize, u
     Ok((n, total, left_out))
 }
 
-/// Files a code snapshot keeps (by extension); data, checkpoints and media stay out.
-const CODE_EXT: &[&str] = &[
-    "py", "pyi", "ipynb", "yaml", "yml", "json", "toml", "cfg", "ini", "txt", "md", "rst", "sh", "bat", "ps1", "cmd",
-    "c", "cc", "cpp", "h", "hpp", "cu", "cuh", "rs", "js", "ts", "r", "jl", "sql", "lock", "env.example",
-];
 /// Folders that hold data or outputs, never code.
 pub(crate) const DATA_DIRS: &[&str] = &[
     "data", "datasets", "dataset", "runs", "outputs", "output", "checkpoints", "ckpt", "logs", "lightning_logs",
@@ -585,57 +613,6 @@ pub(crate) fn is_data_or_skipped_dir(e: &walkdir::DirEntry) -> bool {
 pub(crate) const CODE_MAX_FILE: u64 = 2 * 1024 * 1024;
 pub(crate) const CODE_MAX_TOTAL: u64 = 50 * 1024 * 1024;
 pub(crate) const CODE_MAX_ENTRIES: usize = 50_000;
-const CODE_MAX_TIME: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// Zip the project's code (not its data) into `dest`, for a local run's record. Never refuses a
-/// big project: it keeps what fits the limits. Returns (files, bytes, what was left out).
-pub fn make_code_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64, Option<String>)> {
-    use zip::write::SimpleFileOptions;
-    if !project_dir.is_dir() {
-        bail!("project folder {} does not exist", project_dir.display());
-    }
-    if let Some(p) = dest.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    let started = std::time::Instant::now();
-    let mut zw = zip::ZipWriter::new(std::fs::File::create(dest)?);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    let (mut n, mut total, mut seen) = (0usize, 0u64, 0usize);
-    let mut left_out = None;
-    let walker = walkdir::WalkDir::new(project_dir).into_iter().filter_entry(|e| !is_data_or_skipped_dir(e));
-    for entry in walker.flatten() {
-        seen += 1;
-        if seen > CODE_MAX_ENTRIES || started.elapsed() > CODE_MAX_TIME {
-            left_out = Some("the project has too many files to look through quickly; part of the code is not in the snapshot".to_string());
-            break;
-        }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        let keep = CODE_EXT.contains(&ext) || matches!(name.as_str(), "dockerfile" | "makefile" | "requirements.txt" | "license");
-        if !keep {
-            continue;
-        }
-        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        if len > CODE_MAX_FILE {
-            continue;
-        }
-        if total + len > CODE_MAX_TOTAL {
-            left_out = Some(format!("the code is over {} MB; the rest is not in the snapshot", CODE_MAX_TOTAL / 1024 / 1024));
-            break;
-        }
-        let rel = entry.path().strip_prefix(project_dir)?.to_string_lossy().replace('\\', "/");
-        let Ok(mut f) = std::fs::File::open(entry.path()) else { continue };
-        zw.start_file(rel, opts)?;
-        std::io::copy(&mut f, &mut zw)?;
-        total += len;
-        n += 1;
-    }
-    zw.finish()?;
-    Ok((n, total, left_out))
-}
 
 /// The shared remote runner (Kaggle, Colab). See assets/lf_runner.py.
 pub const RUNNER_PY: &str = include_str!("../../assets/lf_runner.py");
@@ -667,6 +644,27 @@ pub struct LaunchInput {
     /// The checkpoint the user confirmed, when it lies outside the run's own output folder.
     #[serde(default)]
     pub resume_ok: Option<String>,
+    /// Return as soon as the run is listed; packing and sending go on by themselves (the New run dialog).
+    #[serde(skip)]
+    pub background: bool,
+    /// The run this one replaces: it uses the code that one started from, not the folder as it is now.
+    #[serde(skip)]
+    pub moved_from: Option<String>,
+}
+
+/// A path of this PC in a command (`C:\\data`, `\\\\server\\share`), which a Kaggle machine does not have.
+pub fn pc_path(command: &str) -> Option<String> {
+    static PC: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?:^|[\s"'=,(\[])((?:[A-Za-z]:[\\/]|\\\\\w)[^\s"']*)"#).unwrap());
+    PC.captures(command).map(|c| c[1].to_string())
+}
+
+/// Why a command cannot run on this backend as it is written.
+pub fn wrong_place(command: &str, backend: &str) -> Option<String> {
+    let p = pc_path(command).filter(|_| backend == "kaggle")?;
+    Some(format!(
+        "The command uses {p}, a path on this PC that Kaggle does not have. Use a path relative to the project folder, and attach data as a dataset (it is then under /kaggle/input)."
+    ))
 }
 
 /// Kaggle accelerator ids Labmoss offers (mirrors KAGGLE_ACCELERATORS in src/lib/api.ts).
@@ -743,6 +741,9 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     if command.trim().is_empty() {
         bail!("no run command: set one on the project or pass a command");
     }
+    if let Some(why) = wrong_place(&command, &backend) {
+        bail!(why);
+    }
     let gpu = effective_gpu(&input, &project, &backend);
     let accelerator = effective_accelerator(&LaunchInput { backend: Some(backend.clone()), ..input.clone() }, &project)
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -756,7 +757,13 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     if let Some(l) = input.note.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
         handle["label"] = serde_json::Value::String(l.to_string());
     }
-    let data = crate::datasets::normalize(&input.datasets)?;
+    // A continued run needs the data the first part had.
+    let mut data = crate::datasets::normalize(&input.datasets)?;
+    if data.is_empty() {
+        if let Some(from) = input.resume_from.as_deref().and_then(|id| get_run(&st, id.trim()).ok()) {
+            data = from.handle.get("datasets").and_then(|d| serde_json::from_value(d.clone()).ok()).unwrap_or_default();
+        }
+    }
     if !data.is_empty() {
         handle["datasets"] = serde_json::json!(data);
     }
@@ -765,10 +772,29 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
         let (s, p, b, c) = (st.clone(), project.clone(), backend.clone(), command.clone());
         handle["resume"] = tokio::task::spawn_blocking(move || crate::resume::prepare(&s, &p, from.trim(), &b, &c, ok.as_deref())).await??;
     }
+    if let Some(old) = &input.moved_from {
+        handle["movedFrom"] = serde_json::json!(old);
+    }
     // What the code looked like, so a failed launch is not repeated unchanged (see failure.rs).
     let dir = PathBuf::from(&project.path);
-    if let Ok(h) = tokio::task::spawn_blocking(move || crate::failure::code_hash(&dir)).await {
-        handle["code"] = serde_json::json!(h);
+    let before = input.moved_from.as_deref().and_then(|id| get_run(&st, id).ok()).filter(|r| r.handle.get("code").is_some());
+    if let Some(r) = before {
+        for k in ["code", "settings", "checkpoint"] {
+            if let Some(v) = r.handle.get(k) {
+                handle[k] = v.clone();
+            }
+        }
+    } else {
+        let (data, id, c) = (st.data_dir.clone(), project.id.clone(), command.clone());
+        let marks = tokio::task::spawn_blocking(move || {
+            // The place in the list of the agent's changes: what "the code of this run" means later.
+            (crate::code_history::now(&data, &id), crate::failure::code_hash(&dir), crate::code_history::settings_mark(&dir, &c))
+        });
+        if let Ok((at, code, settings)) = marks.await {
+            handle["checkpoint"] = serde_json::json!(at);
+            handle["code"] = serde_json::json!(code);
+            handle["settings"] = serde_json::json!(settings);
+        }
     }
     if backend == "local" {
         let plan = crate::shell::plan(&command, input.shell.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
@@ -793,6 +819,20 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     };
     insert_run(&st, &run)?;
     let _ = app.emit("run://update", &run);
+    if input.background {
+        let r = run.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = start(app, st, r, project).await {
+                eprintln!("[runs] launch: {e:#}");
+            }
+        });
+        return Ok(run);
+    }
+    start(app, st, run, project).await
+}
+
+/// Hands a listed run to its backend and notes when that fails.
+async fn start(app: AppHandle, st: SharedState, run: Run, project: db::Project) -> Result<Run> {
     // The launch runs on its own task: a caller that goes away (the chat's Stop) must not cut
     // it off halfway. The guard stops the run instead, before anything is sent.
     let guard = StopIfDropped { app: app.clone(), st: st.clone(), id: run.id.clone(), armed: true };
@@ -861,9 +901,15 @@ pub async fn move_run(app: AppHandle, st: SharedState, id: &str, accelerator: Op
         bail!("only Kaggle runs can be moved to another accelerator");
     }
     let accelerator = accelerator.map(|a| validate_accelerator(&a)).transpose().map_err(|e| anyhow::anyhow!(e))?;
-    if cancel_run(app.clone(), st.clone(), id).await?.status == "succeeded" {
+    if !run.is_terminal() {
+        // It starts on the other machine right away, so this one ends at once.
+        kaggle::cancel_now(app.clone(), st.clone(), run.clone()).await?;
+    }
+    if get_run(&st, id)?.status == "succeeded" {
         bail!("this run has already finished");
     }
+    // The user picked another machine, not other code: the files may have been edited since.
+    let moved_from = snapshot_path(&st, id).map(|_| id.to_string());
     let datasets = run.handle.get("datasets").and_then(|d| serde_json::from_value(d.clone()).ok()).unwrap_or_default();
     launch_run(app, st, LaunchInput {
         project_id: run.project_id.clone(),
@@ -873,10 +919,11 @@ pub async fn move_run(app: AppHandle, st: SharedState, id: &str, accelerator: Op
         gpu: Some(accelerator.is_some()),
         accelerator,
         note: run_label(&run),
-        shell: None,
         datasets,
-        resume_from: None,
-        resume_ok: None,
+        moved_from,
+        // Still from the same checkpoint, when it was itself continued from one.
+        resume_from: run.handle.get("resume").and_then(|r| r.get("from")).and_then(|f| f.as_str()).map(str::to_string),
+        ..Default::default()
     })
     .await
 }
@@ -1084,5 +1131,29 @@ mod metric_tests {
         assert_eq!(p.value, 0.99);
         let line = serde_json::to_string(&MetricPoint { step: f64::NAN, key: "k".into(), value: 1.0, t: 0 }).unwrap();
         assert!(serde_json::from_str::<MetricPoint>(&line).unwrap().step.is_nan());
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    #[test]
+    fn a_path_of_this_pc_does_not_go_to_kaggle() {
+        for c in ["python D:\\work\\train.py", "python train.py --data=C:/data", "python t.py --d \"E:\\my data\"", r"python t.py \\nas\share\x"] {
+            assert!(wrong_place(c, "kaggle").is_some(), "{c}");
+            assert!(wrong_place(c, "local").is_none());
+        }
+        for c in ["python train.py --data /kaggle/input/x", "python t.py --url https://x.y/z", "python t.py --tag a:b", "python sub\\t.py"] {
+            assert!(wrong_place(c, "kaggle").is_none(), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_replaced_log_keeps_when_points_were_seen() {
+        let p = |step: f64, value: f64, t| MetricPoint { step, key: "loss".into(), value, t };
+        let mut full = vec![p(1.0, 0.5, 99), p(2.0, 0.4, 99), p(3.0, 0.3, 99)];
+        keep_times(&mut full, &[p(1.0, 0.5, 10), p(3.0, 0.3, 30)]);
+        assert_eq!(full.iter().map(|p| p.t).collect::<Vec<_>>(), [10, 99, 30]);
     }
 }

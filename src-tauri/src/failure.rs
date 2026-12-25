@@ -231,6 +231,17 @@ pub fn diagnose(status: &str, exit: Option<i64>, log: &str) -> Option<Failure> {
             attempt: 1,
         });
     }
+    if status == "diverged" {
+        return Some(Failure {
+            kind: "nan",
+            title: "The loss became NaN".into(),
+            evidence: crate::health::broken_line(log).map(|l| l.chars().take(200).collect()),
+            cause: "The training blew up: the learning rate is too high, gradients are not clipped, or the data has empty or infinite values. The script did not notice and ran on.".into(),
+            next: "Lower the learning rate, clip gradients, check the data for NaN, and stop the script when the loss is not finite. Do not use the checkpoints saved after it broke.".into(),
+            user: "Do not use this run's numbers. Ask the agent to fix the cause and run it again.".into(),
+            attempt: 1,
+        });
+    }
     if status != "failed" {
         return None;
     }

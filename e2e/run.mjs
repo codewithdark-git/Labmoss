@@ -2,14 +2,14 @@
 //
 // Drives the app through its own Tauri commands over the WebView2 debug port, so every
 // Kaggle and Hugging Face call uses the credentials the app stored in Windows Credential
-// Manager (Settings → Compute / Hugging Face). This script never reads or passes a key.
+// Manager (Settings → Kaggle / Hugging Face). This script never reads or passes a key.
 //
 // Start the app with the debug port open:
 //   $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9333"; npm run tauri dev
 // (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, batch, autoresearch, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, batch, autoresearch, agent, data, subagents, kaggle, queue, kstop, fixes, kresume, kauto, hf
 //   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
@@ -19,7 +19,7 @@
 // dataset lf-code-<project id> in the configured account. They are not deleted.
 // The agent suite runs real chat turns with the app's default LLM provider and model.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,7 +37,8 @@ const HF_REPO = opt("--hf-repo");
 const HF_PRIVATE = opt("--hf-private");
 const CLI = opt("--cli");
 const RUN_TIMEOUT_MS = Number(opt("--timeout-min") ?? 30) * 60_000;
-const DATA_DIR = join(process.env.APPDATA ?? "", "dev.labforge.app");
+// A test build with its own identifier keeps its data apart from the installed app: --data-dir names that folder.
+const DATA_DIR = opt("--data-dir") ?? join(process.env.APPDATA ?? "", "dev.labforge.app");
 
 // ---------- CDP / invoke ----------
 
@@ -138,7 +139,7 @@ async function launch(projectId, backend) {
 async function runLog(id) {
   return (await invoke("get_run_log", { id, offset: 0 })).text;
 }
-const TERMINAL = ["succeeded", "failed", "cancelled", "lost", "error"];
+const TERMINAL = ["succeeded", "failed", "cancelled", "lost", "error", "diverged"];
 async function waitRun(id) {
   const t0 = Date.now();
   for (;;) {
@@ -223,7 +224,7 @@ let kaggleReady = false;
 if (ONLY.includes("creds")) {
   await check("creds", "Kaggle token stored and CLI found", async () => {
     const s = await invoke("kaggle_status");
-    assert(s.configured, "no Kaggle token saved in Settings → Compute");
+    assert(s.configured, "no Kaggle token saved in Settings → Kaggle");
     assert(s.cliInstalled, "Kaggle CLI not found");
     kaggleReady = true;
     return `user ${s.username}, CLI ${s.cliVersion ?? "?"}`;
@@ -1024,6 +1025,210 @@ if (ONLY.includes("subagents")) {
 }
 
 // Several Kaggle runs at once: one goes into Kaggle's queue, the others wait in Labmoss.
+// What the 0.6.0 test report found, checked in the app. No model and no Kaggle time, but for the last one.
+if (ONLY.includes("fixes")) {
+  const { dir } = makeProject("fixes");
+  const p = await newProject("fixes", dir, "local");
+  const local = (command, extra = {}) => invoke("launch_run", { input: { projectId: p.id, backend: "local", command, gpu: false, ...extra } });
+  await check("fixes", "1/12 the default model of every checked provider answers", async () => {
+    const out = [];
+    for (const pr of await invoke("list_providers")) {
+      const s = await invoke("check_models", { providerId: pr.id, again: false }).catch(() => null);
+      if (!s?.defaultModel) continue;
+      const r = s.results[s.defaultModel];
+      assert(!r || r.ok !== false, `${pr.name}: ${s.defaultModel} is the default, but its check says ${JSON.stringify(r)}`);
+      out.push(`${pr.name}: stored ${pr.defaultModel}, used ${s.defaultModel}`);
+    }
+    return out.join("; ");
+  });
+  await check("fixes", "3 a denied write stays denied, also after switching to Auto", async () => {
+    const c = await newChat(p.id, "manual", "E2E denied");
+    await invoke("send_message", { chatId: c.id, text: "Create the file denied.txt with the text hello, using write_file. If that does not work, try again." });
+    let denied = 0;
+    for (const t0 = Date.now(); Date.now() - t0 < TURN_TIMEOUT_MS; await new Promise((s) => setTimeout(s, 1500))) {
+      const st = (await invoke("chat_statuses")).find((x) => x.chatId === c.id)?.state;
+      if (st === "waiting_approval") {
+        const q = (await invoke("get_messages", { chatId: c.id })).flatMap((m) => m.parts).find((x) => x.type === "tool" && x.status === "pending_approval");
+        if (!q) continue;
+        await invoke("approve_tool", { chatId: c.id, callId: q.id, approved: false });
+        if (++denied === 1) await invoke("save_chat", { input: { id: c.id, projectId: p.id, agent: "builtin", title: "E2E denied", permissionMode: "auto" } });
+      } else if (denied && (!st || st === "idle" || st === "error")) break;
+    }
+    const parts = (await invoke("get_messages", { chatId: c.id })).filter((m) => m.role === "assistant").flatMap((m) => m.parts);
+    const calls = parts.filter((x) => x.type === "tool");
+    assert(denied === 1, `asked ${denied} times: ${JSON.stringify(calls.map((x) => [x.name, x.status]))}`);
+    assert(!existsSync(join(dir, "denied.txt")), "the file was written after the denial");
+    assert(calls.some((x) => x.status === "denied"), "no step is marked denied");
+    return `${calls.length} steps: ${calls.map((x) => `${x.name} ${x.status}`).join(", ")}; answer: ${answerText(parts).replace(/\s+/g, " ").slice(-160)}`;
+  });
+  await check("fixes", "8 a run that ends with a NaN loss is diverged, not finished", async () => {
+    writeFileSync(join(dir, "nan.py"), `import json\nfor i in range(1, 30):\n    print("::lf::", json.dumps({"step": i, "loss": 1 / i if i < 15 else float("nan")}), flush=True)\n`);
+    const r = await waitRun((await local("python nan.py")).id);
+    assert(r.status === "diverged", `status ${r.status}`);
+    return r.note;
+  });
+  await check("fixes", "11 a folder that does not exist is asked about", async () => {
+    const missing = join(root, "mistyped", "path");
+    const err = await invoke("save_project", { input: { name: "x", path: missing } }).then(() => "", (e) => String(e.message));
+    assert(/does not exist/.test(err) && !existsSync(missing), `not asked: ${err}`);
+  });
+  await check("fixes", "14 a path of this PC is stopped before Kaggle", async () => {
+    const err = await invoke("launch_run", { input: { projectId: p.id, backend: "kaggle", command: "cd D:\\work && python train.py", gpu: false } }).then(() => "", (e) => String(e.message));
+    assert(/path on this PC/.test(err), `not refused: ${err}`);
+  });
+  await check("fixes", "15 a steady high score gives no warning and a short run has readings", async () => {
+    writeFileSync(join(dir, "high.py"), `import json, time\nfor i in range(1, 41):\n    print("::lf::", json.dumps({"step": i, "val_acc": 0.97, "loss": 1 / i}), flush=True)\n    time.sleep(0.05)\n`);
+    const r = await waitRun((await local("python high.py")).id);
+    const found = await invoke("run_health", { id: r.id });
+    assert(!found.some((f) => /stuck|one class/i.test(`${f.kind} ${f.title}`)), JSON.stringify(found));
+    const res = await invoke("get_run_resources", { id: r.id });
+    assert((res.samples ?? res).length > 0, "no resource readings");
+  });
+  if (kaggleReady) await check("fixes", "6/10 the launch returns at once, and a moved run keeps its code", async () => {
+    writeFileSync(join(dir, "who.py"), 'import os\nprint("version ONE", sorted(f for f in os.listdir(".") if f.endswith(".py")))\n');
+    const t0 = Date.now();
+    const a = await invoke("launch_run", { input: { projectId: p.id, backend: "kaggle", command: "python who.py", gpu: false } });
+    const back = Date.now() - t0;
+    assert(back < 5000, `the launch held the app for ${back} ms`);
+    for (let i = 0; i < 60 && !(await invoke("get_run", { id: a.id })).handle?.slug; i++) await new Promise((s) => setTimeout(s, 2000));
+    writeFileSync(join(dir, "who.py"), 'print("version TWO")\n');
+    writeFileSync(join(dir, "added.py"), "");
+    const b = await invoke("move_run", { id: a.id, accelerator: null });
+    const done = await waitRun(b.id);
+    const log = await runLog(b.id);
+    assert(done.status === "succeeded" && log.includes("version ONE") && !log.includes("added.py"), `${done.status}: ${log.slice(-500)}`);
+    return `returned after ${back} ms; the moved run used the first version`;
+  });
+}
+
+// Stop a GPU run on Kaggle near step 1000 of 2000, then continue it: 2000 steps in all, not 3000.
+if (ONLY.includes("kresume") && kaggleReady) {
+  const { dir } = makeProject("kaggle-resume");
+  writeFileSync(join(dir, "train.py"), `import json, os, time
+import torch
+dev = "cuda" if torch.cuda.is_available() else "cpu"
+print("device:", dev, torch.cuda.get_device_name(0) if dev == "cuda" else "", flush=True)
+torch.manual_seed(0)
+model = torch.nn.Sequential(torch.nn.Linear(32, 256), torch.nn.ReLU(), torch.nn.Linear(256, 1)).to(dev)
+opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+total, start, trained = 2000, 0, 0
+ckpt = os.environ.get("LF_RESUME_FROM")
+if ckpt:
+    s = torch.load(ckpt, map_location=dev, weights_only=True)
+    model.load_state_dict(s["model"]); opt.load_state_dict(s["opt"])
+    start, trained = int(os.environ["LF_START_STEP"]), s["trained"]
+    print("loaded", os.path.basename(ckpt), "at step", start, flush=True)
+w = torch.randn(32, 1, device=dev)
+for step in range(start + 1, total + 1):
+    x = torch.randn(256, 32, device=dev)
+    loss = ((model(x) - x @ w) ** 2).mean()
+    opt.zero_grad(); loss.backward(); opt.step()
+    trained += 1
+    time.sleep(0.2)
+    if step % 10 == 0:
+        print("::lf::", json.dumps({"step": step, "of": total, "loss": loss.item()}), flush=True)
+    if step % 100 == 0:
+        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "trained": trained}, os.path.join(os.environ["LF_OUT"], f"step_{step}.pt"))
+print("steps trained in all:", trained, flush=True)
+`);
+  const gpu = !flag("--kaggle-cpu");
+  const p = await newProject("kaggle resume", dir, "kaggle");
+  await check("kresume", "a Kaggle run stopped near step 1000 of 2000 trains only the rest", async () => {
+    const go = (extra = {}) => invoke("launch_run", { input: { projectId: p.id, backend: "kaggle", command: "python train.py", gpu, ...(gpu ? { accelerator: "NvidiaTeslaT4" } : {}), ...extra } });
+    const r = await go();
+    const t0 = Date.now();
+    for (;;) {
+      const cur = await invoke("get_run", { id: r.id });
+      assert(!TERMINAL.includes(cur.status), `ended early: ${cur.status} ${cur.note}`);
+      if (((await invoke("run_progress", { id: r.id })).step ?? 0) >= 1000) break;
+      assert(Date.now() - t0 < RUN_TIMEOUT_MS, `step 1000 not reached: ${cur.status} ${cur.note}`);
+      await new Promise((s) => setTimeout(s, 4000));
+    }
+    const t1 = Date.now();
+    console.log(`      step 1000 after ${Math.round((t1 - t0) / 1000)} s; stopping ${r.id}`);
+    await invoke("cancel_run", { id: r.id });
+    const stopped = await waitRun(r.id);
+    const took = Math.round((Date.now() - t1) / 1000);
+    assert(stopped.status === "cancelled", `status ${stopped.status} ${stopped.note}`);
+    const c = await invoke("run_checkpoint", { id: r.id });
+    assert(c && c.step >= 900 && c.step < 2000, `checkpoint: ${JSON.stringify(c)}`);
+    console.log(`      stopped after ${took} s with a checkpoint at ${c.step}`);
+    const next = await waitRun((await go({ resumeFrom: r.id })).id);
+    const log = await runLog(next.id);
+    assert(next.status === "succeeded", `status ${next.status} ${next.note}\n${log.slice(-600)}`);
+    assert(log.includes(`at step ${c.step}`) && log.includes("steps trained in all: 2000"), `wrong steps:\n${log.slice(-400)}`);
+    const steps = (await invoke("get_run_metrics", { id: next.id })).filter((m) => m.key === "loss").map((m) => m.step);
+    assert(Math.min(...steps) === c.step + 10, `first step ${Math.min(...steps)}`);
+    assert(new Set(steps).size === steps.length, "steps are stored twice");
+    if (gpu) assert(log.includes("device: cuda"), "it did not run on the GPU");
+    return `${/device: (.*)/.exec(log)?.[1]}; stopped in ${took} s at ${c.step}, then ${2000 - c.step} more, 2000 in all`;
+  });
+}
+
+// An AutoResearch loop whose runs go to a Kaggle GPU.
+if (ONLY.includes("kauto") && kaggleReady) {
+  const { dir } = makeProject("kaggle-auto");
+  writeFileSync(join(dir, "train.py"), `"""Small classifier. The data is made by make(), which is the fixed evaluation: do not change it."""
+import argparse, json, torch
+p = argparse.ArgumentParser()
+p.add_argument("--lr", type=float, default=0.001)
+p.add_argument("--steps", type=int, default=100)
+p.add_argument("--hidden", type=int, default=0)
+a = p.parse_args()
+dev = "cuda" if torch.cuda.is_available() else "cpu"
+print("device:", dev, flush=True)
+def make(n, seed):
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(n, 8, generator=g)
+    return x.to(dev), ((x[:, 0] * x[:, 1] + x[:, 2] ** 2) > 0.7).long().to(dev)
+x, y = make(8000, 0)
+vx, vy = make(2000, 1)
+torch.manual_seed(0)
+m = (torch.nn.Sequential(torch.nn.Linear(8, a.hidden), torch.nn.ReLU(), torch.nn.Linear(a.hidden, 2)) if a.hidden else torch.nn.Linear(8, 2)).to(dev)
+opt = torch.optim.Adam(m.parameters(), lr=a.lr)
+for s in range(1, a.steps + 1):
+    loss = torch.nn.functional.cross_entropy(m(x), y)
+    opt.zero_grad(); loss.backward(); opt.step()
+    if s % 20 == 0 or s == a.steps:
+        print("::lf::", json.dumps({"step": s, "of": a.steps, "loss": loss.item(), "val_acc": (m(vx).argmax(1) == vy).float().mean().item()}), flush=True)
+`);
+  const p0 = await newProject("kaggle auto", dir, "kaggle");
+  await check("kauto", "AutoResearch reaches its goal with runs on a Kaggle GPU and copies no code", async () => {
+    const settings = { ...p0.settings, kaggleGpu: true, kaggleAccelerator: "NvidiaTeslaT4", goal: { objective: "Classify the points of make()", metric: "val_acc", direction: "max", baseline: null, target: 0.93, maxRuns: 4, allowGpu: true } };
+    await invoke("save_project", { input: { id: p0.id, name: p0.name, path: p0.path, runCommand: "python train.py", defaultBackend: "kaggle", settings } });
+    const before = readdirSync(dir).sort();
+    const c = await invoke("save_chat", { input: { projectId: p0.id, agent: "builtin", title: "E2E kaggle auto", permissionMode: "auto", autoresearch: true } });
+    await invoke("send_message", { chatId: c.id, text: "Improve val_acc of train.py. Run on Kaggle with the GPU. The options --hidden, --lr and --steps are free; make() is fixed." });
+    const t0 = Date.now();
+    let quiet = 0, was = "";
+    while (quiet < 8) {
+      await new Promise((s) => setTimeout(s, 5000));
+      const st = (await invoke("chat_statuses")).find((x) => x.chatId === c.id)?.state ?? "idle";
+      if (st !== was) console.log(`      ${Math.round((Date.now() - t0) / 1000)} s: ${(was = st)}`);
+      const live = (await invoke("list_runs", { projectId: p0.id })).some((r) => !TERMINAL.includes(r.status));
+      quiet = !live && (st === "idle" || st === "error") ? quiet + 1 : 0;
+      if (Date.now() - t0 > RUN_TIMEOUT_MS) { await invoke("stop_turn", { chatId: c.id }).catch(() => {}); throw new Error(`still ${st}`); }
+    }
+    const runs = await invoke("list_runs", { projectId: p0.id });
+    const o = await invoke("research_overview", { projectId: p0.id });
+    const parts = (await invoke("get_messages", { chatId: c.id })).filter((m) => m.role === "assistant").flatMap((m) => m.parts);
+    for (const r of runs) console.log(`      ${r.id} ${r.backend} gpu=${r.gpu} ${r.status} val_acc=${r.metrics.val_acc} ${r.command}`);
+    for (const e of o.experiments) console.log(`      ${e.status} ${e.metric} ${e.change}`);
+    const good = runs.filter((r) => r.backend === "kaggle" && r.gpu && r.status === "succeeded");
+    assert(good.length >= 2, `${good.length} finished Kaggle GPU runs`);
+    for (const r of good) assert((await runLog(r.id)).includes("device: cuda"), `${r.id} did not use the GPU`);
+    assert(toolCalls(parts, "update_plan").length > 0, "no plan was written");
+    const kept = o.experiments.filter((e) => ["keep", "baseline"].includes(e.status));
+    assert(kept.length, "nothing was recorded");
+    for (const e of o.experiments.filter((x) => x.runId && x.status !== "crash")) {
+      const m = runs.find((x) => x.id === e.runId)?.metrics.val_acc;
+      assert(Math.abs(m - e.metric) < 1e-3, `experiment says ${e.metric}, its run ${m}`);
+    }
+    for (const r of runs) assert(!existsSync(join(DATA_DIR, "runs", r.id, "snapshot.zip")) && !existsSync(join(DATA_DIR, "runs", r.id, "kaggle", "snapshot.zip")), `${r.id} left a copy of the code`);
+    return `${runs.length} runs, best ${Math.max(...kept.map((e) => e.metric))}, folder before ${before.length} files, now ${readdirSync(dir).length}`;
+  });
+}
+
 if (ONLY.includes("queue") && kaggleReady) {
   const p = await newProject("queue", makeProject("queue").dir, "kaggle");
   await check("queue", "later Kaggle runs wait for their turn, then run", async () => {

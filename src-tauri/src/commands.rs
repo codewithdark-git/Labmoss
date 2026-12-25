@@ -43,12 +43,18 @@ pub struct ProjectInput {
     pub default_backend: Option<String>,
     /// Omitted = keep the existing project's settings.
     pub settings: Option<db::ProjectSettings>,
+    /// The user said yes to making a folder that is not there.
+    #[serde(default)]
+    pub create_folder: bool,
 }
 
 #[tauri::command]
 pub fn list_projects(state: State<'_, SharedState>) -> CmdResult<Vec<Project>> {
     db::list_projects(&state).map_err(err)
 }
+
+/// Starts the error that asks whether to make the folder (ProjectDialog.tsx).
+const NO_FOLDER: &str = "This folder does not exist";
 
 #[tauri::command]
 pub fn save_project(state: State<'_, SharedState>, input: ProjectInput) -> CmdResult<Project> {
@@ -58,6 +64,13 @@ pub fn save_project(state: State<'_, SharedState>, input: ProjectInput) -> CmdRe
     let path = std::path::PathBuf::from(input.path.trim());
     if !path.is_absolute() {
         return Err("Choose an absolute folder path".into());
+    }
+    if path.is_file() {
+        return Err("That is a file. Choose the folder it is in.".into());
+    }
+    // A typing mistake must not leave an empty folder behind that looks like the project.
+    if !path.is_dir() && input.id.is_none() && !input.create_folder {
+        return Err(format!("{NO_FOLDER}: {}", path.display()));
     }
     std::fs::create_dir_all(&path).map_err(|e| format!("Cannot create folder: {e}"))?;
     let existing = input.id.as_deref().and_then(|id| db::get_project(&state, id).ok());
@@ -348,8 +361,19 @@ pub struct LogChunk {
 }
 
 #[tauri::command]
-pub async fn launch_run(app: AppHandle, state: State<'_, SharedState>, input: LaunchInput) -> CmdResult<Run> {
+pub async fn launch_run(app: AppHandle, state: State<'_, SharedState>, mut input: LaunchInput) -> CmdResult<Run> {
+    input.background = true;
     compute::launch_run(app, state.inner().clone(), input).await.map_err(|e| format!("{e:#}"))
+}
+
+/// Ask the backend about a run now instead of at the next check.
+#[tauri::command]
+pub fn check_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<bool> {
+    let run = compute::get_run(&state, &id).map_err(err)?;
+    if run.is_terminal() {
+        return Ok(compute::kaggle::fetch_again(app, state.inner().clone(), run));
+    }
+    Ok(compute::kaggle::check_now(&id))
 }
 
 #[tauri::command]

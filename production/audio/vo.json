@@ -1,0 +1,112 @@
+{
+ "voice": "am_michael",
+ "lines": [
+  {
+   "id": "hook",
+   "text": "Research shouldn't stop at asking questions.",
+   "dur": 2.453,
+   "pauses": []
+  },
+  {
+   "id": "meet",
+   "text": "Meet Labmoss. An AI research lab on your desktop.",
+   "dur": 4.067,
+   "pauses": [
+    1.48
+   ]
+  },
+  {
+   "id": "space",
+   "text": "Open a project, and everything it needs is in one workspace. Files, runs, papers and notes.",
+   "dur": 6.377,
+   "pauses": [
+    1.04,
+    3.9
+   ]
+  },
+  {
+   "id": "agent",
+   "text": "Tell the agent what you want to learn. It reads your code first, then proposes a plan you can check.",
+   "dur": 6.438,
+   "pauses": [
+    2.36,
+    4.18
+   ]
+  },
+  {
+   "id": "run",
+   "text": "Approve it, and the experiment runs for real. Live logs. Live metrics. And a plain-language report when it ends.",
+   "dur": 7.903,
+   "pauses": [
+    2.96,
+    4.34,
+    5.54,
+    7.72
+   ]
+  },
+  {
+   "id": "run_s",
+   "text": "Approve it, and the experiment runs for real, with live logs and live metrics.",
+   "dur": 5.213,
+   "pauses": [
+    2.94,
+    5.0
+   ]
+  },
+  {
+   "id": "auto_s",
+   "text": "Turn on AutoResearch, and it keeps going. One idea at a time. The numbers decide what stays, and every result shapes the next.",
+   "dur": 8.828,
+   "pauses": [
+    3.02,
+    5.08
+   ]
+  },
+  {
+   "id": "gpu",
+   "text": "Run on your own PC, or send it to a Kaggle GPU.",
+   "dur": 3.884,
+   "pauses": [
+    1.74
+   ]
+  },
+  {
+   "id": "auto1",
+   "text": "Then turn on AutoResearch.",
+   "dur": 1.858,
+   "pauses": []
+  },
+  {
+   "id": "auto2",
+   "text": "It sets a baseline, tries an idea, and measures it. The numbers decide what stays. And every result shapes the next experiment.",
+   "dur": 8.228,
+   "pauses": [
+    3.62,
+    5.36,
+    5.82
+   ]
+  },
+  {
+   "id": "eco",
+   "text": "Papers, datasets, skills and sub-agents. All connected.",
+   "dur": 3.841,
+   "pauses": [
+    2.92
+   ]
+  },
+  {
+   "id": "brand",
+   "text": "Your research. Your lab. Your AI.",
+   "dur": 2.277,
+   "pauses": []
+  },
+  {
+   "id": "free",
+   "text": "Labmoss is free and open source.",
+   "dur": 2.521,
+   "pauses": [
+    1.4
+   ]
+  }
+ ]
+}

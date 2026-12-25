@@ -9,7 +9,7 @@ import { RUN_STATUS_TEXT, acceleratorLabel, isTerminalRun, runLabel } from "../l
 import { useApp } from "../lib/store";
 import { Button, Dot, ErrorNote, Skeleton, cn, formatClock, useNow, type StatusTone } from "./ui";
 import { fmtMetric, metricOrder } from "./MetricChart";
-import { shortDuration } from "../lib/kaggleTiming";
+import { isStopping, shortDuration } from "../lib/kaggleTiming";
 import { TransferRow, useTransfers } from "./Transfers";
 import { useRunChat } from "../lib/runChat";
 
@@ -81,7 +81,7 @@ export function QueueHelp({ run, className }: { run: Run; className?: string }) 
   );
 }
 
-const TONE: Partial<Record<Run["status"], StatusTone>> = { succeeded: "good", failed: "bad", lost: "bad", cancelled: "neutral", waiting_user: "warn" };
+const TONE: Partial<Record<Run["status"], StatusTone>> = { succeeded: "good", diverged: "bad", failed: "bad", lost: "bad", cancelled: "neutral", waiting_user: "warn" };
 
 /** A launched run in the chat: live until it ends, then its result in one line. */
 export function RunCard({ runId }: { runId: string }) {
@@ -126,7 +126,7 @@ export function RunCard({ runId }: { runId: string }) {
       <div className="flex min-w-0 items-center gap-2.5">
         <Dot tone={live ? (TONE[run.status] ?? "live") : TONE[run.status] ?? "neutral"} />
         <span className={cn("min-w-0 flex-1 truncate text-fg", runLabel(run) ? "text-[13px]" : "font-mono text-xs")} title={run.command}>{runLabel(run) || run.command}</span>
-        {live && <Button size="sm" variant="ghost" loading={busy} onClick={() => void stop()}>{!busy && <Square className="size-3 fill-current" />} Stop</Button>}
+        {live && <Button size="sm" variant="ghost" loading={busy} onClick={() => void stop()}>{!busy && <Square className="size-3 fill-current" />} {isStopping(run) ? "End now" : "Stop"}</Button>}
         <Button size="sm" variant="ghost" onClick={() => { useRunChat.getState().setRun(run.id); useApp.getState().openPanel("ask"); }}>Ask</Button>
         <Button size="sm" variant="ghost" onClick={() => useApp.getState().openRun(run.id)}>Open run</Button>
       </div>

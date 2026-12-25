@@ -1,5 +1,6 @@
 // Chats: the open chat's transcript and composer. The chat's title and actions live in the top bar
 // (components/TopBar.tsx); model, permissions and tool approvals live in the composer.
+import { openModelPicker } from "../components/ModelPicker";
 import { Activity, BookOpen, Bug, Database, FileText, Rocket, SlidersHorizontal, Trophy, type LucideIcon } from "lucide-react";
 import { partColor, type Part } from "../lib/theme";
 import type { CSSProperties } from "react";
@@ -271,14 +272,23 @@ export default function ChatPage() {
     const typed = draft.trim();
     if (await send(text) && typed && text.startsWith(typed)) setDraft("");
   };
+  // The answer shows the error itself; the note under it then only has the ways out.
+  const lastParts = messages?.[messages.length - 1]?.parts ?? [];
+  const errorShown = !!turnError && lastParts.some((p) => p.type === "error" && (p.text.includes(turnError) || turnError.includes(p.text)));
+  const modelFailed = !!turnError && /not available on your|default model|no model selected|choose another model|model '[^']+' exists/i.test(turnError);
   const turnNote = turnError && (
     <Notice
-      tone="danger"
-      role="alert"
-      icon={<TriangleAlert />}
-      action={lastSent.current ? <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => void retry()}>Retry</Button> : undefined}
+      tone={errorShown ? "neutral" : "danger"}
+      role={errorShown ? undefined : "alert"}
+      icon={errorShown ? undefined : <TriangleAlert />}
+      action={
+        <span className="flex gap-2">
+          {modelFailed && chat && isBuiltinAgent(chat.agent) && <Button size="sm" variant="primary" disabled={isRunning} onClick={openModelPicker}>Choose another model</Button>}
+          {lastSent.current && <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => void retry()}>Retry</Button>}
+        </span>
+      }
     >
-      {turnError}
+      {errorShown ? (modelFailed ? "This chat needs a model that answers." : "The answer stopped with an error.") : turnError}
     </Notice>
   );
 

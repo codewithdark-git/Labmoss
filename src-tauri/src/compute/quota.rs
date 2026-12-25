@@ -146,14 +146,14 @@ async fn compute_quota(st: &SharedState) -> (KaggleQuota, Option<String>, bool) 
                 KaggleQuota {
                     source: "unavailable".into(),
                     fetched_at: now,
-                    detail: Some("Add your Kaggle API token in Settings → Compute to see your weekly GPU quota.".into()),
+                    detail: Some("Add your Kaggle API token in Settings → Kaggle to see your weekly GPU quota.".into()),
                     ..Default::default()
                 },
                 None,
                 false,
             );
         }
-        return (estimate(st, Some("Kaggle credentials are not set (Settings → Compute)".into())), None, false);
+        return (estimate(st, Some("Kaggle credentials are not set (Settings → Kaggle)".into())), None, false);
     };
     let api_err = match fetch_api(st, &user, &key).await {
         // The contract (`KaggleQuota.source` in api.ts) only knows "cli" | "estimate" |
@@ -163,7 +163,7 @@ async fn compute_quota(st: &SharedState) -> (KaggleQuota, Option<String>, bool) 
         Err(e) => redact(&e, &key),
     };
     let Some(cli) = kaggle_auth::kaggle_cli_async(st).await else {
-        return (fallback(st, format!("{api_err}; the Kaggle CLI is not installed (Settings → Compute)")), None, false);
+        return (fallback(st, format!("{api_err}; the Kaggle CLI is not installed (Settings → Kaggle)")), None, false);
     };
     let cfg = st.data_dir.join("kaggle").join("quota_cfg");
     if let Err(e) = std::fs::create_dir_all(&cfg) {
@@ -223,7 +223,7 @@ async fn fetch_api(st: &SharedState, user: &str, key: &str) -> Result<ParsedQuot
     let code = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if code.as_u16() == 401 || code.as_u16() == 403 {
-        return Err("Kaggle rejected the stored credentials; create a new API token at kaggle.com/settings and save it in Settings → Compute".into());
+        return Err("Kaggle rejected the stored credentials; create a new API token at kaggle.com/settings and save it in Settings → Kaggle".into());
     }
     if !code.is_success() {
         let body: String = text.chars().take(200).collect();
@@ -300,7 +300,7 @@ fn cli_failure(text: &str) -> String {
         return "this Kaggle CLI is too old for `kaggle quota`; update it with `pip install -U kaggle`".into();
     }
     if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("unauthenticated") {
-        return "Kaggle rejected the stored credentials; create a new API token at kaggle.com/settings and save it in Settings → Compute".into();
+        return "Kaggle rejected the stored credentials; create a new API token at kaggle.com/settings and save it in Settings → Kaggle".into();
     }
     if lower.contains("total_seconds") && lower.contains("nonetype") {
         return "this Kaggle CLI crashes on `kaggle quota` when no GPU time has been used this week (a missing duration)".into();
@@ -976,7 +976,7 @@ mod tests {
     fn failures_are_actionable_and_redacted() {
         assert!(cli_failure("AttributeError: 'NoneType' object has no attribute 'total_seconds'").contains("no GPU time"));
         assert!(cli_failure("kaggle: error: argument command: invalid choice: 'quota'").contains("pip install -U kaggle"));
-        assert!(cli_failure("401 Client Error: Unauthorized").contains("Settings → Compute"));
+        assert!(cli_failure("401 Client Error: Unauthorized").contains("Settings → Kaggle"));
         assert!(cli_failure("ValueError: not enough values to unpack (expected 2, got 1)").contains("update"));
         let r = redact("token KGAT_abc123 and secretkey99 leaked", "secretkey99");
         assert!(!r.contains("abc123") && !r.contains("secretkey99"));

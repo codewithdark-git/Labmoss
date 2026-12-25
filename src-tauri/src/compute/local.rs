@@ -45,24 +45,8 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
             project.path
         );
     }
-    let dir = compute::run_dir(&st, &run.id);
 
-    // The run works in the project folder itself. Only an AutoResearch chat keeps a copy of the
-    // code (code files only, into the run's record) so it can put back the best version later.
-    if wants_code_copy(&st, &run) {
-        compute::append_log(&app, &st, &run.id, "[labmoss] AutoResearch: saving a copy of the code so this version can be restored\n");
-        let (proj_dir, snap) = (cwd.clone(), dir.join("snapshot.zip"));
-        match tokio::task::spawn_blocking(move || compute::make_code_snapshot(&proj_dir, &snap)).await {
-            Ok(Ok((_, _, None))) => {}
-            Ok(Ok((_, _, Some(note)))) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] code copy: {note}\n")),
-            Ok(Err(e)) => {
-                let _ = std::fs::remove_file(dir.join("snapshot.zip"));
-                compute::append_log(&app, &st, &run.id, &format!("[labmoss] code copy skipped: {e:#}\n"));
-            }
-            Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] code copy skipped: {e}\n")),
-        }
-    }
-
+    // The run works in the project folder itself: no copy of the code is made.
     let Some(ahead) = gpu_run_ahead(&st, &run) else {
         return start(app, st, run, project).await;
     };
@@ -107,11 +91,6 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
         }
     });
     Ok(())
-}
-
-/// A copy of the code is kept only for runs of an AutoResearch chat (to restore the best code).
-fn wants_code_copy(st: &SharedState, run: &Run) -> bool {
-    run.chat_id.as_deref().and_then(|id| db::get_chat(st, id).ok()).is_some_and(|c| c.autoresearch)
 }
 
 /// The earlier local run that has the GPU, if `run` needs it too. Background commands do not
@@ -516,11 +495,13 @@ fn spawn_resource_sampler(app: AppHandle, st: SharedState, run_id: String, root_
         let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1) as f64;
         // A run that may use the GPU also records it (the whole GPU: Windows cannot split it by process).
         let gpu_run = compute::get_run(&st, &run_id).map(|r| r.gpu).unwrap_or(false);
-        // CPU usage is a delta: the first refresh only sets the baseline.
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        // CPU use is measured between two looks, so the first one gives memory only. One look can take
+        // seconds on a busy PC: a short run may never get a second.
+        let mut first = true;
+        let mut wait = Duration::ZERO;
         loop {
             // Sleep in short steps so the thread ends promptly with the run.
-            let until = Instant::now() + SAMPLE_EVERY;
+            let until = Instant::now() + std::mem::replace(&mut wait, if first { Duration::from_millis(500) } else { SAMPLE_EVERY });
             while Instant::now() < until {
                 if flag.load(Ordering::SeqCst) {
                     return;
@@ -544,13 +525,10 @@ fn spawn_resource_sampler(app: AppHandle, st: SharedState, run_id: String, root_
                 continue; // root gone; the waiter stops us shortly
             }
             let (cpu, mem) = tree.iter().fold((0.0, 0u64), |(c, m), p| (c + p.cpu, m + p.mem));
-            if flag.load(Ordering::SeqCst) {
-                return;
-            }
             let mut sample = resources::ResourceSample {
                 t: db::now_ms(),
                 source: "local".into(),
-                cpu_pct: Some(round1((cpu / ncpu).clamp(0.0, 100.0))),
+                cpu_pct: (!std::mem::replace(&mut first, false)).then(|| round1((cpu / ncpu).clamp(0.0, 100.0))),
                 ram_mb: Some(round1(mem as f64 / 1_048_576.0)),
                 ..Default::default()
             };

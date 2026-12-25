@@ -3,6 +3,7 @@ pub mod agents;
 pub mod auth_google;
 pub mod chats;
 pub mod checkpoint;
+pub mod code_history;
 pub mod commands;
 pub mod context_map;
 pub mod context_use;
@@ -91,6 +92,14 @@ pub fn run() {
             );
             lifecycle::recover(&st);
             compute::resume_all(app.handle(), &st);
+            {
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = agents::research::audit(&st) {
+                        eprintln!("[research] could not check older experiments: {e:#}");
+                    }
+                });
+            }
             outbox::spawn(app.handle().clone(), st.clone());
             compute::telemetry::spawn_sampler(app.handle().clone(), st.clone());
             Ok(())
@@ -145,6 +154,7 @@ pub fn run() {
             compute::resources::get_run_resources,
             compute::resources::compute_overview,
             commands::launch_run,
+            commands::check_run,
             commands::list_runs,
             commands::get_run,
             commands::get_run_log,

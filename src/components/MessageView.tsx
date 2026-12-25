@@ -17,7 +17,7 @@ import { AttachmentChip, splitAttachments } from "./Composer";
 import { MentionChip } from "./SlashMenu";
 import { splitMentions } from "../lib/mentions";
 import { isNothingNew } from "../lib/notify";
-import { editPairs, failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
+import { editPairs, deniedSteps, failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
 import { Dots } from "./StatusBadge";
 import { backendLabel } from "../lib/labels";
 import {
@@ -260,7 +260,7 @@ function prettyInput(input: string): string {
 /** Trailing status word of a step row; done steps show nothing. */
 const STATUS_WORD: Partial<Record<ToolStatus, { label: string; cls: string }>> = {
   error: { label: "Failed", cls: "text-danger" },
-  denied: { label: "Denied", cls: "text-fg-subtle" },
+  denied: { label: "Denied", cls: "text-warn" },
 };
 
 
@@ -348,7 +348,10 @@ function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live
   trackTiming(part);
   const now = useNow(running);
   const elapsed = toolElapsed(part, now);
-  const [verb, detail] = describeTool(part.name, part.input, running || pending);
+  const [did, detail] = describeTool(part.name, part.input, running || pending);
+  // "Edited" and "+3 −1" are for what happened.
+  const notDone = part.status === "denied" || (part.status === "error" && isEdit(part.name)) || stale;
+  const verb = notDone && isEdit(part.name) ? "Edit" : did;
   const verdictWord = part.name === "record_experiment" && part.output ? /as (KEEP|DISCARD|CRASH|BASELINE)/.exec(part.output)?.[1] : undefined;
   // record_experiment verdicts, worded and toned like the Research page.
   const verdict = verdictWord ? EXPERIMENT_STATUS[verdictWord.toLowerCase() as keyof typeof EXPERIMENT_STATUS] : undefined;
@@ -377,7 +380,7 @@ function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live
         <Icon className={cn("size-3.5 shrink-0", pending ? "text-warn" : part.status === "error" ? "text-danger" : "text-fg-subtle")} />
         <span className={cn("shrink-0", running ? "text-fg" : "text-fg-muted")}>{verb}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-fg-subtle" title={shownDetail}>{shownDetail}</span>
-        {step.added != null && (
+        {step.added != null && !notDone && (
           <span className="tabular shrink-0 font-mono text-[11px]">
             <span className="text-good">+{step.added}</span> <span className="text-danger">−{step.removed ?? 0}</span>
           </span>
@@ -604,6 +607,7 @@ function StepGroup({ parts, chatId, live, current }: {
           <DisclosureButton open={d.open} onClick={d.toggle}>
             <span className="truncate">{groupLabel(done)}</span>
             {errors > 0 && <span className="shrink-0 text-danger">· {errors} failed</span>}
+            {deniedSteps(done) > 0 && <span className="shrink-0 text-warn">· {deniedSteps(done)} denied</span>}
           </DisclosureButton>
           <Collapse open={d.open} mounted={d.mounted} className="space-y-0.5 pt-1">{done.map((p, i) => row(p, i, live))}</Collapse>
         </>
