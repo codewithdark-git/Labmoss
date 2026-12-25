@@ -43,6 +43,7 @@ pub fn spawn(app: AppHandle, st: SharedState) {
     }
     tauri::async_runtime::spawn(async move {
         sweep(&app, &st);
+        let mut looked = tokio::time::Instant::now();
         loop {
             let woke = tokio::time::timeout(FALLBACK_SWEEP, rx.recv()).await;
             if let Ok(None) = woke {
@@ -52,6 +53,10 @@ pub fn spawn(app: AppHandle, st: SharedState) {
                 // Coalesce a burst (several runs ending together, turn end + notice).
                 tokio::time::sleep(DEBOUNCE).await;
                 while rx.try_recv().is_ok() {}
+            }
+            if looked.elapsed() >= FALLBACK_SWEEP {
+                looked = tokio::time::Instant::now();
+                crate::health::watch_long_runs(&app, &st);
             }
             sweep(&app, &st);
         }

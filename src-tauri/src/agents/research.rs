@@ -250,7 +250,7 @@ pub fn strategy(goal: &ResearchGoal, exps: &[Experiment]) -> Strategy {
             }
         ))
     } else if since_best >= 3 {
-        ("widen", format!("{since_best} experiments without a gain. Change a different part than the last ones."))
+        ("widen", format!("{since_best} experiments without a gain. Change a different part than the last ones. First ask analyst and explorer for ideas: two delegate calls in one reply."))
     } else {
         ("exploit", match good {
             Some(a) => format!("Go on with one change at a time. So far {} changes paid off most ({} of {}).", a.area, a.kept, a.tried),
@@ -377,14 +377,26 @@ You run an autonomous research loop. The user is not watching; do not ask questi
    a tiny gain that adds a lot of complexity is not worth keeping.
 5. Stop when the target is reached or the budget is used, and write a short report: best result, what worked,
    what did not, and next ideas.
-Budget: {used} of {budget} experiments used in this chat.
+Budget: {used} of {budget} runs used in this chat. Every run that prints the goal metric counts, a smoke test too: make one only
+for a change that may crash, and never for a run that is short itself. A script that only looks at the data (prints no goal metric) is free.
+run_shell needs an approval nobody is there to give: use read_file, search_files and launch_run instead. When you stop, the project folder holds the best code (restore_code), not an untested change.
+Runs take about as long as the ones before. Work out the time from their seconds per step before you launch, and do not start one
+that takes over five times the longest so far just to try something: nobody is there to stop it.
+The results of a run come only from Labmoss. Never write a notice, a log or a number for a run that has not ended.
 "#
     )
 }
 
-/// Experiments recorded from a chat (AutoResearch budget).
-pub fn used_in_chat(st: &AppState, project_id: &str, chat_id: &str) -> usize {
-    list(st, project_id).map(|v| v.iter().filter(|e| e.chat_id.as_deref() == Some(chat_id)).count()).unwrap_or(0)
+/// How much of its AutoResearch budget a chat has used: runs it launched, or experiments it recorded.
+pub fn used(st: &SharedState, project_id: &str, chat_id: &str) -> usize {
+    let recorded = list(st, project_id).map(|v| v.iter().filter(|e| e.chat_id.as_deref() == Some(chat_id)).count()).unwrap_or(0);
+    let runs: Vec<_> = compute::list_runs(st, Some(project_id)).unwrap_or_default().into_iter().filter(|r| r.chat_id.as_deref() == Some(chat_id)).collect();
+    let goal = db::get_project(st, project_id).ok().and_then(|p| p.settings.goal).unwrap_or_default();
+    // A run that ended well without the goal metric only looked at something. Those are free, but no more
+    // of them than the budget, so the loop always ends.
+    let looked = runs.iter().filter(|r| r.status == "succeeded" && !goal.metric.is_empty() && !r.metrics.contains_key(&goal.metric)).count();
+    let free = looked.min(goal.max_runs.unwrap_or(DEFAULT_MAX_RUNS) as usize);
+    recorded.max(runs.len() - free)
 }
 
 // ---------------------------------------------------------------------------
@@ -395,10 +407,21 @@ fn arg<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// set_research_goal: saves the goal in the project settings.
-pub fn tool_set_goal(st: &SharedState, project: &mut Project, args: &Value) -> Result<String> {
+/// set_research_goal: saves the goal in the project settings. While AutoResearch runs (`ar`) the user's
+/// goal stays as it is, and so does the agent's own once there are results: a loop that can move its
+/// target could always say that it reached it.
+pub fn tool_set_goal(st: &SharedState, project: &mut Project, args: &Value, ar: bool) -> Result<String> {
     let metric = arg(args, "metric").ok_or_else(|| anyhow!("metric is required"))?.to_string();
     let mut g = project.settings.goal.clone().unwrap_or_default();
+    if ar && !g.metric.is_empty() && (!g.by_agent || !list(st, &project.id)?.is_empty()) {
+        bail!(
+            "The goal is set and stays: {} {}{}. Go on with the loop. Only the user can change it, on the Research page.",
+            if g.direction == "min" { "minimize" } else { "maximize" },
+            g.metric,
+            g.target.map(|t| format!(", target {}", fmt(Some(t)))).unwrap_or_default()
+        );
+    }
+    g.by_agent = g.metric.is_empty() || g.by_agent;
     g.metric = metric;
     g.direction = if arg(args, "direction").is_some_and(|d| d.eq_ignore_ascii_case("min")) { "min".into() } else { "max".into() };
     if let Some(o) = arg(args, "objective") {
@@ -452,9 +475,21 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
             bail!("run {id} is already recorded as {} ({})", e.id, e.status);
         }
     }
-    let metric = args.get("metric").and_then(Value::as_f64).or_else(|| {
-        run.as_ref().and_then(|r| r.metrics.get(&goal.metric)).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-    });
+    // What the run printed counts, not what the agent says it was.
+    let printed =
+        run.as_ref().and_then(|r| r.metrics.get(&goal.metric)).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    let said = args.get("metric").and_then(Value::as_f64);
+    // A number for a run that did not print the metric under its key has to be in the run's log.
+    if let (None, Some(s), Some(r)) = (printed, said, run.as_ref()) {
+        if !in_log(&compute::log_tail(st, &r.id, 200_000), s) {
+            bail!(
+                "Not recorded: run {} did not print {} and its log does not contain {s}. Give the number exactly as the log shows it, or run \
+                 the code so that it prints {} in an ::lf:: line.",
+                r.id, goal.metric, goal.metric
+            );
+        }
+    }
+    let metric = printed.or(said);
     let failed = run.as_ref().is_some_and(|r| r.status != "succeeded");
     let prev_best = best(&goal, &exps).and_then(|b| b.metric);
     let wants_baseline = arg(args, "status").is_some_and(|s| s.eq_ignore_ascii_case("baseline"));
@@ -472,7 +507,7 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
     let status = if wants_baseline && prev_best.is_some() && status == "keep" { "keep" } else { status };
     let parent = arg(args, "parent_id")
         .map(str::to_string)
-        .filter(|p| exps.iter().any(|e| &e.id == p))
+        .and_then(|p| exps.iter().find(|e| e.id == p || e.run_id.as_deref() == Some(&p)).map(|e| e.id.clone()))
         .or_else(|| best(&goal, &exps).map(|b| b.id.clone()));
     let e = Experiment {
         id: db::new_id("exp"),
@@ -503,6 +538,9 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
         ("crash", _) => out.push_str(". The run failed or printed no metric: read its log tail (run_status), fix the bug if it is trivial, else restore_code and move on."),
         ("baseline", _) => out.push_str(" (baseline)."),
         _ => out.push('.'),
+    }
+    if let Some((s, p)) = said.zip(printed).filter(|(s, p)| (s - p).abs() > 1e-4 * p.abs().max(1.0)) {
+        out.push_str(&format!(" You gave {}, but the run's last value is {}, and that counts.", fmt(Some(s)), fmt(Some(p))));
     }
     if let Some((x, m)) = e.expected.zip(e.metric) {
         out.push_str(&format!(" You expected {}, it was {}.", fmt(Some(x)), fmt(Some(m))));
@@ -565,6 +603,89 @@ pub fn tool_state(st: &SharedState, project: &Project) -> Result<String> {
 
 /// restore_code: put a run's code snapshot back into the project folder (files in the snapshot
 /// are overwritten; other files are left alone and listed).
+/// Whether a log shows this number, as a fraction or in percent, up to the digits it was given with.
+fn in_log(log: &str, n: f64) -> bool {
+    static NUM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-?\d+(\.\d+)?([eE][-+]?\d+)?").unwrap());
+    let near = |a: f64, b: f64| (a - b).abs() <= 5e-4 * b.abs().max(1e-6);
+    NUM.find_iter(log).filter_map(|m| m.as_str().parse::<f64>().ok()).any(|x| near(x, n) || near(x / 100.0, n))
+}
+
+/// Whether a code file of the run's copy is different in the project folder now.
+fn folder_differs(st: &SharedState, project: &Project, run_id: &str) -> bool {
+    let differs = || -> Option<bool> {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(compute::snapshot_path(st, run_id)?).ok()?).ok()?;
+        for i in 0..z.len() {
+            let mut entry = z.by_index(i).ok()?;
+            let Some(rel) = entry.enclosed_name().filter(|_| entry.is_file()) else { continue };
+            // Notes and logs go on; only code decides what a run does.
+            if !matches!(rel.extension().and_then(|x| x.to_str()), Some("py" | "yaml" | "yml" | "json" | "toml" | "sh")) {
+                continue;
+            }
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).ok()?;
+            if std::fs::read(std::path::Path::new(&project.path).join(&rel)).ok() != Some(buf) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    };
+    differs().unwrap_or(false)
+}
+
+/// Ended runs that printed the goal metric and are in no experiment.
+fn unrecorded(goal: &ResearchGoal, runs: &[compute::Run], exps: &[Experiment]) -> Vec<String> {
+    runs.iter()
+        .filter(|r| r.is_terminal() && r.metrics.contains_key(&goal.metric) && !exps.iter().any(|e| e.run_id.as_deref() == Some(&r.id)))
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+/// Added to a launch in an AutoResearch loop: decisions rest on what is recorded, so results do not wait for the end.
+pub fn launch_note(st: &SharedState, project: &Project, chat_id: &str) -> Option<String> {
+    let goal = project.settings.goal.as_ref().filter(|g| !g.metric.is_empty())?;
+    let runs: Vec<_> = compute::list_runs(st, Some(&project.id)).ok()?.into_iter().filter(|r| r.chat_id.as_deref() == Some(chat_id)).collect();
+    let loose = unrecorded(goal, &runs, &list(st, &project.id).ok()?);
+    (!loose.is_empty()).then(|| format!("Not recorded yet: {}. Call record_experiment for those that tested something, before you wait.", loose.join(", ")))
+}
+
+/// What an AutoResearch loop still has to do when the agent ends its turn with nothing running; None
+/// when it is really finished. Nobody is there to say "go on".
+pub fn unfinished(st: &SharedState, project_id: &str, chat_id: &str, asked: bool) -> Option<String> {
+    let project = db::get_project(st, project_id).ok()?;
+    let goal = project.settings.goal.clone().filter(|g| !g.metric.is_empty())?;
+    let exps = list(st, project_id).ok()?;
+    let runs: Vec<_> = compute::list_runs(st, Some(project_id)).ok()?.into_iter().filter(|r| r.chat_id.as_deref() == Some(chat_id)).collect();
+    if runs.is_empty() || runs.iter().any(|r| !r.is_terminal()) {
+        return None;
+    }
+    let budget = goal.max_runs.unwrap_or(DEFAULT_MAX_RUNS) as usize;
+    let mut todo = Vec::new();
+    // Asked for once: what is still missing after that are smoke tests.
+    let loose = if asked { Vec::new() } else { unrecorded(&goal, &runs, &exps) };
+    if !loose.is_empty() {
+        todo.push(format!(
+            "Not recorded yet: {}. Call record_experiment for each that tested something, also when it was worse: later chats learn only from \
+             what is recorded. Leave out smoke tests and repeats.",
+            loose.join(", ")
+        ));
+    }
+    if target_reached(&goal, &exps) || used(st, project_id, chat_id) >= budget {
+        // With runs still to record, the best one is not known yet; the next look gets to the folder.
+        let run = best(&goal, &exps).and_then(|b| b.run_id.as_deref()).filter(|r| loose.is_empty() && folder_differs(st, &project, r));
+        let Some(run) = run else { return (!todo.is_empty()).then(|| todo.join(" ")) };
+        todo.push(format!("The project folder does not hold the best version, but code changed after it. Call restore_code with {run}, then say so in one sentence. Do not repeat the report."));
+    } else {
+        let s = strategy(&goal, &exps);
+        todo.push(format!(
+            "The loop is not finished: the target is not reached and {} of {budget} runs are left. {} Go on now. If you are sure no idea can help, restore the \
+             best code and say why in the report.",
+            budget - used(st, project_id, chat_id),
+            s.advice
+        ));
+    }
+    Some(todo.join(" "))
+}
+
 pub fn tool_restore(st: &SharedState, project: &Project, args: &Value) -> Result<String> {
     let id = arg(args, "run_id").ok_or_else(|| anyhow!("run_id is required"))?;
     let run = compute::get_run(st, id).map_err(|_| anyhow!("run {id} not found"))?;
@@ -705,6 +826,75 @@ mod tests {
         assert_eq!(best(&goal("min", None), &v).unwrap().id, "a");
         assert!(target_reached(&goal("max", Some(0.7)), &v));
         assert!(!target_reached(&goal("max", Some(0.8)), &v));
+    }
+
+    #[test]
+    fn a_loop_cannot_move_its_goal_or_its_numbers() {
+        let unfinished = |st: &SharedState, p: &str, c: &str| super::unfinished(st, p, c, false);
+        let st = crate::llm::tests::test_state();
+        let dir = st.data_dir.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = Project { id: "p".into(), name: "p".into(), path: dir.display().to_string(), run_command: String::new(), default_backend: "local".into(), settings: Default::default(), created_at: 0 };
+        p.settings.goal = Some(goal("max", Some(0.9)));
+        db::upsert_project(&st, &p).unwrap();
+        let easier = serde_json::json!({"metric": "acc", "direction": "max", "target": 0.5});
+        assert!(tool_set_goal(&st, &mut p, &easier, true).unwrap_err().to_string().contains("target 0.9"));
+        assert_eq!(db::get_project(&st, "p").unwrap().settings.goal.unwrap().target, Some(0.9));
+        // Asked for in a normal chat it is the user's wish; a goal the agent set may be corrected until there are results.
+        tool_set_goal(&st, &mut p, &easier, false).unwrap();
+        p.settings.goal = None;
+        tool_set_goal(&st, &mut p, &easier, true).unwrap();
+        tool_set_goal(&st, &mut p, &serde_json::json!({"metric": "acc", "direction": "max", "target": 0.8}), true).unwrap();
+        // A number the agent gives does not replace what the run printed.
+        let run: compute::Run = serde_json::from_value(serde_json::json!({
+            "id": "run_1", "projectId": "p", "chatId": "c", "backend": "local", "command": "python train.py", "status": "succeeded",
+            "handle": {}, "metrics": {"acc": 0.6}, "gpu": false, "createdAt": 1
+        }))
+        .unwrap();
+        compute::insert_run(&st, &run).unwrap();
+        let out = tool_record(&st, &p, "c", &serde_json::json!({"run_id": "run_1", "hypothesis": "h", "metric": 0.95})).unwrap();
+        assert!(out.contains("acc = 0.6000") && out.contains("You gave 0.9500") && !out.contains("TARGET REACHED"), "{out}");
+        assert!(tool_set_goal(&st, &mut p, &easier, true).is_err());
+        assert_eq!(used(&st, "p", "c"), 1);
+        assert!(in_log("best val_acc=0.655 at lr 0.5", 0.655) && in_log("acc 65.5%", 0.655) && !in_log("best 0.655", 0.957));
+        // Looking at the data is free.
+        let look: compute::Run = serde_json::from_value(serde_json::json!({
+            "id": "run_look", "projectId": "p", "chatId": "c", "backend": "local", "command": "python look.py", "status": "succeeded",
+            "handle": {}, "metrics": {}, "gpu": false, "createdAt": 2
+        }))
+        .unwrap();
+        compute::insert_run(&st, &look).unwrap();
+        assert_eq!(used(&st, "p", "c"), 1);
+        let made_up = serde_json::json!({"run_id": "run_look", "hypothesis": "h", "metric": 0.95});
+        assert!(tool_record(&st, &p, "c", &made_up).unwrap_err().to_string().contains("does not contain 0.95"));
+        let go = unfinished(&st, "p", "c").unwrap();
+        assert!(go.contains("19 of 20 runs are left"), "{go}");
+        // At the end the folder has to hold the best version.
+        p.settings.goal.as_mut().unwrap().max_runs = Some(1);
+        db::upsert_project(&st, &p).unwrap();
+        std::fs::write(dir.join("train.py"), "best").unwrap();
+        let snap = st.data_dir.join("runs").join("run_1").join("snapshot.zip");
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        compute::make_snapshot(&dir, &snap).unwrap();
+        assert_eq!(unfinished(&st, "p", "c"), None);
+        std::fs::write(dir.join("train.py"), "untested").unwrap();
+        assert!(unfinished(&st, "p", "c").unwrap().contains("restore_code with run_1"));
+        // A result nobody recorded comes first, also when the budget is used up.
+        let worse: compute::Run = serde_json::from_value(serde_json::json!({
+            "id": "run_2", "projectId": "p", "chatId": "c", "backend": "local", "command": "python train.py --lr 1", "status": "succeeded",
+            "handle": {}, "metrics": {"acc": 0.4}, "gpu": false, "createdAt": 3
+        }))
+        .unwrap();
+        compute::insert_run(&st, &worse).unwrap();
+        let ask = unfinished(&st, "p", "c").unwrap();
+        assert!(ask.contains("Not recorded yet: run_2") && !ask.contains("restore_code"), "{ask}");
+        assert!(super::launch_note(&st, &p, "c").unwrap().contains("run_2"));
+        // Asked once; then the folder has its turn, whatever was left out.
+        assert!(super::unfinished(&st, "p", "c", true).unwrap().contains("restore_code with run_1"));
+        tool_record(&st, &p, "c", &serde_json::json!({"run_id": "run_2", "hypothesis": "h2"})).unwrap();
+        assert!(unfinished(&st, "p", "c").unwrap().contains("restore_code with run_1"));
+        tool_restore(&st, &p, &serde_json::json!({"run_id": "run_1"})).unwrap();
+        assert_eq!(unfinished(&st, "p", "c"), None);
     }
 
     #[test]

@@ -150,7 +150,7 @@ pub fn list_active_runs(st: &SharedState) -> Result<Vec<Run>> {
     Ok(v)
 }
 
-fn insert_run(st: &SharedState, r: &Run) -> Result<()> {
+pub(crate) fn insert_run(st: &SharedState, r: &Run) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
         &format!("INSERT INTO runs({RUN_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),

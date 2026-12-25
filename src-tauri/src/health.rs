@@ -313,6 +313,51 @@ pub fn watch(app: &AppHandle, st: &SharedState, run_id: &str, broken: bool) {
     }
 }
 
+/// A run of an AutoResearch loop is asked about after this long at the earliest.
+const LONG_RUN_MS: i64 = 10 * 60_000;
+
+/// How often a run has outgrown the longest finished one: 0 not yet, 1 at three times its length (and at
+/// least ten minutes), then once more each time it has doubled.
+fn outgrown(elapsed_ms: i64, longest_ms: i64) -> u32 {
+    let limit = (3 * longest_ms).max(LONG_RUN_MS);
+    if elapsed_ms < limit { 0 } else { (elapsed_ms / limit).ilog2() + 1 }
+}
+
+/// Wakes an AutoResearch loop that waits for a run far longer than its others. Nobody is there to notice a
+/// script that would search until the morning. Whether to stop it stays the agent's choice: long training
+/// can be meant.
+pub fn watch_long_runs(app: &AppHandle, st: &SharedState) {
+    let now = crate::db::now_ms();
+    for run in compute::list_active_runs(st).unwrap_or_default() {
+        let (Some(chat), Some(started), true) = (run.chat_id.as_deref(), run.started_at, run.status == "running") else { continue };
+        if now - started < LONG_RUN_MS || !crate::db::get_chat(st, chat).is_ok_and(|c| c.autoresearch) {
+            continue;
+        }
+        let longest = compute::list_runs(st, Some(&run.project_id))
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.is_terminal() && r.chat_id.as_deref() == Some(chat))
+            .filter_map(|r| Some(r.ended_at? - r.started_at?))
+            .max()
+            .unwrap_or(0);
+        let times = outgrown(now - started, longest);
+        let key = format!("health:{}:long:{times}", run.id);
+        if times == 0 || !TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            continue;
+        }
+        let dur = |ms: i64| crate::outbox::fmt_duration(ms / 1000);
+        let before = if longest > 0 { format!("the longest run before it took {}", dur(longest)) } else { "it is the first run".into() };
+        let payload = serde_json::json!({
+            "runId": run.id, "backend": run.backend, "command": run.command,
+            "title": format!("Run {} is still going after {}", run.id, dur(now - started)),
+            "message": format!("It has run for {} and {before}. Nobody is there to stop it. Judge from its output below when it will end. If you cannot \
+                tell, or it is not worth the time, call stop_run and do it with less work. If it is worth it, call wait_for_run again.", dur(now - started)),
+            "logTail": compute::log_tail(st, &run.id, 2000),
+        });
+        let _ = compute::add_notice(app, st, chat, Some(&run.id), "attention", payload, &key);
+    }
+}
+
 #[tauri::command]
 pub async fn run_health(state: State<'_, SharedState>, id: String) -> Result<Vec<Finding>, String> {
     let st = state.inner().clone();
@@ -342,6 +387,19 @@ mod tests {
         p.extend(curve("val_loss", (0..10).map(|i| 2.0 - i as f64 * 0.1)));
         p.extend(curve("val_acc", (0..10).map(|i| 0.5 + i as f64 * 0.03)));
         assert_eq!(kinds(&p), vec![]);
+    }
+
+    #[test]
+    fn a_run_is_asked_about_when_it_outgrows_the_others() {
+        let min = |m: i64| m * 60_000;
+        assert_eq!(outgrown(min(9), 0), 0);
+        assert_eq!(outgrown(min(10), min(1)), 1);
+        assert_eq!(outgrown(min(19), min(1)), 1);
+        assert_eq!(outgrown(min(20), min(1)), 2);
+        assert_eq!(outgrown(min(41), min(1)), 3);
+        // Hours are normal where the runs before took an hour.
+        assert_eq!(outgrown(min(170), min(60)), 0);
+        assert_eq!(outgrown(min(180), min(60)), 1);
     }
 
     #[test]

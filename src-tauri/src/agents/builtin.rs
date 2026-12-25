@@ -34,6 +34,20 @@ const MAX_SHORTEN: usize = 2;
 const MAX_CONTINUES: usize = 2;
 /// Times one turn is reminded that its plan has open items.
 const MAX_REMINDERS: usize = 1;
+/// The result of a step that needed an approval nobody was there to give.
+const NOBODY: &str = "Not run: this step needs the user's approval and nobody answered. Go on without it, and do not ask for it again in this turn. \
+    Look at files with read_file and search_files. To compute something from the data, write a small .py file and start it with launch_run: \
+    a run that does not print the goal metric does not use up the budget.";
+/// How often one turn of an AutoResearch loop is told that the loop is not finished.
+const MAX_PUSHES: usize = 2;
+/// How often one turn may write a run notice itself before the turn just ends there.
+const MAX_INVENTED: usize = 2;
+
+/// Where a reply starts to imitate a notice of Labmoss.
+fn invented_notice(content: &str) -> Option<usize> {
+    const MARK: &str = "[Labmoss notice";
+    content.match_indices(MARK).map(|(i, _)| i).find(|&i| content[..i].trim_end_matches([' ', '*', '>', '#', '`']).chars().last().is_none_or(|c| c == '\n'))
+}
 /// Tool calls cut off by the output limit in a row before the turn ends.
 const MAX_CUT_CALLS: usize = 3;
 const CUT_CALL: &str = "Not run: your reply hit the output limit, so this call is incomplete. Send it again in smaller parts. For a long file, write a short first version with write_file, then add the rest with edit_file.";
@@ -295,7 +309,8 @@ on something only the user can decide or provide.
 "#;
 
 const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the project folder (quick checks, pip installs, short scripts).
-  The shell is picked from the syntax: cmd.exe for plain program calls, Windows PowerShell 5.1 for PowerShell syntax,
+  A plain program call (python train.py --lr 0.1) starts directly, without a shell. Otherwise the shell is picked from
+  the syntax: cmd.exe, Windows PowerShell 5.1 for PowerShell syntax,
   and the bash of Git for Windows for Linux-style commands (grep, tail, ls -la, 2>/dev/null) when it is installed; a
   multi-line python -c runs from a .py file. Pass shell to force one. To look at files, prefer read_file and list_files
   over shell commands. For more than a few lines of Python, write a .py file and run it.
@@ -305,7 +320,8 @@ const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the 
   Never run interactive commands (huggingface-cli login, modal setup, wizards, anything waiting for a key): nothing
   can type into them. Hugging Face and Kaggle accounts already reach tracked runs; for other services ask the user.
   A command that goes quiet with no CPU use is reported as stuck within about 30 s: read the reason, then try another way.
-  Nothing runs as administrator. If a command truly needs that, give the user the exact command and the reason.
+  If Windows refuses access, or a command needs administrator rights, use what already works in the project folder first.
+  If it truly needs them, say so: the user can restart Labmoss as administrator from the chat's permission menu.
   Long training jobs belong in launch_run, not run_shell. A command that outlives its timeout is not killed: it keeps
   running in the background as a tracked local run, and you are notified when it ends.
 ";
@@ -591,6 +607,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let mut continued = 0usize;
     let mut cut_calls = 0usize;
     let mut reminded = 0usize;
+    let (mut pushed, mut invented) = (0usize, 0usize);
     // The step limit is reached: one last request without tools, for a summary.
     let mut closing = false;
 
@@ -676,7 +693,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             return Ok(TurnOutcome::default());
         }
 
-        let completion = match res {
+        let mut completion = match res {
             Ok(c) => c,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -722,6 +739,30 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             tools_enabled = false;
         }
 
+        // Results come from Labmoss. A model that writes the notice itself makes them up, and everything after
+        // it stands on that: none of it is kept, shown or run.
+        if let Some(at) = invented_notice(&completion.content) {
+            eprintln!("[agent] chat {chat_id}: {model} wrote a run notice itself; removed");
+            ctx.sink.take_back(completion.content.len() - at);
+            completion.content.truncate(at);
+            completion.tool_calls.clear();
+            if !closing && invented < MAX_INVENTED && parked.is_none() {
+                invented += 1;
+                if !completion.content.trim().is_empty() {
+                    messages.push(json!({"role": "assistant", "content": completion.content}));
+                }
+                messages.push(json!({"role": "user", "content": "[Labmoss] You wrote a Labmoss notice yourself. Its results are not real and were removed. \
+                    Only Labmoss reports how a run ended. If you wait for a run, end your turn now; otherwise go on with what you really know."}));
+                ctx.sink.text_delta("\n\n");
+                steps += 1;
+                continue;
+            }
+            if completion.content.trim().is_empty() {
+                ctx.sink.flush(true);
+                return Ok(TurnOutcome::default());
+            }
+        }
+
         let cut = completion.finish_reason.as_deref() == Some("length");
         if closing {
             ctx.sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.is_empty()));
@@ -748,6 +789,17 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 && !cut
                 && tools_enabled
                 && !completion.content.trim_end().ends_with('?');
+            // An AutoResearch loop goes on by itself: nobody is there to say so.
+            let go_on = (!more && !remind && is_notice && gate.mode().1 && parked.is_none() && !cut && tools_enabled && pushed < MAX_PUSHES)
+                .then(|| crate::agents::research::unfinished(&st, &ctx.project.id, &chat_id, pushed > 0))
+                .flatten();
+            if let Some(todo) = go_on {
+                pushed += 1;
+                messages.push(json!({"role": "assistant", "content": completion.content}));
+                messages.push(json!({"role": "user", "content": format!("[Labmoss] {todo}")}));
+                ctx.sink.text_delta("\n\n");
+                continue;
+            }
             if more || remind {
                 messages.push(json!({"role": "assistant", "content": completion.content}));
                 if !more {
@@ -958,14 +1010,17 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                         let go = match def.runs_on.as_ref().map(|_| gate.external(def)) {
                             None | Some(Ok(false)) => Ok(()),
                             Some(Err(e)) => Err(e),
-                            Some(Ok(true)) if ctx.sink.request_approval(&call.id, &cancel).await => Ok(()),
-                            Some(Ok(true)) => {
-                                if cancel.is_cancelled() {
-                                    return Ok(stopped(&mut ctx));
+                            Some(Ok(true)) => match ctx.sink.ask(&call.id, &cancel, gate.mode().1).await {
+                                chats::Answer::Yes => Ok(()),
+                                answer => {
+                                    if cancel.is_cancelled() {
+                                        return Ok(stopped(&mut ctx));
+                                    }
+                                    let text = if answer == chats::Answer::Nobody { NOBODY } else { "User denied this action" };
+                                    push_tool_result(&mut messages, &call.id, &call.name, text);
+                                    continue;
                                 }
-                                push_tool_result(&mut messages, &call.id, &call.name, "User denied this action");
-                                continue;
-                            }
+                            },
                         };
                         chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Sub-agent {agent} working"));
                         let writes = def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read;
@@ -1271,7 +1326,7 @@ async fn prompt_blocks(
                 + &crate::agents::skills::agents_block(&st)
                 + &crate::agents::skills::mentions(&st, &project, &user_text),
             sources: crate::papers::prompt_block(&st, &project.id) + &crate::datasets::prompt_block(&st, &project.id),
-            ar_used: if ar_on { crate::agents::research::used_in_chat(&st, &project.id, &chat_id) } else { 0 },
+            ar_used: if ar_on { crate::agents::research::used(&st, &project.id, &chat_id) } else { 0 },
             known_runs: compute::list_runs(&st, Some(&project.id)).ok().and_then(|runs| known_runs_line(&runs, &chat_id, &history_text)),
         }
     })
@@ -1574,8 +1629,12 @@ pub(crate) async fn guarded_with(
         crate::datasets::note_public(&g.st, &data).await;
         ask = crate::datasets::needs_upload(&g.st, &data);
     }
-    if ask && !sink.request_approval(id, cancel).await {
-        return (!cancel.is_cancelled()).then(|| "User denied this action".to_string());
+    if ask {
+        match sink.ask(id, cancel, ar_now).await {
+            chats::Answer::Yes => {}
+            chats::Answer::No => return (!cancel.is_cancelled()).then(|| "User denied this action".to_string()),
+            chats::Answer::Nobody => return Some(NOBODY.to_string()),
+        }
     }
 
     chats::emit_status(&g.app, &g.st, &g.chat_id, "running_tools", &format!("Running {name}"));
@@ -1842,14 +1901,10 @@ fn autoresearch_violation(st: &SharedState, project: &Project, chat_id: &str, ar
     let project = db::get_project(st, &project.id).unwrap_or_else(|_| project.clone());
     let goal = project.settings.goal.clone();
     let budget = goal.as_ref().and_then(|g| g.max_runs).unwrap_or(crate::agents::research::DEFAULT_MAX_RUNS) as usize;
-    let used = crate::agents::research::used_in_chat(st, &project.id, chat_id);
-    let launched = compute::list_runs(st, Some(&project.id))
-        .map(|v| v.iter().filter(|r| r.chat_id.as_deref() == Some(chat_id)).count())
-        .unwrap_or(0);
-    if used.max(launched) >= budget {
+    if crate::agents::research::used(st, &project.id, chat_id) >= budget {
         return Some(format!(
-            "AutoResearch budget reached ({budget} experiments in this chat). Do not launch more: write the final report \
-             (best result, what worked, what did not, next ideas). The user can raise the budget on the Research page."
+            "AutoResearch budget reached ({budget} runs in this chat). Do not launch more. If you changed code after the best run, call \
+             restore_code with that run, then write the final report (best result, what worked, what did not, next ideas). The user can raise the budget on the Research page."
         ));
     }
     if effective_backend(args, &project) == "kaggle" {
@@ -3183,7 +3238,7 @@ impl Tools {
             }
             "set_research_goal" => {
                 let mut p = db::get_project(&self.st, &self.project.id).map_err(|e| e.to_string())?;
-                crate::agents::research::tool_set_goal(&self.st, &mut p, args).map_err(|e| format!("{e:#}"))
+                crate::agents::research::tool_set_goal(&self.st, &mut p, args, db::get_chat(&self.st, &self.chat_id).is_ok_and(|c| c.autoresearch)).map_err(|e| format!("{e:#}"))
             }
             "record_experiment" => {
                 let p = db::get_project(&self.st, &self.project.id).map_err(|e| e.to_string())?;
@@ -3510,6 +3565,11 @@ impl Tools {
         let mut out = format!("Launched run {}.\n{desc}", run.id);
         if run.status == "waiting_user" {
             out.push_str("\nThe user must open the Colab notebook and press Run all before it starts.");
+        }
+        if db::get_chat(&self.st, &self.chat_id).is_ok_and(|c| c.autoresearch) {
+            if let Some(note) = crate::agents::research::launch_note(&self.st, &self.project, &self.chat_id) {
+                out.push_str(&format!("\n{note}"));
+            }
         }
         out.push_str(&format!(
             "\nCall wait_for_run with run_id \"{}\" and end your turn; you will be notified with the results when it finishes.",
@@ -4942,6 +5002,15 @@ mod tests {
         assert!(lean.len() < schemas_for(&p, false).len());
         assert!(!lean_tools("low", true) && !lean_tools("medium", false));
         assert!(schemas_for_turn(&p, true, true).iter().any(|t| t["function"]["name"] == "propose_plan"));
+    }
+
+    #[test]
+    fn a_notice_the_model_wrote_is_found() {
+        assert_eq!(invented_notice("Waiting.\n\n[Labmoss notice — data] acc 0.957"), Some(10));
+        assert_eq!(invented_notice("[Labmoss notice"), Some(0));
+        assert_eq!(invented_notice("a\n**[Labmoss notice"), Some(4));
+        assert_eq!(invented_notice("I got a [Labmoss notice about the run."), None);
+        assert_eq!(invented_notice("Nothing here."), None);
     }
 
     #[test]

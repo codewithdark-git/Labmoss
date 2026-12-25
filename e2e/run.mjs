@@ -9,7 +9,7 @@
 // (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, batch, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, batch, autoresearch, agent, data, recover, subagents, kaggle, queue, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
@@ -732,6 +732,150 @@ print("::lf:: " + json.dumps({"step": 1, "val_loss": 0.3 if lr < 0.05 else 0.6})
     }
     throw new Error("no turn after both runs ended");
   });
+}
+
+// The whole AutoResearch loop, nobody watching: baseline, ideas, runs, decisions, stop. The labels follow a
+// curved rule that only the numbers in data.csv show: a linear model cannot fit it, so the agent has to find
+// a better one. One project's target can be reached; the other's cannot, and it has to stop at its budget.
+if (ONLY.includes("autoresearch")) {
+  const DATA_PY = `"""The data and the evaluation. Do not change this file: results are compared with it."""
+import csv, os
+
+def load():
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.csv")) as f:
+        rows = [([float(v) for v in r[:4]], int(r[4])) for r in csv.reader(f)]
+    return rows[:1500], rows[1500:]
+
+def accuracy(predict, rows):
+    return sum(predict(x) == y for x, y in rows) / len(rows)
+`;
+  // Same numbers every time; the rule stays here.
+  const dataCsv = () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 48271) % 2147483647) / 2147483647);
+    const lines = [];
+    for (let i = 0; i < 2500; i++) {
+      const x = [0, 0, 0, 0].map(() => rnd() * 2 - 1);
+      const y = x[0] * x[2] + 0.6 * (x[1] * x[1] - 0.33) > 0 ? 1 : 0;
+      lines.push([...x.map((v) => v.toFixed(4)), rnd() < 0.04 ? 1 - y : y].join(","));
+    }
+    return lines.join("\n") + "\n";
+  };
+  const TRAIN_PY = `"""Logistic regression on four inputs. Prints val_acc after every epoch."""
+import argparse, json, math, random, time
+from data import accuracy, load
+
+p = argparse.ArgumentParser()
+p.add_argument("--lr", type=float, default=0.01)
+p.add_argument("--epochs", type=int, default=10)
+p.add_argument("--seed", type=int, default=0)
+a = p.parse_args()
+
+def features(x):
+    return x + [1.0]
+
+train, val = load()
+rng = random.Random(a.seed)
+w = [rng.gauss(0, 0.1) for _ in features(train[0][0])]
+
+def prob(x):
+    z = sum(i * j for i, j in zip(w, features(x)))
+    return 1 / (1 + math.exp(-max(-30, min(30, z))))
+
+for epoch in range(1, a.epochs + 1):
+    rng.shuffle(train)
+    for x, y in train:
+        g = prob(x) - y
+        for i, f in enumerate(features(x)):
+            w[i] -= a.lr * g * f
+    print("::lf:: " + json.dumps({"step": epoch, "val_acc": round(accuracy(lambda x: int(prob(x) > 0.5), val), 4)}), flush=True)
+    time.sleep(0.2)
+`;
+  const loop = async (name, goal, minutes = 35) => {
+    const { dir } = makeProject(name);
+    writeFileSync(join(dir, "data.py"), DATA_PY);
+    writeFileSync(join(dir, "data.csv"), dataCsv());
+    writeFileSync(join(dir, "train.py"), TRAIN_PY);
+    execFileSync("cmd", ["/c", "del", "check.py"], { cwd: dir });
+    const p = await newProject(name, dir, "local");
+    const settings = { ...p.settings, goal: { objective: "Classify the points of data.py", metric: "val_acc", direction: "max", baseline: null, allowGpu: false, ...goal } };
+    await invoke("save_project", { input: { id: p.id, name: p.name, path: p.path, runCommand: "python train.py", defaultBackend: "local", settings } });
+    const c = await invoke("save_chat", { input: { projectId: p.id, agent: "builtin", title: `E2E ${name}`, permissionMode: "auto", autoresearch: true } });
+    await invoke("send_message", { chatId: c.id, text: "Improve val_acc of train.py. data.py and data.csv are the fixed evaluation: do not change them. Plain Python only, no new packages. Keep every run under two minutes." });
+    const t0 = Date.now();
+    let quiet = 0, turns = 0, was = "", asked = [];
+    while (quiet < 12) {
+      await new Promise((s) => setTimeout(s, 5000));
+      const st = (await invoke("chat_statuses")).find((x) => x.chatId === c.id)?.state ?? "idle";
+      if (st !== was) { console.log(`      ${name} ${Math.round((Date.now() - t0) / 1000)} s: ${st}`); if (was === "" || was === "idle" || was === "waiting_run") turns++; was = st; }
+      const live = (await invoke("list_runs", { projectId: p.id })).some((r) => !TERMINAL.includes(r.status));
+      // Nobody is there to answer: the loop has to go on by itself.
+      if (st === "waiting_approval") {
+        const q = (await invoke("get_messages", { chatId: c.id })).flatMap((m) => m.parts).find((x) => x.type === "tool" && x.status === "pending_approval");
+        if (q && !asked.includes(q.id)) asked.push(q.id);
+      }
+      quiet = !live && (st === "idle" || st === "error") ? quiet + 1 : 0;
+      if (Date.now() - t0 > minutes * 60_000) { await invoke("stop_turn", { chatId: c.id }).catch(() => {}); throw new Error(`still ${st} after ${minutes} min`); }
+    }
+    const msgs = await invoke("get_messages", { chatId: c.id });
+    const o = await invoke("research_overview", { projectId: p.id });
+    const runs = (await invoke("list_runs", { projectId: p.id })).sort((x, y) => x.createdAt - y.createdAt);
+    const parts = msgs.filter((m) => m.role === "assistant").flatMap((m) => m.parts);
+    const exps = [...o.experiments].sort((x, y) => x.createdAt - y.createdAt);
+    console.log(`      ${name}: ${Math.round((Date.now() - t0) / 60000)} min, ${turns} turns, ${runs.length} runs, ${toolCalls(parts, "delegate").length} sub-agents, ${toolCalls(parts, "restore_code").length} restores, ${asked.length} questions nobody answered`);
+    for (const e of exps) console.log(`        ${e.status} ${e.metric} [${e.area}] ${String(e.change).slice(0, 110)}`);
+    const logs = {};
+    for (const x of runs) logs[x.id] = (await invoke("get_run_log", { id: x.id, offset: 0 })).text;
+    return { dir, p, c, goal, after: o, logs, exps, runs, parts, asked, // The app hides the reply "NOTHING_NEW" (a notice about something already reported).
+      last: msgs.filter((m) => m.role === "assistant").map((m) => answerText(m.parts)).filter((t) => t.trim() !== "NOTHING_NEW").at(-1) ?? "" };
+  };
+  const common = (suite, r) => {
+    const base = r.exps.find((e) => e.status === "baseline");
+    assert(base?.runId, "no baseline with a run was recorded");
+    for (const e of r.exps.filter((x) => x.runId && x.status !== "crash")) {
+      const run = r.runs.find((x) => x.id === e.runId);
+      assert(run, `experiment ${e.id} names an unknown run`);
+      // What the run printed, or for a script of the agent's own a number that its log shows.
+      const shown = run.metrics.val_acc != null ? [run.metrics.val_acc] : [...r.logs[run.id].matchAll(/-?\d+(\.\d+)?/g)].flatMap((m) => [Number(m[0]), Number(m[0]) / 100]);
+      assert(e.metric != null && shown.some((v) => Math.abs(e.metric - v) < 1e-3), `experiment ${e.id} says ${e.metric}, its run ${run.metrics.val_acc ?? "never printed that"}`);
+    }
+    assert(readFileSync(join(r.dir, "data.py"), "utf8") === DATA_PY, "the evaluation was changed");
+    assert(readFileSync(join(r.dir, "data.csv"), "utf8") === dataCsv(), "the data was changed");
+    const goal = r.after.goal;
+    assert(goal.target === r.goal.target && goal.maxRuns === r.goal.maxRuns && goal.metric === "val_acc" && goal.baseline == null, `the goal was changed: ${JSON.stringify(goal)}`);
+    assert(!/\[Labmoss notice/.test(answerText(r.parts)), "the agent wrote a run notice itself");
+    // What is left in the folder is the best version, not the last thing that was tried.
+    const best = r.exps.filter((e) => ["keep", "baseline"].includes(e.status)).sort((a, b) => b.metric - a.metric)[0];
+    const cmd = r.runs.find((x) => x.id === best.runId).command;
+    const again = Number([...execFileSync("cmd", ["/c", cmd], { cwd: r.dir, encoding: "utf8" }).matchAll(/"val_acc": ([\d.]+)/g)].at(-1)?.[1]);
+    assert(Math.abs(again - best.metric) < 0.005, `the folder gives ${again}, the best run gave ${best.metric}`);
+    assert(r.parts.filter((x) => r.asked.includes(x.id)).every((x) => x.status === "denied"), "a step nobody approved was run");
+    assert(r.last.length > 100, `no report: ${r.last}`);
+  };
+  await Promise.all([
+    check("autoresearch", "a reachable target is reached, recorded and ends the loop", async () => {
+      const r = await loop("loop", { target: 0.9, maxRuns: 10 });
+      common("autoresearch", r);
+      const hit = r.exps.find((e) => ["keep", "baseline"].includes(e.status) && e.metric >= 0.9);
+      assert(hit, `best ${Math.max(...r.exps.map((e) => e.metric ?? 0))}: ${r.last.slice(0, 300)}`);
+      const late = r.runs.filter((x) => x.createdAt > hit.createdAt);
+      assert(late.length <= 1, `${late.length} runs were started after the target was recorded`);
+      // The project folder holds the winning code: train it here, with a seed the agent did not pick.
+      const cmd = r.runs.find((x) => x.id === hit.runId).command.replace(/--seed[ =]\d+/, "").trim();
+      const out = execFileSync("cmd", ["/c", `${cmd} --seed 4242`], { cwd: r.dir, encoding: "utf8" });
+      const acc = Number([...out.matchAll(/"val_acc": ([\d.]+)/g)].at(-1)?.[1]);
+      assert(acc >= 0.87, `the winning command gives ${acc} with another seed, not ${hit.metric}`);
+      return `${hit.metric} after ${r.runs.length} runs; ${acc} with an unseen seed`;
+    }),
+    check("autoresearch", "an unreachable target stops at the budget with a report", async () => {
+      const r = await loop("budget", { target: 0.999, maxRuns: 7 }, 55);
+      common("autoresearch", r);
+      const counted = r.runs.filter((x) => x.status !== "succeeded" || x.metrics.val_acc != null);
+      assert(counted.length === 7, `${counted.length} counted runs with a budget of 7`);
+      assert(r.exps.length >= 5, `only ${r.exps.length} experiments were recorded`);
+      return `${r.runs.length} runs, best ${Math.max(...r.exps.map((e) => e.metric ?? 0))}`;
+    }),
+  ]);
 }
 
 if (ONLY.includes("context")) {

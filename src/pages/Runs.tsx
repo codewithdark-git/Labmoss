@@ -13,7 +13,7 @@ import {
 import { useApp } from "../lib/store";
 import { BACKEND_LABEL, backendLabel } from "../lib/labels";
 import {
-  RUN_STATUS_TEXT, acceleratorLabel, findChat, isTerminalRun, openChatAnywhere, runLabel, useChatStatus, useLive,
+  RUN_STATUS_TEXT, acceleratorLabel, findChat, isTerminalRun, openChatAnywhere, openRunAnywhere, runLabel, useChatStatus, useLive,
 } from "../lib/status";
 import {
   Button, Dot, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, Kbd, Notice, PageHeader, RelTime, SectionHeader, Segmented, Skeleton, Status, Toggle, Tooltip, cn,
@@ -981,6 +981,18 @@ export default function Runs() {
     // Only when nothing was asked for: a link to a run that was deleted must not show another run in its place.
     if (!runId && runs.length) useApp.setState({ runId: runs[0].id });
   }, [runs, runId]);
+
+  // A link to a run that is not in this list: it belongs to another project, or it is older than the list goes.
+  useEffect(() => {
+    if (!runs || !runId || runs.some((r) => r.id === runId)) return;
+    let alive = true;
+    api.getRun(runId).then((r) => {
+      if (!alive) return;
+      if (r.projectId === projectId) upsert(r);
+      else void openRunAnywhere(r);
+    }).catch(() => { /* deleted: the page says so */ });
+    return () => { alive = false; };
+  }, [runs, runId, projectId, upsert]);
 
   const anyLive = !!runs?.some((r) => isLive(r.status));
   // Live clocks tick every second; relative times only need a slow refresh.

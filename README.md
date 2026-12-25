@@ -8,6 +8,14 @@
 
 **[Download Labmoss →](https://github.com/codewithdark-git/Labmoss/releases/latest)** for Windows 10 and 11.
 
+Or install it from PowerShell. The script checks the download against the SHA-256 that GitHub lists:
+
+```powershell
+irm https://raw.githubusercontent.com/codewithdark-git/Labmoss/main/install.ps1 | iex
+```
+
+*The installer is not signed yet, so Windows SmartScreen may warn about one downloaded with a browser. The code and the [build](.github/workflows/release.yml) are public.*
+
 *Labmoss was called LabForge until version 0.5.0. Installing it replaces LabForge and keeps your projects, chats and keys.*
 
 ## Why Labmoss

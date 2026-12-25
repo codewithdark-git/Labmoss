@@ -180,7 +180,7 @@ const chatDir = new Map<string, Chat>();
 let dirLoad: Promise<void> | null = null;
 
 async function loadChatDir() {
-  const projects = useApp.getState().projects.length ? useApp.getState().projects : await api.listProjects().catch(() => []);
+  const projects = await api.listProjects().catch(() => useApp.getState().projects);
   const lists = await Promise.allSettled(projects.map((p) => api.listChats(p.id)));
   for (const r of lists) if (r.status === "fulfilled") for (const c of r.value) chatDir.set(c.id, c);
   useLive.setState({ chats: Object.fromEntries(chatDir) });
@@ -201,19 +201,22 @@ export async function findChat(chatId: string, fresh = false): Promise<Chat | nu
 
 /** Open a chat even if it belongs to another project. */
 export async function openChatAnywhere(chatId: string) {
-  const app = useApp.getState();
   const chat = await findChat(chatId);
-  if (chat && chat.projectId !== app.projectId) app.selectProject(chat.projectId);
+  await enterProject(chat?.projectId);
   useApp.getState().openChat(chatId);
 }
 
 /** Open a run on the Runs page, switching project first when needed. */
-export function openRunAnywhere(run: Pick<Run, "id" | "projectId">) {
-  const app = useApp.getState();
-  if (run.projectId && run.projectId !== app.projectId && app.projects.some((p) => p.id === run.projectId)) {
-    app.selectProject(run.projectId);
-  }
+export async function openRunAnywhere(run: Pick<Run, "id" | "projectId">) {
+  await enterProject(run.projectId);
   useApp.getState().openRun(run.id);
+}
+
+/** Switch to a project, also one the list on screen does not have yet (made by an agent or a moment ago). */
+async function enterProject(id: string | null | undefined) {
+  if (!id || id === useApp.getState().projectId) return;
+  if (!useApp.getState().projects.some((p) => p.id === id)) await useApp.getState().refreshProjects().catch(() => []);
+  if (useApp.getState().projects.some((p) => p.id === id)) useApp.getState().selectProject(id);
 }
 
 // ---------- feeds ----------

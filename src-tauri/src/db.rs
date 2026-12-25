@@ -212,6 +212,9 @@ pub struct ResearchGoal {
     pub max_runs: Option<u32>,
     /// AutoResearch may use Kaggle GPUs (otherwise it runs CPU-only on Kaggle).
     pub allow_gpu: bool,
+    /// The agent set this goal, not the user.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
 }
 
 fn row_project(r: &rusqlite::Row) -> rusqlite::Result<Project> {

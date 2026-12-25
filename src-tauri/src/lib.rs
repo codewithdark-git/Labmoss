@@ -11,6 +11,7 @@ pub mod compute;
 pub mod datasets;
 pub mod db;
 pub mod files;
+pub mod elevate;
 pub mod failure;
 pub mod git;
 pub mod health;
@@ -49,6 +50,7 @@ use state::{AppState, SharedState};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    elevate::wait_for_old();
     tauri::Builder::default()
         // First: a second start only brings the running window forward.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -101,6 +103,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            elevate::app_is_admin,
+            elevate::restart_as_admin,
             // core
             commands::get_settings,
             commands::set_setting,

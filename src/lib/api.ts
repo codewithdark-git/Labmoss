@@ -437,6 +437,8 @@ export const api = {
   // runs
   launchRun: (input: LaunchInput) => invoke<Run>("launch_run", { input }),
   listRuns: (projectId?: string) => invoke<Run[]>("list_runs", { projectId }),
+  isAdmin: () => invoke<boolean>("app_is_admin"),
+  restartAsAdmin: () => invoke<void>("restart_as_admin"),
   getRun: (id: string) => invoke<Run>("get_run", { id }),
   getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
   /** `from`: how many points are here already; only later ones come back. */

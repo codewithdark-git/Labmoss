@@ -129,13 +129,15 @@ pub struct TurnSink {
     pub msg: Message,
     last_flush: Instant,
     last_save: Instant,
+    /// A question of this turn got no answer in time.
+    unanswered: bool,
     /// Set for work inside a turn (a sub-agent on a CLI): updates go here instead of the chat.
     watch: Option<Box<dyn Fn(&Message) + Send + Sync>>,
 }
 
 impl TurnSink {
     pub fn new(app: AppHandle, state: SharedState, msg: Message) -> Self {
-        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), last_save: Instant::now() - Duration::from_secs(5), watch: None }
+        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), last_save: Instant::now() - Duration::from_secs(5), unanswered: false, watch: None }
     }
 
     /// A sink that is never saved or shown as a message; `watch` sees every update.
@@ -172,6 +174,23 @@ impl TurnSink {
             self.msg.parts.push(Part::Text { text: s.to_string() });
         }
         self.flush(false);
+    }
+
+    /// Take back the last `bytes` of the answer so far.
+    pub fn take_back(&mut self, mut bytes: usize) {
+        while let Some(Part::Text { text }) = self.msg.parts.last_mut().filter(|_| bytes > 0) {
+            if text.len() > bytes {
+                let mut keep = text.len() - bytes;
+                while !text.is_char_boundary(keep) {
+                    keep -= 1;
+                }
+                text.truncate(keep);
+                break;
+            }
+            bytes -= text.len();
+            self.msg.parts.pop();
+        }
+        self.flush(true);
     }
 
     pub fn reasoning_delta(&mut self, s: &str) {
@@ -259,8 +278,10 @@ impl TurnSink {
         let _ = self.app.emit("chat://update", &self.msg);
     }
 
-    /// Ask the user to approve tool call `call_id`. Resolves false on deny or cancel.
-    pub async fn request_approval(&mut self, call_id: &str, cancel: &CancellationToken) -> bool {
+    /// Ask the user to approve tool call `call_id`; No on deny or cancel. `alone` when nobody may be at the
+    /// PC (AutoResearch): no answer in time is a no as well, so one question does not hold up the loop until
+    /// the morning. Once nobody answered, later questions of the turn wait only briefly.
+    pub async fn ask(&mut self, call_id: &str, cancel: &CancellationToken, alone: bool) -> Answer {
         self.tool_update(call_id, "pending_approval", None);
         emit_status(&self.app, &self.state, &self.msg.chat_id, "waiting_approval", "Waiting for your approval");
         let (tx, rx) = oneshot::channel();
@@ -269,17 +290,42 @@ impl TurnSink {
             if let Some(t) = turns.get_mut(&self.msg.chat_id) {
                 t.approvals.insert(call_id.to_string(), tx);
             } else {
-                return false;
+                return Answer::No;
             }
         }
-        let ok = tokio::select! {
-            r = rx => r.unwrap_or(false),
-            _ = cancel.cancelled() => false,
+        let wait = if self.unanswered { ASK_AGAIN } else { ASK_ALONE };
+        let answer = tokio::select! {
+            r = rx => if r.unwrap_or(false) { Answer::Yes } else { Answer::No },
+            _ = cancel.cancelled() => Answer::No,
+            _ = tokio::time::sleep(wait), if alone => Answer::Nobody,
         };
-        self.tool_update(call_id, if ok { "running" } else { "denied" }, if ok { None } else { Some("Denied by user") });
+        if answer == Answer::Nobody {
+            self.unanswered = true;
+            if let Some(t) = self.state.turns.lock().unwrap().get_mut(&self.msg.chat_id) {
+                t.approvals.remove(call_id);
+            }
+        }
+        match answer {
+            Answer::Yes => self.tool_update(call_id, "running", None),
+            Answer::No => self.tool_update(call_id, "denied", Some("Denied by user")),
+            Answer::Nobody => self.tool_update(call_id, "denied", Some("Not run: nobody answered, so the loop went on without it.")),
+        }
         emit_status(&self.app, &self.state, &self.msg.chat_id, "running_tools", "Working");
-        ok
+        answer
     }
+}
+
+/// How long an AutoResearch loop waits for an answer, and after one that did not come.
+const ASK_ALONE: Duration = Duration::from_secs(120);
+const ASK_AGAIN: Duration = Duration::from_secs(20);
+
+/// What came of asking for approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+    /// Nobody answered in time.
+    Nobody,
 }
 
 /// Everything an agent adapter needs for one turn.
