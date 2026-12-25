@@ -4,7 +4,7 @@
 
 **A research lab on your desktop.** Labmoss is an open-source Windows app where you chat with an AI research agent that reads your code, runs experiments on your PC or on a free Kaggle GPU, and reports the results back in plain language when each run finishes.
 
-![Labmoss: a chat with the research agent inside a project](docs/screenshots/chat-dark.png)
+![Labmoss: an AutoResearch loop reports what it kept and what it dropped, with the Overview panel beside it](docs/screenshots/chat-dark.png)
 
 **[Download Labmoss →](https://github.com/codewithdark-git/Labmoss/releases/latest)** for Windows 10 and 11.
 
@@ -34,10 +34,14 @@ irm https://raw.githubusercontent.com/codewithdark-git/Labmoss/main/install.ps1 
 
 | | |
 |---|---|
-| ![Home: projects and the Kaggle GPU quota](docs/screenshots/home-dark.png) | ![Runs: run list, timeline and metric chart](docs/screenshots/runs-dark.png) |
-| ![Research: goal, progress chart and experiments](docs/screenshots/research-dark.png) | ![Skills in the light theme](docs/screenshots/skills-light.png) |
+| ![Home: the week at a glance, projects and the Kaggle GPU quota](docs/screenshots/home-dark.png) | ![Runs: timeline, metric chart, log and what the run used](docs/screenshots/runs-dark.png) |
+| ![Research: goal, progress chart, the next step and every experiment](docs/screenshots/research-dark.png) | ![The skill library: read a skill, then install it](docs/screenshots/library-light.png) |
 
-![The chat in the light theme](docs/screenshots/chat-light.png)
+![The chat in the light Ocean theme](docs/screenshots/chat-light.png)
+
+Six colour themes, each light and dark:
+
+![Moss, Ocean, Orchid, Ember, Midnight and Graphite](docs/screenshots/themes.png)
 
 ## Features
 
