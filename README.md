@@ -87,15 +87,7 @@ irm https://raw.githubusercontent.com/codewithdark-git/Labmoss/main/install.ps1 
 ### Skills and sub-agents
 - Skills are `SKILL.md` playbooks (Agent Skills format). Five come bundled; create your own, or browse the Labmoss library and any public GitHub repository, read a skill and install it, for every project or one.
 - Type **/** in the message box to pick a skill or an agent.
-- The same from a terminal. The command shows what it installs and asks first:
-
-  ```bash
-  npx labmoss debug-training            # from the Labmoss library
-  npx labmoss owner/repo                # from any GitHub repository
-  npx labmoss list
-  ```
-
-  The [library](library/README.md) has skills, agents and plugins for ML work. See [cli/README.md](cli/README.md) for every option.
+- The [library](library/README.md) has skills, agents and plugins for ML work.
 - The agent can hand a self-contained task to a sub-agent (researcher, explorer, reviewer, or your own) and gets back only the answer. Each one can have its own model, or run on an agent you have installed (Claude Code, Codex, OpenCode, Pi), held to the tools you gave it.
 - Sub-agents that only read work at the same time, up to four at once, so a big question is split into parts instead of answered one step after another.
 

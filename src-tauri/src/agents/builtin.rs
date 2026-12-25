@@ -2182,13 +2182,15 @@ fn not_git(path: &Path) -> Result<(), String> {
     if hit {
         return Err("Files inside .git cannot be edited. Use git commands with run_shell instead.".into());
     }
-    // Git also takes a plain folder with HEAD, objects and refs for a repository and obeys its config.
+    // Git also takes a plain folder with HEAD, objects and refs for a repository and obeys its config. A
+    // file `commondir` stands in for the last two, by naming another folder that has them.
     let same = |a: &str, b: &str| a.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).eq_ignore_ascii_case(b);
     for dir in path.ancestors().skip(1) {
         let Some(first) = path.strip_prefix(dir).ok().and_then(|r| r.components().next()) else { continue };
         let first = first.as_os_str().to_string_lossy();
-        let part = ["HEAD", "objects", "refs", "config", "hooks"].iter().any(|n| same(&first, n));
-        if part && ["HEAD", "objects", "refs"].iter().all(|n| same(&first, n) || dir.join(n).exists()) {
+        let part = ["HEAD", "objects", "refs", "config", "config.worktree", "hooks", "info", "packed-refs"].iter().any(|n| same(&first, n));
+        let has = |n: &str| same(&first, n) || dir.join(n).exists();
+        if same(&first, "commondir") || (part && has("HEAD") && (has("commondir") || (has("objects") && has("refs")))) {
             return Err("This would make or change a git repository's own files. Use git commands with run_shell instead.".into());
         }
     }
@@ -5044,6 +5046,13 @@ mod tests {
         std::fs::write(d.join("HEAD"), "ref: refs/heads/main").unwrap();
         assert!(not_git(&d.join("config")).is_err() && not_git(&d.join("hooks/pre-commit")).is_err());
         assert!(not_git(&d.join("train.py")).is_ok() && not_git(&d.join("src/config")).is_ok());
+        // The same through `commondir`.
+        let w = d.join("w");
+        std::fs::create_dir_all(&w).unwrap();
+        assert!(not_git(&w.join("HEAD")).is_ok());
+        assert!(not_git(&w.join("commondir")).is_err() && not_git(&w.join("CommonDir.")).is_err());
+        std::fs::write(w.join("commondir"), "../other").unwrap();
+        assert!(not_git(&w.join("HEAD")).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

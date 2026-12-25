@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// npx labmoss <name>: installs skills, agents and plugins into the Labmoss app. No dependencies.
+// node cli/labmoss.mjs <name>: installs skills, agents and plugins into the Labmoss app. No dependencies.
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -303,8 +303,8 @@ async function installed(opt) {
 }
 
 async function remove(name, opt) {
-  if (!validName(name ?? "")) fail("Which one? npx labmoss remove <name>");
-  const hit = (await installed(opt)).find((i) => i.name === name) ?? fail(`"${name}" is not installed. See npx labmoss list.`);
+  if (!validName(name ?? "")) fail("Which one? node cli/labmoss.mjs remove <name>");
+  const hit = (await installed(opt)).find((i) => i.name === name) ?? fail(`"${name}" is not installed. See node cli/labmoss.mjs list.`);
   console.log(`${hit.kind} ${hit.name}\n  ${hit.path}`);
   if (!opt.yes && !["y", "yes"].includes(await ask("Delete it? (y/N) "))) return console.log("Nothing deleted.");
   await rm(hit.path, { recursive: true });
@@ -313,11 +313,11 @@ async function remove(name, opt) {
 
 const HELP = `Skills, agents and plugins for Labmoss.
 
-  npx labmoss <name>              from the Labmoss library
-  npx labmoss owner/repo[/path]   from GitHub
-  npx labmoss ./folder            from this PC
-  npx labmoss list
-  npx labmoss remove <name>
+  node cli/labmoss.mjs <name>              from the Labmoss library
+  node cli/labmoss.mjs owner/repo[/path]   from GitHub
+  node cli/labmoss.mjs ./folder            from this PC
+  node cli/labmoss.mjs list
+  node cli/labmoss.mjs remove <name>
 
   --project   only for the project in this folder (skills)
   --all       everything a repository has

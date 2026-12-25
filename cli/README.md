@@ -3,12 +3,12 @@
 Installs skills, agents and plugins into the [Labmoss](https://github.com/codewithdark-git/Labmoss) desktop app.
 
 ```
-npx labmoss debug-training              from the Labmoss library
-npx labmoss owner/repo                  from any GitHub repository
-npx labmoss owner/repo/path/to/skill    one folder of it
-npx labmoss ./my-skill                  a folder on this PC
-npx labmoss list                        what is installed
-npx labmoss remove debug-training
+node cli/labmoss.mjs debug-training              from the Labmoss library
+node cli/labmoss.mjs owner/repo                  from any GitHub repository
+node cli/labmoss.mjs owner/repo/path/to/skill    one folder of it
+node cli/labmoss.mjs ./my-skill                  a folder on this PC
+node cli/labmoss.mjs list                        what is installed
+node cli/labmoss.mjs remove debug-training
 ```
 
 | Option | |

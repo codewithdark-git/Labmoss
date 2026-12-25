@@ -1,6 +1,6 @@
 # Labmoss library
 
-Skills, agents and plugins that `npx labmoss <name>` installs.
+Skills, agents and plugins you can install from inside Labmoss.
 
 | Name | | What it does |
 |---|---|---|

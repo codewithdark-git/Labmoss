@@ -136,7 +136,6 @@ export default function LibraryDialog({ onClose, onInstalled }: { onClose: () =>
           )}
         </div>
       </div>
-      <p className="pt-3 text-xs text-fg-subtle">The same from a terminal: <code className="font-mono text-fg-muted">npx labmoss {shelf?.source.kind === "github" ? `${shelf.source.owner}/${shelf.source.repo}` : picked?.label ?? "name"}</code></p>
     </Modal>
   );
 }
