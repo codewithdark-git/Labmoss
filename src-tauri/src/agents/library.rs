@@ -334,6 +334,9 @@ async fn install(st: &AppState, source: &Source, main: &str, label: &str, scope:
         };
         files.push((rel.to_string(), bytes));
     }
+    // The text that was shown is written last, so no other file can take its place.
+    let shown = main.rsplit('/').next().unwrap_or(main).to_string();
+    files.sort_by_key(|(p, _)| *p == shown);
     let dir = skills::target_dir(st, scope, project.as_ref())?;
     swap_in(&dir, &o.name, &files)?;
     Ok(o.name)

@@ -370,9 +370,15 @@ pub fn get_run_log(state: State<'_, SharedState>, id: String, offset: u64) -> Cm
 
 /// Async: reads the metrics file off the UI thread (only the new lines are parsed).
 #[tauri::command]
-pub async fn get_run_metrics(state: State<'_, SharedState>, id: String) -> CmdResult<Vec<MetricPoint>> {
+pub async fn get_run_metrics(state: State<'_, SharedState>, id: String, from: Option<usize>) -> CmdResult<Vec<MetricPoint>> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || compute::read_metrics(&st, &id)).await.map_err(err)
+    // `from`: how many points the page has already. A long run sends only what is new.
+    tokio::task::spawn_blocking(move || {
+        let mut v = compute::read_metrics(&st, &id);
+        v.split_off(from.unwrap_or(0).min(v.len()))
+    })
+    .await
+    .map_err(err)
 }
 
 #[tauri::command]

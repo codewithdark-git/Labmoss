@@ -485,7 +485,7 @@ export default function Composer({
                   aria-label="Send"
                   className={cn(
                     `inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,transform] duration-150 ${FOCUS_RING} focus-visible:ring-offset-2 focus-visible:ring-offset-raised`,
-                    canSend ? "bg-fg text-bg hover:bg-fg/85 active:scale-95" : "cursor-default bg-surface-3 text-fg-subtle",
+                    canSend ? "lf-primary active:scale-95" : "cursor-default bg-surface-3 text-fg-subtle",
                   )}
                 >
                   {sending ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}

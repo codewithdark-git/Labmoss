@@ -1,3 +1,4 @@
+import { applyLook, asMode, asPalette } from "./lib/theme";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./lib/api";
 import { useApp, type View } from "./lib/store";
@@ -55,8 +56,7 @@ function Workspace() {
     // Without settings there is no telling a first run from a returning user: keep the startup
     // frame and offer a retry, never fall through to onboarding.
     if (!settings) { setBootError(true); return; }
-    const theme = settings["ui.theme"];
-    if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+    applyLook(asMode(settings["ui.theme"]), asPalette(settings["ui.palette"]));
     if (!settings["onboarding.done"]) setView("onboarding");
     else setView("dashboard");
     setReady(true);
@@ -145,7 +145,7 @@ function Workspace() {
     <div className="flex h-full bg-chrome text-fg">
       <Sidebar onNewProject={() => setNewProject(true)} />
 
-      <div className="mb-2 mr-2 mt-px flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
+      <div className="mb-2 mr-2 mt-px flex min-w-0 flex-1 flex-col lf-glow overflow-hidden rounded-xl bg-bg shadow-sheet">
         <TopBar />
         <main
           ref={page}

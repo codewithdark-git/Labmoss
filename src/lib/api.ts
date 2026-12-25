@@ -439,7 +439,8 @@ export const api = {
   listRuns: (projectId?: string) => invoke<Run[]>("list_runs", { projectId }),
   getRun: (id: string) => invoke<Run>("get_run", { id }),
   getRunLog: (id: string, offset: number) => invoke<LogChunk>("get_run_log", { id, offset }),
-  getRunMetrics: (id: string) => invoke<MetricPoint[]>("get_run_metrics", { id }),
+  /** `from`: how many points are here already; only later ones come back. */
+  getRunMetrics: (id: string, from = 0) => invoke<MetricPoint[]>("get_run_metrics", { id, from }),
   runProgress: (id: string) => invoke<RunProgress>("run_progress", { id }),
   runCheckpoint: (id: string) => invoke<RunCheckpoint | null>("run_checkpoint", { id }),
   /** Exactly what a launch resuming this run would load. */

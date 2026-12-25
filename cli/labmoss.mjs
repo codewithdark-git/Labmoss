@@ -12,7 +12,7 @@ const MAX_FILES = 60;
 const MAX_BYTES = 1024 * 1024;
 /** Names the app's own agents have (checked against the app in its tests). */
 export const BUILTIN_AGENTS = [
-  "researcher", "explorer", "reviewer", "analyst", "paper-search", "web-search", "writer", "command-runner", "coder", "context-manager",
+  "researcher", "explorer", "reviewer", "analyst", "critic", "paper-search", "web-search", "writer", "command-runner", "coder", "context-manager",
 ];
 const TOOLS = {
   read: "read_file", grep: "search_files", glob: "list_files", ls: "list_files", edit: "edit_file", multiedit: "edit_file", write: "write_file",

@@ -128,13 +128,14 @@ pub struct TurnSink {
     state: SharedState,
     pub msg: Message,
     last_flush: Instant,
+    last_save: Instant,
     /// Set for work inside a turn (a sub-agent on a CLI): updates go here instead of the chat.
     watch: Option<Box<dyn Fn(&Message) + Send + Sync>>,
 }
 
 impl TurnSink {
     pub fn new(app: AppHandle, state: SharedState, msg: Message) -> Self {
-        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), watch: None }
+        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), last_save: Instant::now() - Duration::from_secs(5), watch: None }
     }
 
     /// A sink that is never saved or shown as a message; `watch` sees every update.
@@ -211,6 +212,7 @@ impl TurnSink {
 
     /// status: "running" | "done" | "error" | "denied" | "pending_approval"
     pub fn tool_update(&mut self, id: &str, status: &str, output: Option<&str>) {
+        let mut forced = true;
         for p in self.msg.parts.iter_mut() {
             if let Part::Tool { id: pid, status: pst, output: pout, started_at, ended_at, .. } = p {
                 if pid == id {
@@ -221,6 +223,8 @@ impl TurnSink {
                         "done" | "error" | "denied" => *ended_at = Some(now),
                         _ => {}
                     }
+                    // More output of a running step is progress, like text.
+                    forced = !(status == "running" && pst == "running");
                     *pst = status.to_string();
                     if let Some(o) = output {
                         *pout = Some(cap_output(o));
@@ -228,7 +232,7 @@ impl TurnSink {
                 }
             }
         }
-        self.flush(true);
+        self.flush(forced);
     }
 
     pub fn error(&mut self, text: &str) {
@@ -246,7 +250,12 @@ impl TurnSink {
             w(&self.msg);
             return;
         }
-        let _ = db::save_message(&self.state, &self.msg);
+        // Drawn at once, stored less often: writing a long answer to the database again for every few
+        // words holds up everything else that uses it. Every step's start and end is stored right away.
+        if force || self.last_save.elapsed() >= Duration::from_secs(1) {
+            self.last_save = Instant::now();
+            let _ = db::save_message(&self.state, &self.msg);
+        }
         let _ = self.app.emit("chat://update", &self.msg);
     }
 

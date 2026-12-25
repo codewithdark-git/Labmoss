@@ -536,9 +536,16 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
 
   const metricsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointsRef = useRef(0);
-  const loadMetrics = useCallback(() => {
-    api.getRunMetrics(run.id)
-      .then((p) => { pointsRef.current = p.length; setPoints(p); setMetricsError(null); })
+  const loadMetrics = useCallback((more = false) => {
+    const from = more ? pointsRef.current : 0;
+    api.getRunMetrics(run.id, from)
+      .then((p) => {
+        setMetricsError(null);
+        if (from && pointsRef.current !== from) return; // another load was quicker
+        pointsRef.current = from + p.length;
+        if (!from) setPoints(p);
+        else if (p.length) setPoints((old) => [...old, ...p]);
+      })
       .catch((e) => setMetricsError(`Could not read the metrics: ${errText(e)}`))
       .finally(() => setMetricsLoaded(true));
   }, [run.id]);
@@ -550,7 +557,7 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
       if (runId !== run.id || metricsTimer.current) return;
       // Reading every point again costs more the longer the run is: long runs are read less often.
       const wait = Math.min(15_000, 1500 + pointsRef.current / 4);
-      metricsTimer.current = setTimeout(() => { metricsTimer.current = null; loadMetrics(); }, wait);
+      metricsTimer.current = setTimeout(() => { metricsTimer.current = null; loadMetrics(true); }, wait);
     });
     return () => {
       if (metricsTimer.current) clearTimeout(metricsTimer.current);

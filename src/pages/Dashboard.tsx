@@ -1,5 +1,7 @@
 // Home: a greeting and a composer that starts a chat in any project, then the projects, the compute
 // actually in use (Kaggle GPU quota and runs, this PC only when it runs things) and recent activity.
+import type { CSSProperties } from "react";
+import { Activity, CircleCheck, CircleX, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   TriangleAlert, ArrowUp, Bell, CheckCircle2, ChevronDown, Folder, Loader2, Plus, RotateCcw, SquareTerminal, XCircle,
@@ -222,7 +224,7 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
               aria-label="Send"
               className={cn(
                 `inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,transform] duration-150 ${FOCUS_RING} focus-visible:ring-offset-2 focus-visible:ring-offset-raised`,
-                canSend ? "bg-fg text-bg hover:bg-fg/85 active:scale-95" : "cursor-default bg-surface-3 text-fg-subtle",
+                canSend ? "lf-primary active:scale-95" : "cursor-default bg-surface-3 text-fg-subtle",
               )}
             >
               {sending ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <ArrowUp className="size-4" aria-hidden />}
@@ -300,6 +302,34 @@ function ActivityFeed({ projectName }: { projectName: (chatId: string) => string
         </ul>
       )}
     </section>
+  );
+}
+
+// ---------- this week ----------
+
+/** The week at a glance: what runs, what ended well, what did not, and the GPU time it took. */
+function WeekStrip({ runs, active, now, gpuSeconds }: { runs: Run[] | null; active: number; now: number; gpuSeconds: number }) {
+  const since = now - 7 * 86_400_000;
+  const week = (runs ?? []).filter((r) => (r.endedAt ?? 0) >= since);
+  const n = (...s: string[]) => week.filter((r) => s.includes(r.status)).length;
+  const items = [
+    { label: "Running now", value: String(active), color: "var(--lf-accent)", icon: Activity },
+    { label: "Finished this week", value: String(n("succeeded")), color: "var(--lf-good)", icon: CircleCheck },
+    { label: "Failed this week", value: String(n("failed", "lost")), color: "var(--lf-danger)", icon: CircleX },
+    { label: "Kaggle GPU this week", value: formatHours(gpuSeconds), color: "var(--lf-accent-2)", icon: Zap },
+  ];
+  return (
+    <dl className="mt-10 grid grid-cols-2 gap-3 md:grid-cols-4">
+      {items.map(({ label, value, color, icon: Icon }) => (
+        <div key={label} className="flex items-center gap-3 rounded-xl bg-surface px-3 py-3 shadow-[0_0_0_1px_var(--lf-border)]">
+          <span className="lf-tile flex size-9 shrink-0 items-center justify-center rounded-lg" style={{ "--tile": color } as CSSProperties}><Icon className="size-4" aria-hidden /></span>
+          <div className="flex min-w-0 flex-col-reverse">
+            <dt className="truncate text-[11px] leading-4 text-fg-muted" title={label}>{label}</dt>
+            <dd className="tabular font-display text-[18px] font-semibold leading-6 text-fg">{runs ? value : "–"}</dd>
+          </div>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -554,14 +584,16 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
 
   return (
     <div className="lf-page-scroll flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-[760px] px-8 pb-20 pt-[12vh]">
+      <div className="mx-auto max-w-[820px] px-8 pb-20 pt-[9vh]">
         <div className="animate-lf-rise">
-          <h1 className="mb-6 text-center font-display text-[28px] font-medium leading-tight text-fg">What should we work on?</h1>
+          <h1 className="mb-6 text-center font-display text-[32px] font-semibold tracking-tight leading-tight text-fg">What should we work on?</h1>
           <HomeComposer cards={cards} onNewProject={onNewProject} />
           <ProviderNote />
         </div>
 
-        <div className="mt-14 space-y-10">
+        {hasProjects && <WeekStrip runs={runs} active={activeRuns.length} now={now} gpuSeconds={overview?.kaggle?.gpuSecondsWeek ?? 0} />}
+
+        <div className="mt-10 space-y-10">
           <section aria-labelledby="lf-home-projects">
             <SectionHeader
               id="lf-home-projects"

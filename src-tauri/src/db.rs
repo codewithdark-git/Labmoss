@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS runs(
   exit_code INTEGER, external_url TEXT, handle_json TEXT DEFAULT '{}', metrics_json TEXT DEFAULT '{}',
   note TEXT, gpu INTEGER DEFAULT 1, created_at INTEGER, started_at INTEGER, ended_at INTEGER);
 CREATE INDEX IF NOT EXISTS runs_project ON runs(project_id, created_at);
+CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
 CREATE TABLE IF NOT EXISTS notices(
   id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
   dedupe_key TEXT UNIQUE, created_at INTEGER, delivered_turn_id TEXT);

@@ -1,5 +1,8 @@
 // Chats: the open chat's transcript and composer. The chat's title and actions live in the top bar
 // (components/TopBar.tsx); model, permissions and tool approvals live in the composer.
+import { Activity, BookOpen, Bug, Database, FileText, Rocket, SlidersHorizontal, Trophy, type LucideIcon } from "lucide-react";
+import { partColor, type Part } from "../lib/theme";
+import type { CSSProperties } from "react";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { TriangleAlert, ArrowDown, Pause, Plus } from "lucide-react";
 import {
@@ -16,18 +19,19 @@ import { Dots } from "../components/StatusBadge";
 import Composer from "../components/Composer";
 import type { ToolPart } from "../components/ApprovalBar";
 
-const EXAMPLES: { title: string; prompt: string }[] = [
-  { title: "Understand the code", prompt: "Read the code and explain the training loop, the data pipeline and where the metrics are computed." },
-  { title: "Run it in the background", prompt: "Launch train.py on Kaggle and tell me when it finishes, with the final metrics." },
-  { title: "Instrument and smoke-test", prompt: "Add ::lf:: metric logging to train.py and run a short smoke test on this PC." },
-  { title: "Find what broke", prompt: "Look at my last failed run, find the cause in the log and propose a fix." },
+interface Example { title: string; prompt: string; icon: LucideIcon; part: Part }
+const EXAMPLES: Example[] = [
+  { title: "Understand the code", icon: BookOpen, part: "home", prompt: "Read the code and explain the training loop, the data pipeline and where the metrics are computed." },
+  { title: "Run it in the background", icon: Rocket, part: "runs", prompt: "Launch train.py on Kaggle and tell me when it finishes, with the final metrics." },
+  { title: "Instrument and smoke-test", icon: Activity, part: "settings", prompt: "Add ::lf:: metric logging to train.py and run a short smoke test on this PC." },
+  { title: "Find what broke", icon: Bug, part: "skills", prompt: "Look at my last failed run, find the cause in the log and propose a fix." },
 ];
 
-const INTERN_EXAMPLES: { title: string; prompt: string }[] = [
-  { title: "Fine-tune a model", prompt: "Fine-tune a small text classifier on the IMDB dataset from the Hub, smoke-test it, train it on Kaggle and push the checkpoint to my Hugging Face repo." },
-  { title: "Reproduce a paper", prompt: "Find a recent paper on efficient image classification, pick one idea we can test on CIFAR-10 here, and run baseline vs. the idea." },
-  { title: "Pick the right dataset", prompt: "Find three Hub datasets for sentiment analysis, inspect their columns and sizes, and recommend one for this project." },
-  { title: "Beat my best result", prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
+const INTERN_EXAMPLES: Example[] = [
+  { title: "Fine-tune a model", icon: SlidersHorizontal, part: "research", prompt: "Fine-tune a small text classifier on the IMDB dataset from the Hub, smoke-test it, train it on Kaggle and push the checkpoint to my Hugging Face repo." },
+  { title: "Reproduce a paper", icon: FileText, part: "papers", prompt: "Find a recent paper on efficient image classification, pick one idea we can test on CIFAR-10 here, and run baseline vs. the idea." },
+  { title: "Pick the right dataset", icon: Database, part: "settings", prompt: "Find three Hub datasets for sentiment analysis, inspect their columns and sizes, and recommend one for this project." },
+  { title: "Beat my best result", icon: Trophy, part: "runs", prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
 ];
 
 /** Last known message count per chat, so reopening a chat picks its layout before the transcript loads. */
@@ -425,7 +429,7 @@ export default function ChatPage() {
   // One agent does both: code and ML suggestions, interleaved (old ML Intern chats lead with ML).
   const examples = chat.agent === "mlintern"
     ? INTERN_EXAMPLES
-    : EXAMPLES.flatMap((ex, i) => (INTERN_EXAMPLES[i] ? [ex, INTERN_EXAMPLES[i]] : [ex])).slice(0, 6);
+    : EXAMPLES.flatMap((ex, i) => (INTERN_EXAMPLES[i] ? [ex, INTERN_EXAMPLES[i]] : [ex])).slice(0, 4);
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -529,8 +533,8 @@ export default function ChatPage() {
         {empty && (
           <div className="mx-auto w-full max-w-[760px] animate-lf-fade px-8 pb-8">
             {(turnError || actionError) && <div className="mb-3 space-y-2">{turnNote}<ErrorNote error={actionError} /></div>}
-            <SectionHeader title="Suggestions" className="mb-0 px-3" />
-            <ul>
+            <SectionHeader title="Suggestions" className="mb-1 px-1" />
+            <ul className="grid gap-2 sm:grid-cols-2">
               {examples.map((ex) => (
                 <li key={ex.prompt}>
                   <button
@@ -540,10 +544,13 @@ export default function ChatPage() {
                       requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
                     }}
                     title={ex.prompt}
-                    className="lf-row group flex h-9 w-full min-w-0 items-center gap-3 rounded-lg px-3 text-left text-[13px] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
+                    className="lf-row group flex h-full w-full min-w-0 items-start gap-3 rounded-xl bg-surface p-3 text-left text-[13px] shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
                   >
-                    <span className="shrink-0 text-fg">{ex.title}</span>
-                    <span className="min-w-0 flex-1 truncate text-xs text-fg-subtle group-hover:text-fg-muted">{ex.prompt}</span>
+                    <span aria-hidden className="lf-tile flex size-7 shrink-0 items-center justify-center rounded-lg" style={{ "--tile": partColor(ex.part) } as CSSProperties}><ex.icon className="size-3.5" /></span>
+                    <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-fg">{ex.title}</span>
+                    <span className="mt-0.5 line-clamp-2 block text-xs leading-4 text-fg-muted">{ex.prompt}</span>
+                    </span>
                   </button>
                 </li>
               ))}

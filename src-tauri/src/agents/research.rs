@@ -243,7 +243,7 @@ pub fn strategy(goal: &ResearchGoal, exps: &[Experiment]) -> Strategy {
     } else if since_best >= 6 {
         ("jump", format!(
             "{since_best} experiments without a gain: small changes on this branch are used up. Read the lessons and one or two papers, then try a \
-             different kind of change{}.",
+             different kind of change{}. Ask researcher, analyst and explorer for ideas in one reply first.",
             match suggest_parent(goal, exps).filter(|p| Some(p.id.as_str()) != b.map(|b| b.id.as_str())) {
                 Some(p) => format!(", or build on {} instead of the best", p.id),
                 None => String::new(),
@@ -363,6 +363,12 @@ You run an autonomous research loop. The user is not watching; do not ask questi
    Follow "Next step" of the research memory on how bold the next idea should be. On discard, call restore_code with the best run id before the next idea.
    On a crash, first fix the cause (at most two different fixes, each checked with a short smoke run). If it still
    crashes, record it as a crash, restore_code and go on with another idea.
+   Use your team. Before the first idea, and whenever "Next step" says the last ideas brought nothing, ask several
+   sub-agents in ONE reply (they work at the same time): researcher or paper-search for what works on this kind of
+   task, analyst for what the best run's curves show, explorer for what the code does not do yet. Pick from their answers.
+   Before you keep a surprising gain, ask critic to refute it.
+   When ideas differ only in a setting, launch them as a batch: up to 4 launch_run calls, one setting each, then one
+   wait_for_run with all run_ids; compare_runs decides, and you record each with record_experiment.
    When a result is within the noise of the best (a difference you would also see between two seeds), do not
    keep it on one run: run it once more with another seed and call compare_runs before you record it.
    If a run is going nowhere (run_status shows it diverging, or far behind the best at the same step), stop_run

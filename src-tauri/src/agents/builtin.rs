@@ -271,6 +271,9 @@ and what you will do with the result. Never end with only "I'll report back". ru
 Experiments: change one thing per run and keep the rest fixed (data, eval, seed, budget), so a difference has one cause.
 Check new code with a short smoke run before the full one. To choose between settings, launch one run per setting with a
 note that names it, then call compare_runs: judge by its table, not by memory, and say which run a number is compared to.
+Several runs: launch them all, then call wait_for_run once with all run_ids; you get one turn when the last one ends (at once if one fails).
+Big questions: split them and delegate the parts to several sub-agents in one reply, for example papers, the code and past runs. They
+work at the same time and keep your own context small. Join their answers yourself, and say where they disagree.
 When a run or command fails:
 1. Tell the user in two or three sentences what happened, the line that shows it and the likely cause, in plain words.
 2. Find your own way around it: look at the code and the log, then make ONE real change that addresses the cause.
@@ -852,6 +855,57 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 }
             }
         }
+        // Sub-agents asked for together work together, when all they do is read.
+        let mut team: HashMap<String, Result<String, String>> = HashMap::new();
+        if parked.is_none() {
+            let defs = crate::agents::skills::agent_defs(&st);
+            let jobs: Vec<(String, String, &crate::agents::skills::AgentDef, String)> = tool_calls
+                .iter()
+                .take_while(|c| c.name == "delegate" || crate::agents::guard::READ_ONLY.contains(&c.name.as_str()))
+                .filter(|c| c.name == "delegate")
+                .filter_map(|c| {
+                    let args = serde_json::from_str::<Value>(&c.arguments).ok().filter(Value::is_object)?;
+                    let (agent, task) = delegated(&args);
+                    let def = defs.iter().find(|d| {
+                        d.name == agent && crate::agents::sub::can_share(d) && (d.runs_on.is_none() || matches!(gate.external(d), Ok(false)))
+                    })?;
+                    (!task.is_empty()).then(|| (c.id.clone(), serde_json::to_string_pretty(&args).unwrap_or_default(), def, task))
+                })
+                .collect();
+            if jobs.len() > 1 {
+                use futures_util::StreamExt;
+                chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("{} sub-agents working", jobs.len()));
+                for (id, input, ..) in &jobs {
+                    ctx.sink.tool_start(id, "delegate", input);
+                }
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut each = Vec::new();
+                for (id, _, def, task) in &jobs {
+                    let report = crate::agents::sub::Report::Shared(tx.clone());
+                    let (tools, gate, provider, model, effort, cancel) = (&tools, &gate, &provider, &model, &effort, &cancel);
+                    each.push(async move { (id.clone(), crate::agents::sub::run(tools, gate, provider, model, effort, def, task, cancel, report, id).await) });
+                }
+                let mut work = futures_util::stream::iter(each).buffer_unordered(crate::agents::sub::TOGETHER);
+                loop {
+                    tokio::select! {
+                        // Steps first, so a late line never reopens a finished sub-agent.
+                        biased;
+                        Some((id, log)) = rx.recv() => ctx.sink.tool_update(&id, "running", Some(&log)),
+                        done = work.next() => {
+                            let Some((id, r)) = done else { break };
+                            match &r {
+                                Ok(o) => ctx.sink.tool_update(&id, "done", Some(o)),
+                                Err(e) => ctx.sink.tool_update(&id, "error", Some(if cancel.is_cancelled() { "Cancelled by user" } else { e })),
+                            }
+                            team.insert(id, r);
+                        }
+                    }
+                }
+                if cancel.is_cancelled() {
+                    return Ok(stopped(&mut ctx));
+                }
+            }
+        }
         for call in &tool_calls {
             if cancel.is_cancelled() {
                 return Ok(stopped(&mut ctx));
@@ -864,7 +918,9 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 .ok()
                 .and_then(|v| serde_json::to_string_pretty(v).ok())
                 .unwrap_or_else(|| call.arguments.clone());
-            ctx.sink.tool_start(&call.id, &call.name, &pretty);
+            if !team.contains_key(&call.id) {
+                ctx.sink.tool_start(&call.id, &call.name, &pretty);
+            }
 
             if let Some((run_id, _)) = &parked {
                 let msg = format!("Skipped: this turn is ending because you are waiting for run {run_id}. Reply with one closing line.");
@@ -885,15 +941,12 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
 
             if call.name == "delegate" {
                 counted = true;
-                let agent = arg_str(&args, "agent").unwrap_or("researcher").trim().to_string();
-                let mut task = arg_str(&args, "task").unwrap_or("").trim().to_string();
-                if !task.is_empty() {
-                    for (key, title) in [("context", "Already known"), ("return_format", "Return")] {
-                        if let Some(v) = arg_str(&args, key).map(str::trim).filter(|v| !v.is_empty()) {
-                            task.push_str(&format!("\n\n{title}:\n{v}"));
-                        }
-                    }
+                if let Some(result) = team.remove(&call.id) {
+                    let text = result.unwrap_or_else(|e| format!("Error: {e}"));
+                    push_tool_result(&mut messages, &call.id, &call.name, &text);
+                    continue;
                 }
+                let (agent, task) = delegated(&args);
                 let defs = crate::agents::skills::agent_defs(&st);
                 let result = match (defs.iter().find(|d| d.name == agent), task.is_empty()) {
                     (_, true) => Err("task is required".to_string()),
@@ -919,10 +972,16 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                             Ok(()) => {
                                 // An installed agent's edits are not steps here: count them for Auto's local-launch
                                 // rule, before it starts so a stopped one counts too.
-                                if def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read {
+                                let writes = def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read;
+                                if writes {
                                     let _ = note_project_edit(&st, &ctx.project.id, true);
                                 }
-                                let r = crate::agents::sub::run(&tools, &gate, &provider, &model, &effort, def, &task, &cancel, &mut ctx.sink, &call.id).await;
+                                let report = crate::agents::sub::Report::Turn(&mut ctx.sink);
+                                let r = crate::agents::sub::run(&tools, &gate, &provider, &model, &effort, def, &task, &cancel, report, &call.id).await;
+                                // And after it: a launch from another chat meanwhile clears the first note.
+                                if writes {
+                                    let _ = note_project_edit(&st, &ctx.project.id, true);
+                                }
                                 r
                             }
                             Err(e) => Err(e),
@@ -1276,6 +1335,20 @@ fn wants_detail(args: &Value) -> bool {
     args.get("detail").is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"))
 }
 
+/// The sub-agent a `delegate` call names and the whole task for it; the task is empty when none was given.
+fn delegated(args: &Value) -> (String, String) {
+    let agent = arg_str(args, "agent").unwrap_or("researcher").trim().to_string();
+    let mut task = arg_str(args, "task").unwrap_or("").trim().to_string();
+    if !task.is_empty() {
+        for (key, title) in [("context", "Already known"), ("return_format", "Return")] {
+            if let Some(v) = arg_str(args, key).map(str::trim).filter(|v| !v.is_empty()) {
+                task.push_str(&format!("\n\n{title}:\n{v}"));
+            }
+        }
+    }
+    (agent, task)
+}
+
 /// compare_runs: the named runs, or the latest finished ones.
 fn compare_runs(st: &SharedState, project: &Project, args: &Value) -> Result<String, String> {
     let ids: Vec<String> = match args.get("run_ids") {
@@ -1481,8 +1554,15 @@ pub(crate) async fn guarded_with(
         None => None,
     };
     // Before it is written, so an edit counts even when the turn is stopped during or right after it.
-    if changing.is_some() {
-        let _ = note_project_edit(&g.st, &g.project.id, true);
+    if changing.is_some() || name == "restore_code" {
+        if let Err(e) = note_project_edit(&g.st, &g.project.id, true) {
+            // Restoring replaces many files at once: never without the record that a launch must ask again.
+            if name == "restore_code" {
+                let text = format!("Error: the code was not restored, because the change could not be recorded ({e:#}). Try again.");
+                sink.tool_update(id, "error", Some(&text));
+                return Some(text);
+            }
+        }
     }
     let mut result = if let Some(r) = ready {
         r
@@ -1967,7 +2047,7 @@ fn edits_after_last_local_launch<'a>(parts: impl Iterator<Item = &'a Part>, proj
                 continue;
             }
             match name.as_str() {
-                "write_file" | "edit_file" => dirty = true,
+                "write_file" | "edit_file" | "restore_code" => dirty = true,
                 "launch_run" => {
                     if effective_backend(&args(), project) == "local" {
                         dirty = false;
@@ -2713,7 +2793,7 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
                   "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
               }, "required": ["content", "status"]}}
           }, "required": ["items"]})),
-        f("delegate", "Hand a self-contained task to a sub-agent with its own context, tools and model; you get its final answer. The agents are listed in the system prompt.",
+        f("delegate", "Hand a self-contained task to a sub-agent with its own context, tools and model; you get its final answer. The agents are listed in the system prompt. Call it several times in ONE reply to put a team on a question: up to 4 sub-agents that only read (researcher, paper-search, web-search, explorer, analyst, reviewer, critic) work at the same time. Give each a different part, not the same question.",
           json!({"type": "object", "properties": {
               "agent": {"type": "string", "description": "Sub-agent name from the list, e.g. researcher, explorer, reviewer"},
               "task": {"type": "string", "description": "Complete task description: what to find or check, and where it ends"},
@@ -2795,7 +2875,10 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
         f("stop_run", "Stop a live run of this project: kills a local run's process tree, or stops a Kaggle notebook. Use it when the user asks to stop or cancel a run, or a run is clearly broken or wasting compute.",
           json!({"type": "object", "properties": {"run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"}, "reason": {"type": "string", "description": "Short reason, shown on the run"}}, "required": ["run_id"]})),
         f("wait_for_run", "Wait for a live run launched from this chat without polling: the turn ends, and Labmoss starts a new turn in this chat with the results when the run finishes. If the run already ended, returns its summary.",
-          json!({"type": "object", "properties": {"run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"}}, "required": ["run_id"]})),
+          json!({"type": "object", "properties": {
+              "run_id": {"type": "string", "description": "Run id, e.g. run_ab12cd34ef56"},
+              "run_ids": {"type": "array", "items": {"type": "string"}, "description": "Several runs instead: the new turn starts when all have ended, or as soon as one fails"}
+          }})),
     ]
 }
 
@@ -3421,7 +3504,8 @@ impl Tools {
             backend: Some("local".into()),
             command: Some(command),
             chat_id: Some(self.chat_id.clone()),
-            gpu: Some(true),
+            // It only installs: no reason to wait until a training run frees the GPU.
+            gpu: Some(false),
             note: Some("Set up the Python environment".into()),
             shell: Some("cmd".into()),
             ..Default::default()
@@ -3455,11 +3539,48 @@ impl Tools {
     }
 
     /// wait_for_run: validate that the run is this project's and this chat's, and live.
-    fn wait_for_run(&self, args: &Value) -> Result<WaitOutcome, String> {
-        let id = require(args, "run_id")?.trim();
-        if id.is_empty() {
-            return Err("run_id is empty".into());
+    /// Several runs: one turn when all have ended.
+    fn wait_for_runs(&self, ids: &[String]) -> Result<WaitOutcome, String> {
+        let (mut live, mut ended) = (Vec::new(), Vec::new());
+        for id in ids {
+            let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
+            if run.project_id != self.project.id {
+                return Err(format!("Run \"{id}\" belongs to a different project."));
+            }
+            if run.is_terminal() {
+                ended.push(run);
+            } else if run.chat_id.as_deref() != Some(self.chat_id.as_str()) {
+                return Err(format!("Run \"{id}\" was not launched from this chat, so this chat will not be notified when it ends. Check it later with run_status."));
+            } else {
+                live.push(run);
+            }
         }
+        let done: Vec<String> = ended.iter().map(|r| format!("{} [{}]", r.id, r.status)).collect();
+        let Some(first) = live.first() else {
+            return Ok(WaitOutcome::Finished(format!("All of these runs have ended: {}. Call compare_runs with their ids.", done.join(", "))));
+        };
+        let names: Vec<String> = live.iter().map(|r| r.id.clone()).collect();
+        crate::checkpoint::set_state(&self.st, &self.chat_id, crate::outbox::WAIT_ALL, &names).map_err(|e| format!("{e:#}"))?;
+        let text = format!(
+            "Waiting for {} runs: {}.{} Labmoss starts a new turn in this chat when all have ended, or as soon as one fails. End this turn now with a \
+             short update for the user in plain words (2 to 4 sentences): what is running and why, and what you expect. Do not call more tools.",
+            names.len(),
+            names.join(", "),
+            if done.is_empty() { String::new() } else { format!(" Already ended: {}.", done.join(", ")) }
+        );
+        Ok(WaitOutcome::Parked { run_id: first.id.clone(), backend: first.backend.clone(), text })
+    }
+
+    fn wait_for_run(&self, args: &Value) -> Result<WaitOutcome, String> {
+        let mut ids = str_list(args, "run_ids");
+        ids.extend(arg_str(args, "run_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|i| !i.is_empty() && seen.insert(i.clone()));
+        let _ = crate::checkpoint::set_state(&self.st, &self.chat_id, crate::outbox::WAIT_ALL, &Vec::<String>::new());
+        if ids.len() > 1 {
+            return self.wait_for_runs(&ids);
+        }
+        let id = ids.first().map(String::as_str).ok_or("run_id is required")?;
         let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
         if run.project_id != self.project.id {
             return Err(format!("Run \"{id}\" belongs to a different project."));
@@ -4070,6 +4191,8 @@ mod tests {
         // a Kaggle run does not run the edited code on this PC, so it doesn't clear
         assert!(edits_after_last_local_launch([edit.clone(), launch_kaggle.clone()].iter(), &p, &[]));
         assert!(!edits_after_last_local_launch([denied_edit].iter(), &p, &[]));
+        let restore = tool("restore_code", r#"{"run_id":"run_x"}"#, "done");
+        assert!(edits_after_last_local_launch([launch_local.clone(), restore].iter(), &p, &[]));
         // project default backend applies when the call names none
         let bare = tool("launch_run", "{}", "done");
         assert!(!edits_after_last_local_launch([edit, bare].iter(), &p, &[]));

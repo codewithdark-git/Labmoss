@@ -39,7 +39,7 @@
   - **Overview** shows where runs go, the git branch, your instructions, the project's memory, what the agent has in view, the changed files (read them line by line and commit) and everything that is running. Click a sub-agent to see its steps, or a run to open its page.
   - **Files** is a tree and viewer (code, Markdown, CSV, notebooks with their outputs, images, PDFs) that follows the agent's edits live.
   - **Terminal** is PowerShell in the project folder.
-- Light and dark themes, keyboard shortcuts throughout, and short, quiet motion.
+- Six colour themes (Moss, Ocean, Orchid, Ember, Midnight, Graphite), each light and dark, keyboard shortcuts throughout, and short, quiet motion.
 
 ### Dashboard
 - Every project at a glance: its latest run, key metric and compute used this week.
@@ -70,6 +70,8 @@
 
 ### Research and AutoResearch
 - Set a goal (metric, direction, target); AutoResearch establishes a baseline, then proposes, runs and records one change at a time until it reaches the target or uses its run budget.
+- Settings that differ only in a value run as a batch: the agent launches them together, gets one turn when the last one ends (at once if one fails), and compares them.
+- When ideas run out it asks a team at the same time: papers, the best run's curves, and the code. A critic tries to refute a surprising gain before it is kept.
 - Labmoss works out from the results which kind of change pays off, and tells the agent when to keep going, try another part or change direction.
 - The Research page charts every experiment, marks the best one, and keeps short lessons that every later chat sees.
 - The agent can restore the code of the best run after a failed idea.
@@ -87,6 +89,7 @@
 
   The [library](library/README.md) has skills, agents and plugins for ML work. See [cli/README.md](cli/README.md) for every option.
 - The agent can hand a self-contained task to a sub-agent (researcher, explorer, reviewer, or your own) and gets back only the answer. Each one can have its own model, or run on an agent you have installed (Claude Code, Codex, OpenCode, Pi), held to the tools you gave it.
+- Sub-agents that only read work at the same time, up to four at once, so a big question is split into parts instead of answered one step after another.
 
 ### Hugging Face
 - Connect a token to search Hub models, datasets and papers, and push each run (run card, metrics, log, checkpoints; never your code) to a repo, by hand or automatically when a run succeeds.

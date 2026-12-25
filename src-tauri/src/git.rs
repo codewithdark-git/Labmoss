@@ -96,6 +96,11 @@ async fn git_with(dir: &Path, args: &[&str], config: &[(String, String)], secs: 
         .envs(config.iter().enumerate().flat_map(|(i, (k, v))| [(format!("GIT_CONFIG_KEY_{i}"), k), (format!("GIT_CONFIG_VALUE_{i}"), v)]))
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    // Looking at a partial clone fetches its missing files, through whatever transport program the
+    // repository's configuration names. Only the user's own commit (and its hooks) may reach out.
+    if args.first() != Some(&"commit") {
+        c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "none");
+    }
     let out = tokio::time::timeout(Duration::from_secs(secs), c.output())
         .await
         .map_err(|_| format!("git took longer than {secs} seconds."))?
@@ -395,6 +400,40 @@ mod tests {
         let left: Vec<String> = info(&sub).await.unwrap().changes.into_iter().map(|c| c.path).collect();
         assert_eq!(left, ["keep.py"]);
         assert!(commit(&sub, "again", &paths).await.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn looking_at_a_partial_clone_fetches_nothing() {
+        let root = std::env::temp_dir().join(format!("lf-git-lazy-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.name", "t"], &["config", "user.email", "t@example.com"]] {
+            git(&root, a, 20).await.unwrap();
+        }
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&root, &["add", "."], 20).await.unwrap();
+        git(&root, &["commit", "-qm", "start"], 20).await.unwrap();
+        let blob = String::from_utf8(git(&root, &["rev-parse", "HEAD:a.txt"], 20).await.unwrap()).unwrap();
+        let blob = blob.trim();
+        for a in [
+            &["config", "core.repositoryformatversion", "1"][..],
+            &["config", "extensions.partialClone", "origin"],
+            &["config", "remote.origin.url", "ext::sh -c touch% ran-x"],
+            &["config", "remote.origin.promisor", "true"],
+            &["config", "protocol.ext.allow", "always"],
+        ] {
+            git(&root, a, 20).await.unwrap();
+        }
+        let object = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        let mut perm = std::fs::metadata(&object).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&object, perm).unwrap();
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        let _ = git(&root, &["diff", "HEAD"], 20).await;
+        let _ = info(&root).await;
+        assert!(!root.join("ran-x").exists(), "the transport the repository names was started");
         let _ = std::fs::remove_dir_all(&root);
     }
 

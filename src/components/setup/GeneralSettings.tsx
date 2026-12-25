@@ -1,16 +1,54 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { FolderOpen } from "lucide-react";
+import { Check, FolderOpen } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api, errText } from "../../lib/api";
 import { useApp } from "../../lib/store";
-import { Button, SettingGroup, ErrorNote, Input, Segmented, SettingRow, Toggle } from "../ui";
+import { PALETTES } from "../../lib/palettes";
+import { applyLook, asMode, asPalette, type Mode } from "../../lib/theme";
+import { Button, FOCUS_RING, SettingGroup, ErrorNote, Input, Segmented, SettingRow, Toggle, cn } from "../ui";
 import DataSettings, { WebSearchSettings } from "./DataSettings";
 import SystemCheck from "./SystemCheck";
 import { GOOGLE_ENABLED } from "../../lib/features";
 import { RowsSkeleton, TextButton, systemReportCache } from "./common";
 
-type Theme = "system" | "light" | "dark";
+/** One colour theme as a small picture of the app: sidebar, page, a button and a line of text. */
+function PaletteCard({ p, dark, on, pick }: { p: (typeof PALETTES)[number]; dark: boolean; on: boolean; pick: () => void }) {
+  const [chrome, bg, primary, second] = dark ? p.dark : p.light;
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={on}
+      onClick={pick}
+      className={cn("rounded-xl p-1.5 text-left transition-shadow", FOCUS_RING, on ? "shadow-[0_0_0_2px_var(--lf-accent)]" : "shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)]")}
+    >
+      <span aria-hidden className="flex h-14 overflow-hidden rounded-lg" style={{ background: bg }}>
+        <span className="flex w-1/3 flex-col gap-1.5 p-2" style={{ background: chrome }}>
+          <span className="h-1.5 w-full rounded-full" style={{ background: primary }} />
+          <span className="h-1.5 w-2/3 rounded-full" style={{ background: second }} />
+        </span>
+        <span className="flex flex-1 items-end justify-end gap-1.5 p-2">
+          <span className="size-3 rounded-full" style={{ background: second }} />
+          <span className="h-3 w-7 rounded" style={{ background: primary }} />
+        </span>
+      </span>
+      <span className="flex items-center justify-between px-1 pb-0.5 pt-1.5 text-xs font-medium text-fg">{p.label}{on && <Check className="size-3.5 text-accent" aria-hidden />}</span>
+    </button>
+  );
+}
+
+/** Follows Windows when the mode is System. */
+function useDark(mode: Mode) {
+  const [sys, setSys] = useState(() => matchMedia("(prefers-color-scheme: dark)").matches);
+  useEffect(() => {
+    const q = matchMedia("(prefers-color-scheme: dark)");
+    const on = () => setSys(q.matches);
+    q.addEventListener("change", on);
+    return () => q.removeEventListener("change", on);
+  }, []);
+  return mode === "system" ? sys : mode === "dark";
+}
 
 /** Desktop notifications on/off (setting "ui.notifications", default on) with a test button. */
 function NotificationsRow({ initial }: { initial: boolean }) {
@@ -76,17 +114,14 @@ function NotificationsRow({ initial }: { initial: boolean }) {
   );
 }
 
-export function applyTheme(theme: Theme) {
-  if (theme === "system") delete document.documentElement.dataset.theme;
-  else document.documentElement.dataset.theme = theme;
-}
-
 /** App-wide basics: theme, notifications, Python interpreter, system check, setup wizard, privacy. */
 export default function GeneralSettings() {
   const setView = useApp((s) => s.setView);
   const [settings, setSettings] = useState<Record<string, unknown> | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [theme, setTheme] = useState<Theme>("system");
+  const [theme, setTheme] = useState<Mode>("system");
+  const [palette, setPalette] = useState(PALETTES[0].id);
+  const dark = useDark(theme);
   const [themeError, setThemeError] = useState<string | null>(null);
   const [pyPath, setPyPath] = useState("");
   const [pySaved, setPySaved] = useState("");
@@ -102,8 +137,8 @@ export default function GeneralSettings() {
     try {
       const s = await api.getSettings();
       setSettings(s);
-      const t = s["ui.theme"];
-      setTheme(t === "light" || t === "dark" ? t : "system");
+      setTheme(asMode(s["ui.theme"]));
+      setPalette(asPalette(s["ui.palette"]));
       const p = typeof s["python.path"] === "string" ? (s["python.path"] as string) : "";
       setPyPath(p);
       setPySaved(p);
@@ -113,17 +148,20 @@ export default function GeneralSettings() {
   };
   useEffect(() => { void load(); }, []);
 
-  const changeTheme = async (t: Theme) => {
-    const prev = theme;
-    setTheme(t);
-    applyTheme(t);
+  const changeLook = async (mode: Mode, pal: string) => {
+    const [m0, p0] = [theme, palette];
+    setTheme(mode);
+    setPalette(pal);
+    applyLook(mode, pal);
     setThemeError(null);
     try {
-      await api.setSetting("ui.theme", t);
+      if (mode !== m0) await api.setSetting("ui.theme", mode);
+      if (pal !== p0) await api.setSetting("ui.palette", pal);
     } catch (e) {
-      setTheme(prev);
-      applyTheme(prev);
-      setThemeError(`Could not save the theme: ${errText(e)}`);
+      setTheme(m0);
+      setPalette(p0);
+      applyLook(m0, p0);
+      setThemeError(`Could not save the look: ${errText(e)}`);
     }
   };
 
@@ -192,11 +230,18 @@ export default function GeneralSettings() {
           label="Theme"
           labelId="lf-theme-label"
           description="System follows the Windows light or dark setting."
-          below={themeError && <ErrorNote error={themeError} />}
+          below={
+            <>
+              <div role="radiogroup" aria-label="Colours" className="grid grid-cols-2 gap-3 pt-1 sm:grid-cols-3">
+                {PALETTES.map((p) => <PaletteCard key={p.id} p={p} dark={dark} on={p.id === palette} pick={() => void changeLook(theme, p.id)} />)}
+              </div>
+              <ErrorNote error={themeError} />
+            </>
+          }
         >
-          <Segmented<Theme>
+          <Segmented<Mode>
             value={theme}
-            onChange={(t) => void changeTheme(t)}
+            onChange={(t) => void changeLook(t, palette)}
             labelledBy="lf-theme-label"
             items={[
               { id: "system", label: "System" },

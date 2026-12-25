@@ -9,7 +9,7 @@
 // (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, batch, agent, data, recover, subagents, kaggle, queue, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
@@ -31,7 +31,7 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,steer,context,sweep,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,steer,context,sweep,batch,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
 const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
 const HF_PRIVATE = opt("--hf-private");
@@ -697,6 +697,43 @@ print("best_val_loss = inf", flush=True)
   });
 }
 
+if (ONLY.includes("batch")) {
+  const { dir } = makeProject("batch");
+  writeFileSync(join(dir, "train.py"), `import json, sys, time
+lr = float(sys.argv[sys.argv.index("--lr") + 1])
+time.sleep(25 if lr < 0.05 else 90)
+print("::lf:: " + json.dumps({"step": 1, "val_loss": 0.3 if lr < 0.05 else 0.6}), flush=True)
+`);
+  const p = await newProject("batch", dir, "local");
+  await check("batch", "a chat that waits for two runs gets one turn, when both have ended", async () => {
+    const c = await newChat(p.id, "auto", "E2E batch");
+    const parts = await turn(c.id, "Launch two local runs without a GPU: `python train.py --lr 0.01` and `python train.py --lr 0.1`. Then call wait_for_run once with both ids in run_ids. When both have ended, tell me which learning rate gave the lower val_loss.", ["launch_run"]);
+    const w = toolCalls(parts, "wait_for_run").at(-1);
+    assert(w && (JSON.parse(w.input).run_ids ?? []).length === 2, `wait_for_run: ${w?.input ?? "not called"}`);
+    const runs = (await invoke("list_runs", { projectId: p.id })).sort((a, b) => a.createdAt - b.createdAt);
+    assert(runs.length === 2, `${runs.length} runs`);
+    const count = async () => (await invoke("get_messages", { chatId: c.id })).length;
+    const before = await count();
+    await waitRun(runs[0].id);
+    await new Promise((s) => setTimeout(s, 12_000));
+    assert((await invoke("get_run", { id: runs[1].id })).endedAt == null, "the second run ended too early for this check");
+    assert((await count()) === before, "the first run alone started a turn");
+    await waitRun(runs[1].id);
+    for (let i = 0; i < 80; i++) {
+      await new Promise((s) => setTimeout(s, 3000));
+      const st = (await invoke("chat_statuses")).find((x) => x.chatId === c.id);
+      const m = await invoke("get_messages", { chatId: c.id });
+      if (m.length > before && (!st || st.state === "idle")) {
+        const text = answerText(m.slice(before).filter((x) => x.role === "assistant").flatMap((x) => x.parts));
+        if (!text) continue;
+        assert(/0\.01/.test(text), text.slice(0, 300));
+        return text.slice(0, 120);
+      }
+    }
+    throw new Error("no turn after both runs ended");
+  });
+}
+
 if (ONLY.includes("context")) {
   const { dir } = makeProject("context");
   const git = (...a) => execFileSync("git", ["-C", dir, "-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...a], { encoding: "utf8" });
@@ -815,6 +852,22 @@ if (ONLY.includes("subagents")) {
     assert(/0\.25/.test(answerText(parts)), `the answer misses the values: ${answerText(parts).slice(0, 300)}`);
   };
   await check("subagents", "a mentioned helper does the work", () => explore("E2E explorer"));
+  await check("subagents", "sub-agents asked for in one reply work at the same time", async () => {
+    const c = await newChat(p.id, "auto", "E2E team");
+    let together = 0;
+    const seen = setInterval(async () => {
+      const m = await invoke("get_messages", { chatId: c.id }).catch(() => []);
+      together = Math.max(together, toolCalls(m.flatMap((x) => x.parts), "delegate").filter((d) => d.status === "running").length);
+    }, 300);
+    try {
+      const parts = await turn(c.id, "In ONE reply, make two delegate calls: explorer finds which loss values check.py prints, and critic checks whether check.py computes them honestly. Then answer in two sentences.");
+      const d = toolCalls(parts, "delegate");
+      assert(d.length >= 2 && d.every((x) => x.status === "done"), JSON.stringify(d.map((x) => [x.status, (x.output ?? "").slice(0, 200)])));
+      assert(together >= 2, `at most ${together} worked at once`);
+      assert(answerText(parts).length > 20, "no answer");
+      return `${together} at once`;
+    } finally { clearInterval(seen); }
+  });
   if (CLI) {
     await check("subagents", `the helper runs on ${CLI}`, async () => {
       const was = (await invoke("get_settings"))["agents.roles"]?.explorer ?? { runsOn: null, providerId: null, model: null, tools: null };

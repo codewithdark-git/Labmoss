@@ -114,7 +114,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         "inline-flex select-none items-center justify-center gap-1.5 rounded-lg font-medium transition-[background-color,border-color,color,opacity,transform,box-shadow] duration-150 ease-out active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45 whitespace-nowrap [&_svg]:shrink-0",
         FOCUS_RING,
         size === "sm" ? "h-7 px-2.5 text-xs" : "h-8 px-3 text-[13px]",
-        variant === "primary" && "bg-fg text-bg shadow-sm hover:bg-fg/88",
+        variant === "primary" && "lf-primary shadow-sm",
         variant === "secondary" && "bg-surface shadow-[0_0_0_1px_var(--lf-border-strong)]",
         variant === "secondary" && (danger ? "text-danger hover:bg-danger/10" : "text-fg hover:bg-surface-2"),
         variant === "ghost" && (danger ? "text-danger hover:bg-danger/10" : "text-fg-muted hover:bg-surface-2 hover:text-fg"),
@@ -469,7 +469,7 @@ export function UnderlineTabs<T extends string>({
             {t.count != null && <span className="tabular text-xs font-normal text-fg-subtle">{t.count}</span>}
             <span
               aria-hidden
-              className={cn("absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-fg transition-opacity duration-150", on ? "opacity-100" : "opacity-0")}
+              className={cn("absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-accent transition-opacity duration-150", on ? "opacity-100" : "opacity-0")}
             />
           </button>
         );

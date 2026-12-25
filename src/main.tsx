@@ -2,6 +2,9 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./index.css";
+import { applyStoredLook } from "./lib/theme";
+
+applyStoredLook();
 
 /** A page that fails to draw shows what went wrong and a way back, instead of an empty window. */
 class Whole extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
@@ -16,7 +19,7 @@ class Whole extends React.Component<{ children: React.ReactNode }, { error: Erro
         <div className="text-base font-semibold">This page could not be shown</div>
         <div className="max-w-md text-[13px] text-fg-muted">Your runs and chats are safe: they keep going in the background. Reload to carry on.</div>
         <pre className="max-h-32 max-w-xl overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2 px-3 py-2 text-left font-mono text-[11px] text-fg-subtle">{String(error.message || error)}</pre>
-        <button type="button" className="h-8 rounded-lg bg-accent px-3 text-[13px] font-medium text-white" onClick={() => window.location.reload()}>Reload</button>
+        <button type="button" className="h-8 rounded-lg lf-primary px-3 text-[13px] font-medium" onClick={() => window.location.reload()}>Reload</button>
       </div>
     );
   }

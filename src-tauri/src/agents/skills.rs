@@ -448,7 +448,7 @@ pub fn tool_use(st: &AppState, project: &Project, args: &Value) -> Result<String
 /// Tools a sub-agent may use. Writing and running ask for approval under the chat's own rules.
 pub const SUB_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_files", "search_papers", "get_paper", "web_search", "fetch_url", "hf_search", "find_dataset", "inspect_dataset",
-    "use_skill", "run_status", "research_state", "write_file", "edit_file", "run_shell",
+    "use_skill", "run_status", "compare_runs", "research_state", "write_file", "edit_file", "run_shell",
 ];
 
 pub(crate) fn builtin_agents() -> Vec<AgentDef> {
@@ -491,13 +491,23 @@ pub(crate) fn builtin_agents() -> Vec<AgentDef> {
         mk(
             "analyst",
             "Analyzes a run or compares runs in depth: what the curves show, what is going wrong and why, and what to change next.",
-            &["run_status", "research_state", "read_file", "search_files", "list_files"],
+            &["run_status", "compare_runs", "research_state", "read_file", "search_files", "list_files"],
             "You analyze machine learning runs. Call run_status with the run_id and detail true, then read the training script and the \
              settings that explain what you see. Judge from evidence: name the metric, the value and the step. Look for a loss that is \
              not a number or climbs, overfitting, no learning, a wrong or constant metric, data leakage, a schedule that ends too \
              early or too late, and an idle GPU. Compare with the other runs only when they measure the same thing. Report: a \
              one-sentence verdict (keep going, stop now, or done), each problem with its evidence, likely cause (file:line) and fix, \
              and at most 3 next changes, most useful first. Say what the numbers cannot tell you.",
+        ),
+        mk(
+            "critic",
+            "Tries to prove a result or a plan wrong before anyone builds on it: leakage, noise, unfair comparison, a wrong metric.",
+            &["run_status", "compare_runs", "research_state", "read_file", "search_files", "list_files"],
+            "You try to refute one claim, for example that a change improved a model. Look for the ordinary explanations first: a \
+             gain smaller than the spread between seeds, different data, steps or eval between the runs, test data used for training \
+             or for choosing settings, a metric computed wrongly, a best-of-many-epochs number compared with a last-epoch one. Use \
+             compare_runs and the code; give file:line or run ids for every point. End with one line: \"Stands\", \"Weak: <what \
+             would settle it>\" or \"Wrong: <why>\". Do not invent doubts: when the evidence is good, say so.",
         ),
         mk(
             "paper-search",
@@ -623,12 +633,21 @@ pub(crate) fn target_dir(st: &AppState, scope: &str, project: Option<&Project>) 
 
 /// A relative path from a downloaded skill that stays inside the skill folder: forward-slash
 /// separated, only normal components (no "..", ".", root, drive prefix, backslash or colon).
+/// Windows drops dots and spaces at the end of a name, so "SKILL.md." would replace SKILL.md after the
+/// check, and it opens a device for names like "con.txt".
+fn safe_name(p: &str) -> bool {
+    let stem = p.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
+    let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+        || (stem.chars().count() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.chars().last().is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)));
+    !p.is_empty() && !p.ends_with(['.', ' ']) && !device && !p.chars().any(|c| c.is_control() || "<>\"|?*".contains(c))
+}
+
 pub(crate) fn safe_rel_path(rel: &str) -> bool {
     use std::path::Component;
     !rel.is_empty()
         && !rel.contains('\\')
         && !rel.contains(':')
-        && rel.split('/').all(|p| !p.is_empty())
+        && rel.split('/').all(safe_name)
         && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
@@ -834,6 +853,25 @@ pub fn delete_agent_def(state: State<'_, SharedState>, name: String) -> CmdResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_windows_changes_are_refused() {
+        for ok in ["SKILL.md", "scripts/run me.py", ".gitignore", "a/b.c/d", "company.txt", "common/x"] {
+            assert!(safe_rel_path(ok), "{ok}");
+        }
+        for bad in ["SKILL.md.", "SKILL.md ", "a./b", "a /b", "con", "x/NUL.txt", "com1.md", "lpt9", "a\tb", "a?b", "../x", "a//b", "C:x", ""] {
+            assert!(!safe_rel_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_agents_that_read_work_together() {
+        let v = builtin_agents();
+        let share = |n: &str| crate::agents::sub::can_share(v.iter().find(|a| a.name == n).unwrap());
+        assert!(["researcher", "explorer", "reviewer", "analyst", "critic", "paper-search", "web-search", "context-manager"].iter().all(|n| share(n)));
+        assert!(!["writer", "command-runner", "coder"].iter().any(|n| share(n)));
+    }
+
 
     #[test]
     fn skill_paths_stay_inside_the_folder() {
