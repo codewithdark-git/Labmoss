@@ -1163,7 +1163,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         None => "You are running as a local CLI agent; edit files directly in the project folder.".to_string(),
     };
     let hint = if def.kind == Kind::Pi { hint + &pi_hint(perm, &extra) } else { hint };
-    let playbook = crate::agents::playbook(&ctx.project, &hint) + &crate::agents::project_instructions(&ctx.project);
+    let playbook = crate::agents::playbook(&ctx.project, &hint) + &crate::agents::project_instructions(&ctx.project)
+        + &crate::memory::prompt_block(&crate::memory::list(&ctx.state, &ctx.project.id).unwrap_or_default());
     let mut env = config_env(def.id, &cfg);
 
     let session = non_empty(ctx.chat.native_session_id.clone());

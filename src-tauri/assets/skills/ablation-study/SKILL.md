@@ -14,4 +14,4 @@ description: Plan and run an ablation study that isolates which components of a 
 4. Record every run with `record_experiment` (they will mostly be "discard", which is expected).
 5. Report a table: component removed | metric | delta vs best | noise (seed std if measured).
    A delta smaller than the seed noise is not evidence that the component matters.
-6. Add one lesson per clearly important (or clearly useless) component with `add_lesson`.
+6. Add one lesson per clearly important (or clearly useless) component with `remember` (kind lesson).

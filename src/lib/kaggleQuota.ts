@@ -1,4 +1,4 @@
-// Shared wording for the Kaggle weekly GPU quota, so Home, the Tasks panel and Settings say the same thing.
+// Shared wording for the Kaggle weekly GPU quota, so Home, the Overview panel and Settings say the same thing.
 import type { KaggleQuota } from "./api";
 
 /** Where the quota came from. Only problems get colour, so "Estimated" stays neutral. */

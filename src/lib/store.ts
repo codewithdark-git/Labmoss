@@ -7,6 +7,11 @@ export type View = "onboarding" | "dashboard" | "chat" | "runs" | "research" | "
 export type PanelTab = "files" | "terminal" | "tasks" | "ask";
 export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents" | "huggingface";
 
+/** A page opened from the Overview panel; null is the overview itself. */
+export type PanelPage =
+  | { kind: "instructions" } | { kind: "memory" } | { kind: "context" } | { kind: "finished" }
+  | { kind: "diff"; path: string } | { kind: "agent"; id: string };
+
 export interface FileSpot { from?: number; to?: number; page?: number }
 
 interface AppStore {
@@ -18,12 +23,15 @@ interface AppStore {
   projectOpen: boolean;
   chatId: string | null;
   runId: string | null;
-  /** The run open on the Runs page; its resources are shown in the Tasks panel. */
+  /** The run open on the Runs page; its resources are shown in the Overview panel. */
   railRun: Run | null;
   /** Right panel: which tab is open (null = closed), its width, and the file open in Files. */
   panel: PanelTab | null;
   panelWidth: number;
   filePath: string | null;
+  page: PanelPage | null;
+  /** Open a page of the Overview panel, or go back to it with null. */
+  openPage: (page: PanelPage | null) => void;
   togglePanel: (tab: PanelTab) => void;
   openPanel: (tab: PanelTab) => void;
   setPanelWidth: (w: number) => void;
@@ -57,6 +65,8 @@ export const useApp = create<AppStore>((set, get) => ({
   panelWidth: (() => { try { return Math.min(900, Math.max(280, Number(localStorage.getItem("lf.panel.width")) || 380)); } catch { return 380; } })(),
   filePath: null, fileSpot: null,
   pendingDraft: null,
+  page: null,
+  openPage: (page) => { get().openPanel("tasks"); set({ page }); },
   setPendingDraft: (pendingDraft) => set({ pendingDraft }),
   togglePanel: (tab) => {
     const panel = get().panel === tab ? null : tab;
@@ -76,11 +86,12 @@ export const useApp = create<AppStore>((set, get) => ({
   setView: (view) => set({ view }),
   openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
   selectProject: (id) => {
-    set({ projectId: id, projectOpen: !!id, chatId: null, runId: null, filePath: null, view: id ? "chat" : "dashboard" });
+    set({ projectId: id, projectOpen: !!id, chatId: null, runId: null, filePath: null, page: null, view: id ? "chat" : "dashboard" });
     try { if (id) localStorage.setItem("lf.project", id); } catch { /* ignore */ }
   },
-  closeProject: () => set({ projectOpen: false, view: "dashboard" }),
-  openChat: (chatId) => set({ chatId, view: "chat", projectOpen: true }),
+  closeProject: () => set({ projectOpen: false, page: null, view: "dashboard" }),
+  // A sub-agent belongs to the chat it was opened from.
+  openChat: (chatId) => set((s) => ({ chatId, view: "chat", projectOpen: true, page: s.page?.kind === "agent" && s.chatId !== chatId ? null : s.page })),
   openRun: (runId) => set({ runId, view: "runs", projectOpen: true }),
   refreshProjects: async () => {
     const projects = await api.listProjects();

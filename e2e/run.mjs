@@ -9,7 +9,7 @@
 // (If the installed Labmoss is open too, also set WEBVIEW2_USER_DATA_FOLDER to an empty folder.)
 // Then:
 //   node e2e/run.mjs                      # all suites
-//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, agent, data, recover, subagents, kaggle, queue, kstop, hf
+//   node e2e/run.mjs --only local,kaggle  # some suites: creds, quota, files, papers, local, runs, resume, steer, context, sweep, agent, data, recover, subagents, kaggle, queue, kstop, hf
 //   node e2e/run.mjs --hf-repo you/labmoss-e2e   # also push a run to this private Hub repo
 //   node e2e/run.mjs --hf-private you/name        # also download this private Hub dataset of yours
 //   node e2e/run.mjs --cli pi             # also run a sub-agent on this installed agent CLI
@@ -20,6 +20,7 @@
 // The agent suite runs real chat turns with the app's default LLM provider and model.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -30,7 +31,7 @@ const opt = (name) => {
   return i >= 0 ? args[i + 1] : undefined;
 };
 const PORT = opt("--port") ?? process.env.E2E_PORT ?? "9333";
-const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,steer,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
+const ONLY = (opt("--only") ?? "creds,quota,files,papers,local,runs,resume,steer,context,sweep,agent,data,recover,subagents,kaggle,queue,kstop,hf").split(",");
 const TURN_TIMEOUT_MS = Number(opt("--turn-timeout-min") ?? 8) * 60_000;
 const HF_REPO = opt("--hf-repo");
 const HF_PRIVATE = opt("--hf-private");
@@ -654,6 +655,116 @@ if (ONLY.includes("papers")) {
     const r = await invoke("get_paper", { projectId: pid, reference: "10.1016/j.neunet.2014.09.003" });
     assert(r.paper.title && (r.paper.pdfPath || r.noPdf), "no title or reason");
     return r.paper.pdfPath ?? r.noPdf;
+  });
+}
+
+if (ONLY.includes("sweep")) {
+  const { dir } = makeProject("sweep");
+  // The lower learning rate ends lower. One line holds a NaN next to real numbers, as Python prints it.
+  writeFileSync(join(dir, "train.py"), `import json, sys
+lr = float(sys.argv[sys.argv.index("--lr") + 1])
+loss = 2.0
+for step in range(1, 21):
+    loss = loss * (0.9 if lr < 0.05 else 0.97)
+    extra = float("nan") if step == 10 else 1.0
+    print("::lf:: " + json.dumps({"step": step, "val_loss": round(loss, 4), "grad_norm": extra}), flush=True)
+print("best_val_loss = inf", flush=True)
+`);
+  const p = await newProject("sweep", dir, "local");
+  const go = (lr) => invoke("launch_run", { input: { projectId: p.id, backend: "local", command: `python train.py --lr ${lr}`, gpu: false, note: `lr=${lr}` } });
+  let a, b;
+  await check("sweep", "two settings run and a NaN on a line does not lose the line", async () => {
+    [a, b] = [await go(0.01), await go(0.1)];
+    [a, b] = [await waitRun(a.id), await waitRun(b.id)];
+    assert(a.status === "succeeded" && b.status === "succeeded", `${a.status} ${b.status}: ${(await runLog(a.id)).slice(-300)}`);
+    const pts = await invoke("get_run_metrics", { id: a.id });
+    const loss = pts.filter((x) => x.key === "val_loss");
+    assert(loss.length === 20, `val_loss points: ${loss.length} (the NaN line was dropped?)`);
+    assert(pts.filter((x) => x.key === "grad_norm").length === 19, "the NaN itself must not be a point");
+    const health = await invoke("run_health", { id: a.id });
+    assert(!health.some((f) => f.kind === "nan"), `"best_val_loss = inf" was taken for a broken loss: ${JSON.stringify(health)}`);
+    return `${loss.length} points, last ${loss[loss.length - 1].value}`;
+  });
+  await check("sweep", "the agent compares the runs and names the better one", async () => {
+    const c = await newChat(p.id, "auto", "E2E sweep");
+    const parts = await turn(c.id, `Compare the runs ${a.id} and ${b.id} with compare_runs and tell me in one sentence which learning rate gave the lower val_loss.`);
+    const calls = toolCalls(parts, "compare_runs");
+    assert(calls.length >= 1, `tools used: ${parts.filter((x) => x.type === "tool").map((x) => x.name).join(", ")}`);
+    const out = String(calls[0].output ?? calls[0].result ?? "");
+    assert(/run 1 is best \(lower is better\)/.test(out) && /lr=0\.01/.test(out), out.slice(0, 600));
+    assert(/0\.01/.test(answerText(parts)), answerText(parts));
+    return answerText(parts).slice(0, 120);
+  });
+}
+
+if (ONLY.includes("context")) {
+  const { dir } = makeProject("context");
+  const git = (...a) => execFileSync("git", ["-C", dir, "-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", ...a], { encoding: "utf8" });
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-qm", "start");
+  git("config", "user.name", "e2e");
+  git("config", "user.email", "e2e@example.invalid");
+  const p = await newProject("context", dir, "local");
+  const c = await newChat(p.id, "auto", "E2E context");
+  await check("context", "the agent remembers what it is told to", async () => {
+    await turn(c.id, "Remember for this project: the validation split is always fold 7. Then create config.json with write_file containing exactly {\"lr\": 0.02}. Then read check.py. Then say DONE.");
+    const m = (await invoke("list_memory", { projectId: p.id })).filter((x) => /fold 7|fold seven/i.test(x.text));
+    assert(m.length === 1, `memories: ${JSON.stringify(await invoke("list_memory", { projectId: p.id }))}`);
+    assert(m[0].chatId === c.id, "not linked to its chat");
+    return `${m[0].kind}: ${m[0].text}`;
+  });
+  await check("context", "a new chat starts with that memory", async () => {
+    const c2 = await newChat(p.id, "auto", "E2E context 2");
+    const parts = await turn(c2.id, "Which fold is our validation split? Answer in one sentence without using tools.");
+    assert(/\b7\b|seven/i.test(answerText(parts)), answerText(parts));
+    return answerText(parts).slice(0, 100);
+  });
+  await check("context", "what the agent sees is counted by kind, with the files it read", async () => {
+    const u = await invoke("chat_context", { chatId: c.id });
+    for (const k of ["rules", "tools", "map", "chat"]) assert(u.parts[k] > 0, `${k} is empty: ${JSON.stringify(u.parts)}`);
+    assert(u.files.some((f) => f.path.endsWith("check.py")), JSON.stringify(u.files));
+    const sum = Object.values(u.parts).reduce((a, b) => a + b, 0);
+    assert(Math.abs(sum - u.used) <= u.used * 0.05, `parts add up to ${sum}, used ${u.used}`);
+    return JSON.stringify(u.parts);
+  });
+  await check("context", "older messages become a summary the agent can work from", async () => {
+    const notes = Array.from({ length: 40 }, (_, i) => `Note ${i + 1}: run ${i + 1} used seed ${1000 + i} and batch size ${16 * ((i % 4) + 1)}; nothing else changed and the loss curve looked as expected.`).join("\n");
+    await turn(c.id, `Here are my notes from earlier runs, for reference only:\n${notes}\nThe code word for the final report is HERON. Just say OK, without calling any tool.`);
+    await turn(c.id, "Say OK, without using tools.");
+    const k = await invoke("compact_chat", { chatId: c.id });
+    assert(k.text && k.byModel, JSON.stringify(k));
+    assert(k.after < k.before, `the summary is not smaller: ${k.before} to ${k.after}`);
+    assert((await invoke("chat_checkpoint", { chatId: c.id })).upto === k.upto, "not stored");
+    const parts = await turn(c.id, "What is the code word for the final report, and what learning rate is in config.json? Answer from what you know, without using tools.");
+    assert(/HERON/i.test(answerText(parts)) && /0\.02/.test(answerText(parts)), `lost: ${answerText(parts)} | summary: ${k.text.slice(0, 600)}`);
+    return `${k.messages} messages, ${k.before} to ${k.after} tokens`;
+  });
+  await check("context", "changed files are shown and committed", async () => {
+    writeFileSync(join(dir, "check.py"), `${CHECK_PY}print("more")\n`);
+    const g = await invoke("git_info", { projectId: p.id });
+    assert(g.repo && g.changes.length === 2, JSON.stringify(g));
+    assert((await invoke("git_diff", { projectId: p.id, path: "check.py" })).includes('+print("more")'), "no diff");
+    const id = await invoke("git_commit", { projectId: p.id, message: "e2e: change", paths: ["check.py"] });
+    assert(git("log", "-1", "--format=%s", "--name-only").trim().split(/\s*\n+/).join("|") === "e2e: change|check.py", git("log", "-1", "--stat"));
+    const after = await invoke("git_info", { projectId: p.id });
+    assert(after.changes.length === 1 && after.changes[0].path === "config.json", JSON.stringify(after.changes));
+    return id;
+  });
+  await check("context", "a skill is read and installed from the library", async () => {
+    const s = await invoke("browse_library", { place: "" });
+    const item = s.items.find((i) => i.label === "debug-training");
+    const v = await invoke("preview_library_item", { source: s.source, main: item.main, label: item.label });
+    assert(v.text.length > 200 && v.description, JSON.stringify(v));
+    await invoke("install_library_item", { source: s.source, main: item.main, label: item.label, scope: "project", projectId: p.id });
+    assert((await invoke("list_skills", { projectId: p.id })).some((x) => x.name === "debug-training" && x.scope === "project"), "not listed");
+  });
+  await check("context", "a GitHub repository can be looked through", async () => {
+    const s = await invoke("browse_library", { place: "anthropics/skills" });
+    assert(s.items.length > 5, `${s.items.length} items`);
+    const v = await invoke("preview_library_item", { source: s.source, main: s.items[0].main, label: s.items[0].label });
+    assert(v.name && v.text, JSON.stringify(v));
+    return `${s.title}: ${s.items.length} items`;
   });
 }
 

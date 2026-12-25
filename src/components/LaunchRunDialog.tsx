@@ -1,7 +1,9 @@
 // Launch a tracked run from a snapshot of the project folder.
 // Defaults come from the project's settings (Runs on, Kaggle GPU on/off, accelerator).
 // Only the chosen compute is talked about: a local run shows nothing about Kaggle.
-import { useEffect, useState, type FormEvent } from "react";
+import { runLabel } from "../lib/status";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { SWEEP_MAX, expandSweep } from "../lib/sweep";
 import { TriangleAlert, CircleCheck, Cpu, Info, Zap } from "lucide-react";
 import {
   api, errText, KAGGLE_ACCELERATORS,
@@ -19,19 +21,26 @@ type Hint = { tone: "good" | "warn" | "info"; text: string; fix?: { label: strin
 const DEFAULT_ACCELERATOR = KAGGLE_ACCELERATORS[0].id;
 
 export default function LaunchRunDialog({
-  project, onClose, onLaunched, chatId,
-}: { project: Project; onClose: () => void; onLaunched: (r: Run) => void; chatId?: string }) {
+  project, onClose, onLaunched, chatId, initial,
+}: {
+  project: Project; onClose: () => void; chatId?: string;
+  /** A run to start again with changes: its command, place and note fill the form. */
+  initial?: Run;
+  /** `all` is set when the command had choices and started several runs. */
+  onLaunched: (r: Run, all?: Run[]) => void;
+}) {
   const settings = project.settings;
   const initialBackend: Backend = BACKENDS.some((b) => b.id === project.defaultBackend) ? project.defaultBackend : "local";
-  const [backend, setBackend] = useState<Backend>(initialBackend);
-  const [command, setCommand] = useState(project.runCommand ?? "");
+  const again = initial && BACKENDS.some((b) => b.id === initial.backend) ? (initial.backend as Backend) : null;
+  const [backend, setBackend] = useState<Backend>(initialBackend !== "local" ? initialBackend : again ?? initialBackend);
+  const [command, setCommand] = useState(initial?.command ?? project.runCommand ?? "");
   // GPU choice is kept per place: Kaggle GPU spends weekly quota, a local GPU costs nothing.
-  const [gpuLocal, setGpuLocal] = useState(true);
-  const [gpuKaggle, setGpuKaggle] = useState(!!settings?.kaggleGpu);
+  const [gpuLocal, setGpuLocal] = useState(again === "local" ? initial!.gpu !== false : true);
+  const [gpuKaggle, setGpuKaggle] = useState(again === "kaggle" ? !!initial!.gpu : !!settings?.kaggleGpu);
   const [accelerator, setAccelerator] = useState(
     KAGGLE_ACCELERATORS.some((a) => a.id === settings?.kaggleAccelerator) ? settings!.kaggleAccelerator! : DEFAULT_ACCELERATOR,
   );
-  const [note, setNote] = useState("");
+  const [note, setNote] = useState(runLabel(initial ?? {}) ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -88,6 +97,9 @@ export default function LaunchRunDialog({
     : checking ? "Checking this PC" : cudaGpu ? cudaGpu.name : "No NVIDIA GPU found: uses the CPU";
   const cpuBlurb = isKaggle ? "Uses no GPU time" : "The run cannot see the GPU";
 
+  const variants = useMemo(() => expandSweep(command.trim()), [command]);
+  const many = variants ? variants.length : SWEEP_MAX + 1;
+  const [sent, setSent] = useState(0);
   const blocking = !checking && ((isKaggle && !kaggle?.configured) || (backend === "colab" && !google?.signedIn));
 
   const submit = async (e?: FormEvent) => {
@@ -97,17 +109,25 @@ export default function LaunchRunDialog({
     const cmd = command.trim();
     if (!cmd) return setError("Enter the command to run, for example: python train.py --epochs 1");
     if (blocking) return;
+    if (!variants) return setError(`That is more than ${SWEEP_MAX} runs. Use fewer choices.`);
     setBusy(true);
     setError(null);
+    const started: Run[] = [];
     try {
-      const run = await api.launchRun({
-        projectId: project.id, backend, command: cmd, gpu, chatId,
-        accelerator: kaggleGpuRun ? accelerator : undefined,
-        note: note.trim() || undefined,
-      });
-      onLaunched(run);
+      // One after the other, so they queue in the order written.
+      for (const v of variants) {
+        started.push(await api.launchRun({
+          projectId: project.id, backend, command: v.command, gpu, chatId,
+          accelerator: kaggleGpuRun ? accelerator : undefined,
+          note: [note.trim(), v.label].filter(Boolean).join(": ") || undefined,
+        }));
+        setSent(started.length);
+      }
+      onLaunched(started[0], started.length > 1 ? started : undefined);
     } catch (err) {
-      setError(errText(err));
+      // Runs that did start keep running: show them instead of hiding them behind the error.
+      if (started.length) onLaunched(started[0], started);
+      else setError(errText(err));
     } finally {
       setBusy(false);
     }
@@ -120,20 +140,44 @@ export default function LaunchRunDialog({
 
   return (
     <Modal
-      title="New run"
+      title={initial ? "Run again" : "New run"}
       onClose={onClose}
       footer={
         <>
-          <span className="mr-auto min-w-0 truncate text-xs text-fg-subtle" title={project.path}>Starts from a copy of the project folder</span>
+          <span className="mr-auto min-w-0 truncate text-xs text-fg-subtle" title={project.path}>{backend === "local" ? "Runs in the project folder" : "Starts from a copy of the project folder"}</span>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button variant="primary" loading={busy} disabled={blocking} onClick={() => submit()}>Launch run</Button>
+          <Button variant="primary" loading={busy} disabled={blocking || !variants} onClick={() => submit()}>
+            {busy && many > 1 ? `Started ${sent} of ${many}` : many > 1 && variants ? `Launch ${many} runs` : "Launch run"}
+          </Button>
         </>
       }
     >
       <form onSubmit={submit} className="space-y-5">
-        <Field label="Command">
+        <Field label="Command" hint={many > 1 ? undefined : <>To try several values at once, write them in braces: <span className="font-mono">--lr {"{1e-3,3e-4}"}</span></>}>
           <Input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="python train.py" className="font-mono text-xs" spellCheck={false} autoFocus />
         </Field>
+        {many > 1 && (
+          <div className="-mt-3 animate-lf-fade rounded-lg bg-surface-2 px-3 py-2 text-xs">
+            {!variants ? (
+              <span className="text-danger">That is more than {SWEEP_MAX} runs. Use fewer choices.</span>
+            ) : (
+              <>
+                <div className="pb-1 text-fg-muted">
+                  {many} runs, one per combination.{" "}
+                  {backend === "kaggle" ? "They go to Kaggle one at a time." : gpu ? "On this PC, GPU runs go one at a time." : "On this PC they start together: check that it has the memory."}
+                </div>
+                {backend === "local" && (
+                  <div className="pb-1 text-fg-subtle">
+                    They share the project folder. Save checkpoints under the folder in the <span className="font-mono">LF_OUT</span> variable, or they overwrite each other.
+                  </div>
+                )}
+                <ul className="max-h-24 overflow-y-auto font-mono text-[11px] leading-5 text-fg-subtle">
+                  {variants.map((v) => <li key={v.label} className="truncate">{v.label}</li>)}
+                </ul>
+              </>
+            )}
+          </div>
+        )}
 
         <div className="space-y-1.5">
           <div className="text-xs font-medium text-fg-muted" id="lf-where">{BACKENDS_LABEL}</div>

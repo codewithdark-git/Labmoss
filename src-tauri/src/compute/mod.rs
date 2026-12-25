@@ -169,7 +169,9 @@ pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) 
     let mut r = get_run(st, id)?;
     let was_terminal = r.is_terminal();
     if let Some(s) = patch.status {
-        if !(r.is_terminal() && !TERMINAL.contains(&s.as_str())) {
+        // An ended run keeps its result: a stop that arrives after the process finished must not turn
+        // "succeeded" into "cancelled". Only "lost" (result unknown) may still be settled.
+        if !(was_terminal && (r.status != "lost" || !TERMINAL.contains(&s.as_str()))) {
             if TERMINAL.contains(&s.as_str()) && r.ended_at.is_none() && patch.ended_at.is_none() {
                 r.ended_at = Some(db::now_ms());
             }
@@ -328,10 +330,21 @@ fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f6
     Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
 }
 
+/// Python writes `NaN` and `Infinity` into JSON, which JSON does not have: they become `null`, so
+/// the other numbers on the line are kept.
+pub fn plain_json(s: &str) -> std::borrow::Cow<'_, str> {
+    static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"([:\[,]\s*)(-?Infinity|NaN)\b").unwrap());
+    if s.contains("NaN") || s.contains("Infinity") {
+        BARE.replace_all(s, "${1}null")
+    } else {
+        s.into()
+    }
+}
+
 /// Parse one log line for a `::lf::`/`::orx::` JSON payload.
 pub fn parse_metric_line(line: &str) -> Option<(Option<f64>, Vec<(String, f64)>)> {
     let idx = line.find("::lf::").map(|i| i + 6).or_else(|| line.find("::orx::").map(|i| i + 7))?;
-    let v: serde_json::Value = serde_json::from_str(line[idx..].trim()).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&plain_json(line[idx..].trim())).ok()?;
     let obj = v.as_object()?;
     let step = obj.get("step").and_then(|s| s.as_f64());
     let mut out = Vec::new();
@@ -353,6 +366,17 @@ pub fn parse_metric_line(line: &str) -> Option<(Option<f64>, Vec<(String, f64)>)
 /// Append raw text to the run log, ingesting any metric lines. Use for local
 /// streaming and for remote logs fetched incrementally (pass only new bytes).
 pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
+    append_log_with(app, st, run_id, text, true)
+}
+
+/// Adds a log that may repeat lines already seen live (a full log downloaded at the end): its
+/// metric lines count only when the run has no metrics yet, so no point is stored twice.
+pub fn append_log_again(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
+    let fresh = std::fs::metadata(run_dir(st, run_id).join("metrics.jsonl")).map(|m| m.len() == 0).unwrap_or(true);
+    append_log_with(app, st, run_id, text, fresh)
+}
+
+fn append_log_with(app: &AppHandle, st: &SharedState, run_id: &str, text: &str, metrics: bool) {
     if text.is_empty() {
         return;
     }
@@ -362,7 +386,7 @@ pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
         let _ = f.write_all(text.as_bytes());
     }
     let mut points = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().filter(|_| metrics) {
         if let Some((step, kv)) = parse_metric_line(line) {
             let s = step.unwrap_or(f64::NAN);
             for (k, v) in kv {
@@ -370,7 +394,7 @@ pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
             }
         }
     }
-    let broken = crate::health::broken_line(text).is_some();
+    let broken = metrics && crate::health::broken_line(text).is_some();
     if points.is_empty() {
         if broken {
             crate::health::watch(app, st, run_id, true);
@@ -492,7 +516,13 @@ pub fn snapshot_path(st: &SharedState, id: &str) -> Option<PathBuf> {
 
 /// Zip the project folder (code snapshot) into `dest`. Returns (files, bytes).
 pub fn make_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64)> {
+    make_snapshot_noting(project_dir, dest).map(|(n, total, _)| (n, total))
+}
+
+/// The same, and the files that were left out for their size.
+pub fn make_snapshot_noting(project_dir: &Path, dest: &Path) -> Result<(usize, u64, Vec<String>)> {
     use zip::write::SimpleFileOptions;
+    let mut left_out = Vec::new();
     if !project_dir.is_dir() {
         bail!("project folder {} does not exist", project_dir.display());
     }
@@ -512,11 +542,17 @@ pub fn make_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64)> {
         }
         let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
         if len > MAX_FILE {
+            let rel = entry.path().strip_prefix(project_dir).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+            left_out.push(format!("{rel} ({} MB)", len / 1024 / 1024));
             continue;
         }
         total += len;
         if total > MAX_TOTAL {
-            bail!("project is larger than {} MB; move data out of the project folder", MAX_TOTAL / 1024 / 1024);
+            let top = entry.path().strip_prefix(project_dir).ok().and_then(|p| p.components().next()).map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default();
+            bail!(
+                "the project's files are more than {} MB together (reached in \"{top}\"); move data and checkpoints out of the project folder",
+                MAX_TOTAL / 1024 / 1024
+            );
         }
         let rel = entry.path().strip_prefix(project_dir)?.to_string_lossy().replace('\\', "/");
         zw.start_file(rel, opts)?;
@@ -525,7 +561,7 @@ pub fn make_snapshot(project_dir: &Path, dest: &Path) -> Result<(usize, u64)> {
         n += 1;
     }
     zw.finish()?;
-    Ok((n, total))
+    Ok((n, total, left_out))
 }
 
 /// Files a code snapshot keeps (by extension); data, checkpoints and media stay out.
@@ -1030,6 +1066,16 @@ mod tests {
 #[cfg(test)]
 mod metric_tests {
     use super::*;
+
+    #[test]
+    fn a_line_with_nan_keeps_its_other_numbers() {
+        let (step, kv) = parse_metric_line(r#"::lf:: {"step": 5, "loss": 0.41, "grad_norm": NaN, "best": -Infinity, "name": "NaN"}"#).unwrap();
+        assert_eq!(step, Some(5.0));
+        assert_eq!(kv, vec![("loss".to_string(), 0.41)]);
+        assert_eq!(plain_json(r#"{"a": [NaN, 1], "b":Infinity}"#), r#"{"a": [null, 1], "b":null}"#);
+        // Text that only looks like it is left alone.
+        assert_eq!(plain_json(r#"{"note": "NaN"}"#), r#"{"note": "NaN"}"#);
+    }
 
     #[test]
     fn metric_without_step_reads_back() {

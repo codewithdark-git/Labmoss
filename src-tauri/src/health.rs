@@ -76,8 +76,16 @@ fn series(points: &[MetricPoint]) -> Vec<(String, Vec<&MetricPoint>)> {
 /// reach the metrics.
 pub fn broken_line(text: &str) -> Option<&str> {
     static BAD: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#"(?i)["']?[\w/ .-]*loss[\w/ .-]*["']?\s*[:=]\s*["']?(-?nan|[+-]?inf(inity)?)\b"#).unwrap());
-    text.lines().rev().map(str::trim).find(|l| BAD.is_match(l))
+        LazyLock::new(|| regex::Regex::new(r#"(?i)["']?([\w/ .-]*loss[\w/ .-]*)["']?\s*[:=]\s*["']?(-?nan|[+-]?inf(inity)?)\b"#).unwrap());
+    // "best_val_loss = inf" is how a script starts its record of the best value, not a broken loss.
+    const RECORD: &[&str] = &["best", "min", "lowest", "prev", "patience", "threshold", "target", "stop"];
+    text.lines().rev().map(str::trim).find(|l| {
+        BAD.captures_iter(l).any(|c| {
+            let key = c[1].to_lowercase();
+            // Infinity is a start value for records; NaN is never one.
+            c[2].to_lowercase().contains("nan") || !RECORD.iter().any(|w| key.contains(w))
+        })
+    })
 }
 
 pub fn findings(points: &[MetricPoint], samples: &[ResourceSample], log: &str, running: bool, now: i64) -> Vec<Finding> {
@@ -285,8 +293,21 @@ pub fn watch(app: &AppHandle, st: &SharedState, run_id: &str, broken: bool) {
         if !TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             continue;
         }
+        // In an AutoResearch loop nobody is watching: a run that cannot recover only burns time and GPU
+        // quota until it ends, so it is stopped and the agent goes on with the next idea.
+        let unattended = f.kind == "nan" && crate::db::get_chat(st, chat).is_ok_and(|c| c.autoresearch);
+        let mut message = format!("{}. {} {}", f.title, f.detail, f.hint);
+        if unattended {
+            message.push_str(" Labmoss stopped the run, because AutoResearch is on and it could not recover. Record it as a crash and fix the cause before the next run.");
+            let (app, st, id) = (app.clone(), st.clone(), run.id.clone());
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = compute::cancel_run(app, st, &id).await {
+                    eprintln!("[health] could not stop {id}: {e:#}");
+                }
+            });
+        }
         let payload = serde_json::json!({
-            "runId": run.id, "backend": run.backend, "title": f.title, "message": format!("{}. {} {}", f.title, f.detail, f.hint),
+            "runId": run.id, "backend": run.backend, "title": f.title, "message": message,
         });
         let _ = compute::add_notice(app, st, chat, Some(&run.id), "attention", payload, &key);
     }
@@ -355,6 +376,13 @@ mod tests {
         }
         for l in [r#"::lf:: {"step": 40, "loss": 0.5}"#, "loss: information", "nan values were dropped before the loss"] {
             assert!(broken_line(l).is_none(), "{l}");
+        }
+        // How scripts start their record of the best value is not a broken loss; NaN always is.
+        for l in ["best_val_loss = inf", "min loss: Infinity", "early stop threshold loss=inf", "prev_best_loss: inf"] {
+            assert!(broken_line(l).is_none(), "{l}");
+        }
+        for l in ["best_val_loss = nan", "epoch 3 best_loss=inf loss=nan"] {
+            assert!(broken_line(l).is_some(), "{l}");
         }
     }
 

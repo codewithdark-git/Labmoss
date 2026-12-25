@@ -4,6 +4,8 @@ pub mod after_edit;
 pub mod builtin;
 pub mod edit;
 pub mod external;
+pub mod guard;
+pub mod library;
 pub mod research;
 pub mod skills;
 pub mod sub;

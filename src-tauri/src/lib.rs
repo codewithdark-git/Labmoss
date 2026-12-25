@@ -2,19 +2,23 @@
 pub mod agents;
 pub mod auth_google;
 pub mod chats;
+pub mod checkpoint;
 pub mod commands;
 pub mod context_map;
 pub mod context_use;
+pub mod compare;
 pub mod compute;
 pub mod datasets;
 pub mod db;
 pub mod files;
 pub mod failure;
+pub mod git;
 pub mod health;
 pub mod hf;
 pub mod lifecycle;
 mod kaggle_auth;
 pub mod lit;
+pub mod memory;
 pub mod llm;
 pub mod llm_guard;
 pub mod llm_repair;
@@ -114,6 +118,14 @@ pub fn run() {
             commands::list_notices,
             commands::chat_statuses,
             context_use::chat_context,
+            checkpoint::chat_checkpoint,
+            agents::builtin::compact_chat,
+            memory::list_memory,
+            memory::save_memory,
+            memory::delete_memory,
+            git::git_info,
+            git::git_diff,
+            git::git_commit,
             transfers::list_transfers,
             resume::resume_source,
             health::run_health,
@@ -189,7 +201,9 @@ pub fn run() {
             agents::skills::list_skills,
             agents::skills::read_skill,
             agents::skills::save_skill,
-            agents::skills::install_skill,
+            agents::library::browse_library,
+            agents::library::preview_library_item,
+            agents::library::install_library_item,
             agents::skills::delete_skill,
             agents::skills::set_skill_enabled,
             agents::skills::list_agent_defs,

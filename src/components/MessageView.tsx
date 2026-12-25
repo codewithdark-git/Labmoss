@@ -154,7 +154,7 @@ function toolIcon(name: string) {
   if (n === "hub_push") return UploadCloud;
   if (n === "set_research_goal") return Target;
   if (n === "record_experiment" || n === "research_state") return FlaskConical;
-  if (n === "add_lesson") return Lightbulb;
+  if (n === "add_lesson" || n === "remember" || n === "forget") return Lightbulb;
   if (n === "restore_code") return History;
   if (/shell|bash|exec|command|terminal|powershell/.test(n)) return SquareTerminal;
   if (/write|edit|patch|apply|create|multiedit/.test(n)) return FilePen;
@@ -192,6 +192,7 @@ function describeTool(name: string, input: string, running: boolean): [string, s
       return [ing("Launching a run", "Launched a run") + (where ? ` on ${where}` : ""), str("note") || str("command")];
     }
     case "run_status": return ["Checked run", str("run_id") || "latest runs"];
+    case "compare_runs": return [ing("Comparing runs", "Compared runs"), Array.isArray(o.run_ids) ? `${o.run_ids.length} runs` : "latest finished runs"];
     case "wait_for_run": return ["Waiting for run", str("run_id")];
     case "update_plan": return ["Updated the plan", ""];
     case "delegate": return [`${(str("agent") || "sub-agent").replace(/^./, (c) => c.toUpperCase())} sub-agent`, oneLine(str("task"), 90)];
@@ -206,6 +207,8 @@ function describeTool(name: string, input: string, running: boolean): [string, s
     case "record_experiment": return ["Recorded experiment", oneLine(str("hypothesis"), 90)];
     case "research_state": return ["Reviewed research memory", ""];
     case "add_lesson": return ["Saved a lesson", oneLine(str("text"), 90)];
+    case "remember": return [ing("Remembering", "Remembered"), oneLine(str("text"), 90)];
+    case "forget": return [ing("Forgetting", "Forgot a memory"), ""];
     case "restore_code": return [ing("Restoring code from", "Restored code from"), str("run_id")];
     default: return [name, summarize(input)];
   }

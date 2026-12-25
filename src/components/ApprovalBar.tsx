@@ -286,6 +286,11 @@ function ApprovalItem({
         decideRef.current(true);
       } else if (e.key === "Escape") {
         if (t && t.closest("select")) return;
+        // Escape denies only from the bar, the message box, or when nothing has the focus: Escape in a
+        // search field or a panel must not refuse the agent's request.
+        const composer = root.current?.closest("[data-composer]");
+        const free = !t || t === document.body || root.current?.contains(t) || composer?.contains(t);
+        if (!free) return;
         e.preventDefault();
         decideRef.current(false);
       }

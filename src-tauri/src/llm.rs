@@ -1326,7 +1326,7 @@ impl SseParser {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1443,7 +1443,7 @@ mod tests {
         (format!("http://{addr}/v1"), seen)
     }
 
-    fn test_state() -> SharedState {
+    pub(crate) fn test_state() -> SharedState {
         let dir = std::env::temp_dir().join(format!("lf-llm-test-{}", uuid::Uuid::new_v4().simple()));
         let conn = db::open(&dir.join("t.db")).unwrap();
         let st: SharedState = std::sync::Arc::new(crate::state::AppState {

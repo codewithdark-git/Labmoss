@@ -1,4 +1,4 @@
-// The agent's checklist (update_plan), drawn the same way in the transcript and the Tasks panel:
+// The agent's checklist (update_plan), drawn the same way in the transcript and the Overview panel:
 // clean circles, the current step in full ink, done steps muted and struck through. No pulse, no bar.
 import type { ReactNode } from "react";
 import { Check } from "lucide-react";

@@ -140,6 +140,8 @@ pub struct KaggleOverview {
 /// Stop appending past this many lines (about 11 h of 2 s local samples, or a long
 /// Kaggle session with two GPUs at 5 s). The summary stays representative.
 pub const MAX_LINES: usize = 20_000;
+/// Past the cap, the least time between two kept samples.
+const THIN_GAP_MS: i64 = 20_000;
 /// A gap longer than this between two power readings is not integrated (missing data).
 const MAX_ENERGY_GAP_MS: i64 = 120_000;
 /// Finished runs listed per backend on the dashboard.
@@ -188,10 +190,15 @@ impl Tail {
 fn accept_new(tail: &mut Tail, samples: &[ResourceSample]) -> Vec<ResourceSample> {
     let mut out = Vec::new();
     for s in samples {
-        if tail.lines >= MAX_LINES {
+        if tail.lines >= MAX_LINES * 2 {
             break;
         }
         if s.t <= 0 || !tail.accepts(s) {
+            continue;
+        }
+        // A long run keeps being measured, ten times less often: one sample in ten from here on,
+        // so the chart and the checks see the end of the run and not only its first hours.
+        if tail.lines >= MAX_LINES && s.t != tail.last_t && s.t - tail.last_t < THIN_GAP_MS {
             continue;
         }
         tail.observe(s);

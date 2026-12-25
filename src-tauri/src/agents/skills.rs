@@ -17,7 +17,6 @@
 //! Skills and agents share one `/` menu, so a name belongs to one of them only.
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -31,7 +30,6 @@ use crate::state::{AppState, SharedState};
 const DISABLED: &str = "skills.disabled";
 const SEEDED: &str = "skills.seeded";
 const MAX_SKILL_FILE: u64 = 256 * 1024;
-const MAX_INSTALL_FILES: usize = 40;
 /// Characters of skill list in the prompt.
 const PROMPT_CAP: usize = 6000;
 
@@ -128,6 +126,7 @@ fn role_fits(r: &RoleConfig, a: &AgentDef) -> bool {
 }
 
 /// Choices from before 0.6 do not name their agent file: tie them to the one that is there now, once.
+/// Tools beyond what that file asks for are not carried over, as nobody can tell they were meant for it.
 fn bind_roles(st: &AppState) {
     const DONE: &str = "agents.rolesBound";
     if db::get_setting::<bool>(st, DONE).unwrap_or(false) {
@@ -138,6 +137,9 @@ fn bind_roles(st: &AppState) {
     roles.retain(|name, r| match agents.iter().find(|a| &a.name == name) {
         Some(a) => {
             r.made_for = made_for(a);
+            if !a.builtin && r.tools.as_ref().is_some_and(|t| t.iter().any(|t| !a.tools.contains(t))) {
+                r.tools = None;
+            }
             true
         }
         None => false,
@@ -185,11 +187,11 @@ pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !n.starts_with('-')
 }
 
-fn global_dir(st: &AppState) -> PathBuf {
+pub(crate) fn global_dir(st: &AppState) -> PathBuf {
     st.data_dir.join("skills")
 }
 
-fn agents_dir(st: &AppState) -> PathBuf {
+pub(crate) fn agents_dir(st: &AppState) -> PathBuf {
     st.data_dir.join("agents")
 }
 
@@ -236,7 +238,7 @@ fn free_name(name: &str, suffix: &str, taken: &dyn Fn(&str) -> bool) -> String {
 }
 
 /// Skills and agents share one menu: refuse a name the other kind has, and offer a free one.
-fn check_name(st: &AppState, project: Option<&Project>, name: &str, agent: bool) -> Result<(), String> {
+pub(crate) fn check_name(st: &AppState, project: Option<&Project>, name: &str, agent: bool) -> Result<(), String> {
     let skills: HashSet<String> = list(st, project).into_iter().map(|s| s.name).collect();
     let agents: HashSet<String> = agent_defs(st).into_iter().map(|a| a.name).collect();
     let (clash, other, suffix) = if agent { (skills.contains(name), "a skill", "agent") } else { (agents.contains(name), "an agent", "skill") };
@@ -449,7 +451,7 @@ pub const SUB_TOOLS: &[&str] = &[
     "use_skill", "run_status", "research_state", "write_file", "edit_file", "run_shell",
 ];
 
-fn builtin_agents() -> Vec<AgentDef> {
+pub(crate) fn builtin_agents() -> Vec<AgentDef> {
     let mk = |name: &str, description: &str, tools: &[&str], prompt: &str| AgentDef {
         name: name.into(),
         description: description.into(),
@@ -608,75 +610,10 @@ pub fn agents_block(st: &AppState) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Install from GitHub / URL
+// Where installed skills go (library.rs fetches them)
 // ---------------------------------------------------------------------------
 
-struct Fetched {
-    files: Vec<(String, Vec<u8>)>,
-}
-
-/// github.com/<o>/<r>/tree/<ref>/<path> or blob/<ref>/<path>/SKILL.md, or a raw SKILL.md URL.
-async fn fetch_skill(st: &AppState, url: &str) -> Result<Fetched> {
-    let u = url::Url::parse(url.trim()).context("not a valid URL")?;
-    if u.scheme() != "https" {
-        bail!("use an https URL");
-    }
-    let host = u.host_str().unwrap_or("");
-    let segs: Vec<&str> = u.path_segments().map(|s| s.filter(|x| !x.is_empty()).collect()).unwrap_or_default();
-    let get = |url: String| async move {
-        let r = st
-            .http
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .with_context(|| format!("could not fetch {url}"))?;
-        if !r.status().is_success() {
-            bail!("{url}: {}", r.status());
-        }
-        Ok::<Vec<u8>, anyhow::Error>(r.bytes().await?.to_vec())
-    };
-    if host == "github.com" && segs.len() >= 2 {
-        let (owner, repo) = (segs[0], segs[1]);
-        let (gref, mut path) = if segs.len() >= 4 && (segs[2] == "tree" || segs[2] == "blob") {
-            (segs[3].to_string(), segs[4..].join("/"))
-        } else {
-            ("HEAD".to_string(), segs[2..].join("/"))
-        };
-        if path.ends_with("SKILL.md") {
-            path = path.trim_end_matches("SKILL.md").trim_end_matches('/').to_string();
-        }
-        let mut files = Vec::new();
-        let mut queue = vec![path.clone()];
-        while let Some(dir) = queue.pop() {
-            let api = format!("https://api.github.com/repos/{owner}/{repo}/contents/{dir}?ref={gref}");
-            let listing: Value = serde_json::from_slice(&get(api).await?).context("unexpected GitHub answer")?;
-            let items = listing.as_array().cloned().ok_or_else(|| anyhow!("{dir} is not a folder on GitHub"))?;
-            for it in items {
-                let kind = it["type"].as_str().unwrap_or("");
-                let p = it["path"].as_str().unwrap_or("").to_string();
-                if kind == "dir" {
-                    queue.push(p);
-                } else if kind == "file" && it["size"].as_u64().unwrap_or(0) <= MAX_SKILL_FILE {
-                    if files.len() >= MAX_INSTALL_FILES {
-                        bail!("the skill has more than {MAX_INSTALL_FILES} files");
-                    }
-                    let dl = it["download_url"].as_str().ok_or_else(|| anyhow!("no download url for {p}"))?.to_string();
-                    let rel = p.strip_prefix(&path).unwrap_or(&p).trim_start_matches('/').to_string();
-                    files.push((rel, get(dl).await?));
-                }
-            }
-        }
-        return Ok(Fetched { files });
-    }
-    if url.ends_with("SKILL.md") {
-        return Ok(Fetched { files: vec![("SKILL.md".into(), get(url.to_string()).await?)] });
-    }
-    bail!("use a GitHub folder URL (github.com/owner/repo/tree/main/skills/name) or a link to a SKILL.md file")
-}
-
-fn target_dir(st: &AppState, scope: &str, project: Option<&Project>) -> Result<PathBuf> {
+pub(crate) fn target_dir(st: &AppState, scope: &str, project: Option<&Project>) -> Result<PathBuf> {
     match (scope, project) {
         ("project", Some(p)) => Ok(project_dir(p)),
         ("project", None) => bail!("pick a project for a project skill"),
@@ -686,7 +623,7 @@ fn target_dir(st: &AppState, scope: &str, project: Option<&Project>) -> Result<P
 
 /// A relative path from a downloaded skill that stays inside the skill folder: forward-slash
 /// separated, only normal components (no "..", ".", root, drive prefix, backslash or colon).
-fn safe_rel_path(rel: &str) -> bool {
+pub(crate) fn safe_rel_path(rel: &str) -> bool {
     use std::path::Component;
     !rel.is_empty()
         && !rel.contains('\\')
@@ -695,7 +632,7 @@ fn safe_rel_path(rel: &str) -> bool {
         && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn write_skill_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
+pub(crate) fn write_skill_files(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
     for (rel, bytes) in files {
@@ -755,24 +692,6 @@ pub fn save_skill(state: State<'_, SharedState>, scope: String, project_id: Opti
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("SKILL.md"), content).map_err(|e| e.to_string())?;
     list(st, project.as_ref()).into_iter().find(|s| s.name == name).ok_or_else(|| "saved, but could not read it back".into())
-}
-
-#[tauri::command]
-pub async fn install_skill(state: State<'_, SharedState>, url: String, scope: String, project_id: Option<String>) -> CmdResult<Skill> {
-    let st = state.inner().clone();
-    let fetched = fetch_skill(&st, &url).await.map_err(|e| format!("{e:#}"))?;
-    let md = fetched.files.iter().find(|(p, _)| p == "SKILL.md").ok_or("No SKILL.md in that folder.")?;
-    let text = String::from_utf8_lossy(&md.1).to_string();
-    let (fm, _) = front_matter(&text);
-    let name = fm.get("name").cloned().unwrap_or_default();
-    if !valid_name(&name) {
-        return Err(format!("The SKILL.md name \"{name}\" is not valid (lowercase letters, digits and dashes)."));
-    }
-    let project = project_opt(&st, project_id.as_deref());
-    check_name(&st, project.as_ref(), &name, false)?;
-    let dir = target_dir(&st, &scope, project.as_ref()).map_err(|e| e.to_string())?.join(&name);
-    write_skill_files(&dir, &fetched.files).map_err(|e| e.to_string())?;
-    list(&st, project.as_ref()).into_iter().find(|s| s.name == name).ok_or_else(|| "installed, but could not read it back".into())
 }
 
 #[tauri::command]

@@ -28,7 +28,8 @@ export function useRunProgress(run: Run | null | undefined): RunProgress | null 
     let alive = true;
     const load = () => api.runProgress(id).then((v) => { if (alive) setP(v); }, () => { /* the next tick tries again */ });
     void load();
-    const t = live ? window.setInterval(load, 3000) : 0;
+    // Nobody reads the bar of a hidden window.
+    const t = live ? window.setInterval(() => { if (!document.hidden) void load(); }, 3000) : 0;
     return () => { alive = false; window.clearInterval(t); };
   }, [id, status, live]);
   return p;

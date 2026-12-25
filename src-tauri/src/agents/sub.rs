@@ -86,11 +86,20 @@ pub(crate) async fn run(
     let max_steps = sub_max_steps(effort);
     let schemas: Vec<Value> =
         tool_schemas().into_iter().filter(|t| def.tools.iter().any(|n| t["function"]["name"] == n.as_str())).collect();
+    // What every chat of the project starts with: the user's rules and what was learned before.
+    let project = tools.project();
+    let mut brief = String::new();
+    let rules = project.settings.instructions.trim();
+    if !rules.is_empty() {
+        brief.push_str(&format!("\n\n## The user's instructions for this project\n{}", cap(rules, 2000)));
+    }
+    brief.push_str(&crate::memory::prompt_block(&crate::memory::list(st, &project.id).unwrap_or_default()));
     let system = format!(
         "{}\n\nYou are the \"{}\" sub-agent inside Labmoss, working for the main research agent on project \"{}\" \
          (folder {}). {} Work efficiently (at most {max_steps} tool steps), \
          then reply with your final answer only: it is returned verbatim to the main agent, so make it self-contained \
-         and cite sources (arXiv ids, Hub repo ids, file paths with line numbers).",
+         and cite sources (arXiv ids, Hub repo ids, file paths with line numbers). Ask for independent reads and \
+         searches in one reply: they run together. State what you checked and what you could not find; never guess.{brief}",
         def.prompt,
         def.name,
         tools.project_name(),
@@ -103,21 +112,34 @@ pub(crate) async fn run(
     );
     let mut messages = vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": task})];
     let mut log = String::new();
+    let mut circles = super::guard::LoopGuard::default();
+    let mut closing = false;
+    // What it found so far, for a report when it cannot finish.
+    let mut notes: Vec<String> = Vec::new();
+    let partial = |why: String, log: &str, notes: &[String]| -> Result<String, String> {
+        if notes.is_empty() {
+            return Err(why);
+        }
+        let tail: Vec<&str> = notes.iter().rev().take(3).rev().map(String::as_str).collect();
+        Ok(cap(&format!("The sub-agent did not finish ({why}). Its steps:\n{log}\nIts last results, unchecked:\n{}", tail.join("\n---\n")), ANSWER_CAP))
+    };
     for step in 0..=max_steps {
         if cancel.is_cancelled() {
             return Err("Cancelled".into());
         }
-        let tool_slice: &[Value] = if step < max_steps { &schemas } else { &[] };
+        let tool_slice: &[Value] = if step < max_steps && !closing { &schemas } else { &[] };
         if step == max_steps {
             messages.push(json!({"role": "user", "content": "Step limit reached. Write your final answer now from what you found."}));
         }
-        let c = llm::stream_chat_guarded_effort(st, provider, model, &messages, tool_slice, Some(effort), cancel, |_| {})
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        if c.tool_calls.is_empty() {
+        let c = match llm::stream_chat_guarded_effort(st, provider, model, &messages, tool_slice, Some(effort), cancel, |_| {}).await {
+            Ok(c) => c,
+            Err(_) if cancel.is_cancelled() => return Err("Cancelled".into()),
+            Err(e) => return partial(format!("{e:#}"), &log, &notes),
+        };
+        if c.tool_calls.is_empty() || tool_slice.is_empty() {
             let answer = c.content.trim();
             if answer.is_empty() {
-                return Err("The sub-agent returned an empty answer.".into());
+                return partial("it returned an empty answer".into(), &log, &notes);
             }
             return Ok(cap(answer, ANSWER_CAP));
         }
@@ -128,6 +150,24 @@ pub(crate) async fn run(
             .collect();
         let content = if c.content.trim().is_empty() { Value::Null } else { Value::String(c.content.clone()) };
         messages.push(json!({"role": "assistant", "content": content, "tool_calls": calls}));
+        // Reads asked for together run together.
+        let together: Vec<(&str, &str, Value)> = c
+            .tool_calls
+            .iter()
+            // Only the reads before the first call that changes something: a read after a write must see the write.
+            .take_while(|t| super::guard::READ_ONLY.contains(&t.name.as_str()))
+            .filter(|t| !GATED.contains(&t.name.as_str()) && def.tools.iter().any(|n| n == &t.name))
+            .filter_map(|t| serde_json::from_str::<Value>(&t.arguments).ok().filter(Value::is_object).map(|a| (t.id.as_str(), t.name.as_str(), a)))
+            .collect();
+        let mut ready: std::collections::HashMap<String, Result<String, String>> = Default::default();
+        if together.len() > 1 {
+            let all = futures_util::future::join_all(together.iter().map(|(_, n, a)| tools.execute(n, a, cancel)));
+            tokio::select! {
+                results = all => ready.extend(together.iter().map(|(id, _, _)| id.to_string()).zip(results)),
+                _ = cancel.cancelled() => return Err("Cancelled".into()),
+            }
+        }
+        let mut warn: Option<String> = None;
         for t in &c.tool_calls {
             let args: Value = serde_json::from_str(&t.arguments).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
             let allowed = def.tools.iter().any(|n| n == &t.name);
@@ -141,7 +181,9 @@ pub(crate) async fn run(
                 messages.push(json!({"role": "tool", "tool_call_id": t.id, "name": t.name, "content": cap(&text, SUB_RESULT_CAP)}));
                 continue;
             }
-            let result = if allowed {
+            let result = if let Some(r) = ready.remove(&t.id) {
+                r
+            } else if allowed {
                 tokio::select! {
                     r = tools.execute(&t.name, &args, cancel) => r,
                     _ = cancel.cancelled() => Err("Cancelled".into()),
@@ -155,10 +197,20 @@ pub(crate) async fn run(
             };
             log.push_str(&format!("{mark} {} {}\n", t.name, one_line(&args)));
             sink.tool_update(call_id, "running", Some(&log));
+            if mark == "✓" {
+                notes.push(format!("{} {}: {}", t.name, one_line(&args), cap(&text, 1500)));
+            }
+            if let Some(w) = circles.note(&t.name, &args.to_string(), &text) {
+                warn = Some(w);
+            }
             messages.push(json!({"role": "tool", "tool_call_id": t.id, "name": t.name, "content": cap(&text, SUB_RESULT_CAP)}));
         }
+        if let Some(w) = warn {
+            closing = circles.warnings >= super::guard::GIVE_UP;
+            messages.push(json!({"role": "user", "content": w}));
+        }
     }
-    Err("The sub-agent did not finish.".into())
+    partial("it used all its steps".into(), &log, &notes)
 }
 
 #[cfg(test)]

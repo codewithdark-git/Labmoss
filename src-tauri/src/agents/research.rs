@@ -17,8 +17,8 @@ use crate::compute;
 use crate::db::{self, Project, ResearchGoal};
 use crate::state::{AppState, SharedState};
 
-/// Lessons shown in prompts.
-const PROMPT_LESSONS: usize = 12;
+/// What an experiment can change. Success is counted for each, so the next idea goes where gains are.
+pub const AREAS: [&str; 7] = ["data", "model", "optimizer", "regularization", "training", "inference", "other"];
 /// Distill lessons every this many recorded experiments.
 pub const DISTILL_EVERY: usize = 5;
 /// AutoResearch experiment budget per chat when the goal sets none.
@@ -39,6 +39,10 @@ pub struct Experiment {
     pub status: String,
     pub lesson: String,
     pub created_at: i64,
+    /// One of [`AREAS`], empty for older experiments.
+    pub area: String,
+    /// The metric the agent expected before the run.
+    pub expected: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +54,7 @@ pub struct Lesson {
     pub created_at: i64,
 }
 
-const EXP_COLS: &str = "id,project_id,run_id,parent_id,chat_id,hypothesis,change,metric,status,lesson,created_at";
+const EXP_COLS: &str = "id,project_id,run_id,parent_id,chat_id,hypothesis,change,metric,status,lesson,created_at,area,expected";
 
 fn row_exp(r: &rusqlite::Row) -> rusqlite::Result<Experiment> {
     Ok(Experiment {
@@ -65,6 +69,8 @@ fn row_exp(r: &rusqlite::Row) -> rusqlite::Result<Experiment> {
         status: r.get(8)?,
         lesson: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
         created_at: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+        area: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        expected: r.get(12)?,
     })
 }
 
@@ -79,35 +85,26 @@ pub fn list(st: &AppState, project_id: &str) -> Result<Vec<Experiment>> {
 fn insert(st: &AppState, e: &Experiment) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
-        &format!("INSERT INTO experiments({EXP_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"),
-        params![e.id, e.project_id, e.run_id, e.parent_id, e.chat_id, e.hypothesis, e.change, e.metric, e.status, e.lesson, e.created_at],
+        &format!("INSERT INTO experiments({EXP_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"),
+        params![e.id, e.project_id, e.run_id, e.parent_id, e.chat_id, e.hypothesis, e.change, e.metric, e.status, e.lesson, e.created_at, e.area, e.expected],
     )?;
     Ok(())
 }
 
+/// The lessons among the project's memory, oldest first.
 pub fn lessons(st: &AppState, project_id: &str) -> Result<Vec<Lesson>> {
-    let db = st.db.lock().unwrap();
-    let mut stmt = db.prepare("SELECT id,text,experiment_id,created_at FROM lessons WHERE project_id=?1 ORDER BY created_at ASC")?;
-    let v = stmt
-        .query_map([project_id], |r| {
-            Ok(Lesson { id: r.get(0)?, text: r.get(1)?, experiment_id: r.get(2)?, created_at: r.get::<_, Option<i64>>(3)?.unwrap_or(0) })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(v)
+    let v = crate::memory::list(st, project_id)?;
+    Ok(v.into_iter().filter(|m| m.kind == "lesson").map(Lesson::from).collect())
 }
 
-pub fn add_lesson(st: &AppState, project_id: &str, text: &str, experiment_id: Option<&str>) -> Result<Lesson> {
-    let text = text.trim();
-    if text.is_empty() {
-        bail!("lesson is empty");
+impl From<crate::memory::Memory> for Lesson {
+    fn from(m: crate::memory::Memory) -> Self {
+        Lesson { id: m.id, text: m.text, experiment_id: m.experiment_id, created_at: m.created_at }
     }
-    let l = Lesson { id: db::new_id("lesson"), text: text.chars().take(400).collect(), experiment_id: experiment_id.map(str::to_string), created_at: db::now_ms() };
-    let db = st.db.lock().unwrap();
-    db.execute(
-        "INSERT INTO lessons(id,project_id,text,experiment_id,created_at) VALUES(?1,?2,?3,?4,?5)",
-        params![l.id, project_id, l.text, l.experiment_id, l.created_at],
-    )?;
-    Ok(l)
+}
+
+pub fn add_lesson(st: &AppState, project_id: &str, text: &str, chat_id: Option<&str>, experiment_id: Option<&str>) -> Result<Lesson> {
+    crate::memory::save(st, project_id, crate::memory::New { kind: "lesson", text, chat_id, experiment_id, replaces: None }).map(Lesson::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +175,111 @@ fn short(s: &str, n: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Learning from the archive
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AreaScore {
+    pub area: String,
+    pub tried: usize,
+    /// Of those, how many became the new best.
+    pub kept: usize,
+}
+
+/// What the experiments so far say about the next one.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Strategy {
+    /// "baseline" | "fix" | "exploit" | "widen" | "jump" | "done"
+    pub phase: String,
+    /// Finished experiments since the best one.
+    pub since_best: usize,
+    pub areas: Vec<AreaScore>,
+    /// Change of the metric against the first result, in the goal's direction (positive is better).
+    pub gain: Option<f64>,
+    /// How many predictions could be checked, and how many of them were too hopeful.
+    pub predicted: usize,
+    pub hopeful: usize,
+    pub advice: String,
+}
+
+/// Decide how bold the next idea should be. After a gain, go on where it came from; after a few
+/// experiments without one, try something else; after many, leave this branch.
+pub fn strategy(goal: &ResearchGoal, exps: &[Experiment]) -> Strategy {
+    let mut areas: Vec<AreaScore> = Vec::new();
+    for e in exps.iter().filter(|e| e.status != "baseline" && !e.area.is_empty()) {
+        let a = match areas.iter_mut().position(|a| a.area == e.area) {
+            Some(i) => &mut areas[i],
+            None => {
+                areas.push(AreaScore { area: e.area.clone(), tried: 0, kept: 0 });
+                areas.last_mut().unwrap()
+            }
+        };
+        a.tried += 1;
+        a.kept += usize::from(e.status == "keep");
+    }
+    areas.sort_by(|a, b| (b.kept * a.tried).cmp(&(a.kept * b.tried)).then(b.tried.cmp(&a.tried)));
+    let b = best(goal, exps);
+    let at = b.and_then(|b| exps.iter().position(|e| e.id == b.id));
+    let since: &[Experiment] = at.map(|i| &exps[i + 1..]).unwrap_or(exps);
+    let since_best = since.iter().filter(|e| e.status != "crash").count();
+    let crashes = exps.iter().rev().take_while(|e| e.status == "crash").count();
+    let gain = b.and_then(|b| b.metric).zip(exps.iter().find_map(|e| e.metric.filter(|m| m.is_finite()))).map(|(b, first)| {
+        if goal.direction == "min" { first - b } else { b - first }
+    });
+    let checked: Vec<(f64, f64)> = exps.iter().filter_map(|e| e.expected.zip(e.metric)).filter(|(a, b)| a.is_finite() && b.is_finite()).collect();
+    let hopeful = checked.iter().filter(|(e, m)| better(goal, *e, *m)).count();
+
+    let untried: Vec<&str> = AREAS.iter().filter(|a| **a != "other" && !areas.iter().any(|t| t.area == **a)).copied().collect();
+    let good = areas.first().filter(|a| a.kept > 0);
+    let bad: Vec<&str> = areas.iter().filter(|a| a.kept == 0 && a.tried >= 3).map(|a| a.area.as_str()).collect();
+    let (phase, mut advice) = if b.is_none() {
+        ("baseline", "Measure the unchanged code first. Everything later is compared with it.".to_string())
+    } else if target_reached(goal, exps) {
+        ("done", "The target is reached. Report it; go on only if the user asks for more.".to_string())
+    } else if crashes >= 2 {
+        ("fix", format!("The last {crashes} experiments crashed. Go back to the best code and make a smaller change, checked with a short smoke run first."))
+    } else if since_best >= 6 {
+        ("jump", format!(
+            "{since_best} experiments without a gain: small changes on this branch are used up. Read the lessons and one or two papers, then try a \
+             different kind of change{}.",
+            match suggest_parent(goal, exps).filter(|p| Some(p.id.as_str()) != b.map(|b| b.id.as_str())) {
+                Some(p) => format!(", or build on {} instead of the best", p.id),
+                None => String::new(),
+            }
+        ))
+    } else if since_best >= 3 {
+        ("widen", format!("{since_best} experiments without a gain. Change a different part than the last ones."))
+    } else {
+        ("exploit", match good {
+            Some(a) => format!("Go on with one change at a time. So far {} changes paid off most ({} of {}).", a.area, a.kept, a.tried),
+            None => "Go on with one change at a time, the one you expect most from first.".to_string(),
+        })
+    };
+    if matches!(phase, "widen" | "jump") && !untried.is_empty() {
+        advice.push_str(&format!(" Not tried yet: {}.", untried.join(", ")));
+    }
+    if matches!(phase, "exploit" | "widen" | "jump") && !bad.is_empty() {
+        advice.push_str(&format!(" No gain in three or more tries: {}.", bad.join(", ")));
+    }
+    if checked.len() >= 3 && hopeful * 4 >= checked.len() * 3 {
+        advice.push_str(&format!(" Your predictions were too hopeful in {hopeful} of {} cases: expect less, and test the reason first.", checked.len()));
+    }
+    Strategy { phase: phase.into(), since_best, areas, gain, predicted: checked.len(), hopeful, advice }
+}
+
+fn strategy_text(s: &Strategy) -> String {
+    let mut t = String::new();
+    if !s.areas.is_empty() {
+        let v: Vec<String> = s.areas.iter().map(|a| format!("{} {}/{}", a.area, a.kept, a.tried)).collect();
+        t.push_str(&format!("Gains by kind of change (kept/tried): {}.\n", v.join(", ")));
+    }
+    t.push_str(&format!("Next step: {}\n", s.advice));
+    t
+}
+
+// ---------------------------------------------------------------------------
 // Prompt block
 // ---------------------------------------------------------------------------
 
@@ -187,13 +289,10 @@ pub fn prompt_block(st: &AppState, project: &Project) -> String {
     let exps = list(st, &project.id).unwrap_or_default();
     let lessons = lessons(st, &project.id).unwrap_or_default();
     let Some(goal) = project.settings.goal.clone() else {
-        if exps.is_empty() && lessons.is_empty() {
+        if exps.is_empty() {
             return String::new();
         }
-        return format!(
-            "\n## Research memory\nNo research goal is set. Ask the user for the metric to optimize, then call set_research_goal.\n{}",
-            lessons_text(&lessons)
-        );
+        return "\n## Research memory\nNo research goal is set. Ask the user for the metric to optimize, then call set_research_goal.\n".into();
     };
     let mut s = format!(
         "\n## Research memory (persists across chats; this is how the project improves over time)\nGoal: {}\nMetric: {} ({}){}{}\n",
@@ -215,9 +314,6 @@ pub fn prompt_block(st: &AppState, project: &Project) -> String {
         )),
         None => s.push_str("No result yet: establish a baseline first (run the code unchanged and record it with status baseline).\n"),
     }
-    if target_reached(&goal, &exps) {
-        s.push_str("The target is reached. Report it; only continue if the user asks for more.\n");
-    }
     if !exps.is_empty() {
         let kept = exps.iter().filter(|e| e.status == "keep").count();
         let crashed = exps.iter().filter(|e| e.status == "crash").count();
@@ -230,13 +326,13 @@ pub fn prompt_block(st: &AppState, project: &Project) -> String {
                 s.push_str(&format!("Under-explored strong branch worth building on: {} ({}={}).\n", p.id, goal.metric, fmt(p.metric)));
             }
         }
+        s.push_str(&strategy_text(&strategy(&goal, &exps)));
     }
-    s.push_str(&lessons_text(&lessons));
     let since = exps.len() % DISTILL_EVERY;
     if exps.len() >= DISTILL_EVERY && since == 0 && lessons.iter().all(|l| l.created_at < exps.last().map(|e| e.created_at).unwrap_or(0)) {
-        s.push_str("It is time to distill: call add_lesson with 1-3 general lessons from the recent experiments (what works, what never works).\n");
+        s.push_str("It is time to distill: call remember (kind lesson) with 1-3 general lessons from the recent experiments (what works, what never works).\n");
     }
-    s.push_str("Before proposing an idea, check it against the experiments and lessons above: do not repeat a discarded idea unless you change it materially.\n");
+    s.push_str("Before proposing an idea, check it against the experiments above and the lessons you remember: do not repeat a discarded idea unless you change it materially.\n");
     s
 }
 
@@ -245,7 +341,7 @@ fn lessons_text(lessons: &[Lesson]) -> String {
         return String::new();
     }
     let mut s = String::from("Lessons learned:\n");
-    for l in lessons.iter().rev().take(PROMPT_LESSONS).rev() {
+    for l in lessons.iter().rev().take(20).rev() {
         s.push_str(&format!("- {}\n", short(&l.text, 220)));
     }
     s
@@ -262,9 +358,15 @@ You run an autonomous research loop. The user is not watching; do not ask questi
 2. If there is no baseline, launch the code unchanged and record it with status "baseline".
 3. Loop: pick ONE idea (build on the best or the suggested branch, use lessons, avoid discarded ideas), make a
    small focused change, launch_run, wait_for_run, then record_experiment with the run id. Labmoss decides keep or
-   discard from the metric. On discard, call restore_code with the best run id before the next idea.
+   discard from the metric. Before each run write down the number you expect and why; pass it as expected, with the
+   area of the change. A wrong prediction teaches more than a small gain: say in the lesson why it was wrong.
+   Follow "Next step" of the research memory on how bold the next idea should be. On discard, call restore_code with the best run id before the next idea.
    On a crash, first fix the cause (at most two different fixes, each checked with a short smoke run). If it still
    crashes, record it as a crash, restore_code and go on with another idea.
+   When a result is within the noise of the best (a difference you would also see between two seeds), do not
+   keep it on one run: run it once more with another seed and call compare_runs before you record it.
+   If a run is going nowhere (run_status shows it diverging, or far behind the best at the same step), stop_run
+   it early and record what you learned: the time goes to the next idea.
 4. Keep runs short and comparable (same data, same eval, a fixed time or step budget). Prefer simple changes:
    a tiny gain that adds a lot of complexity is not worth keeping.
 5. Stop when the target is reached or the budget is used, and write a short report: best result, what worked,
@@ -352,8 +454,10 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
     let wants_baseline = arg(args, "status").is_some_and(|s| s.eq_ignore_ascii_case("baseline"));
     let status = if failed || metric.is_none_or(|m| !m.is_finite()) {
         "crash"
-    } else if wants_baseline || prev_best.is_none() {
-        if prev_best.is_none() { "baseline" } else { "keep" }
+    } else if prev_best.is_none() {
+        // The first result is the baseline. A later "baseline" is compared like any other result:
+        // a worse one must not become the code the next experiments build on.
+        "baseline"
     } else if better(&goal, metric.unwrap(), prev_best.unwrap()) {
         "keep"
     } else {
@@ -376,10 +480,12 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
         status: status.into(),
         lesson: arg(args, "lesson").unwrap_or("").chars().take(400).collect(),
         created_at: db::now_ms(),
+        area: arg(args, "area").map(str::to_lowercase).filter(|a| AREAS.contains(&a.as_str())).unwrap_or_default(),
+        expected: args.get("expected").and_then(Value::as_f64).filter(|x| x.is_finite()),
     };
     insert(st, &e)?;
     if !e.lesson.is_empty() {
-        let _ = add_lesson(st, &project.id, &e.lesson, Some(&e.id));
+        let _ = add_lesson(st, &project.id, &e.lesson, Some(chat_id), Some(&e.id));
     }
     let mut out = format!("Recorded {} as {}: {} = {}", e.id, e.status.to_uppercase(), goal.metric, fmt(e.metric));
     match (status, prev_best) {
@@ -392,13 +498,17 @@ pub fn tool_record(st: &SharedState, project: &Project, chat_id: &str, args: &Va
         ("baseline", _) => out.push_str(" (baseline)."),
         _ => out.push('.'),
     }
+    if let Some((x, m)) = e.expected.zip(e.metric) {
+        out.push_str(&format!(" You expected {}, it was {}.", fmt(Some(x)), fmt(Some(m))));
+    }
     let all = list(st, &project.id)?;
     if target_reached(&goal, &all) {
         out.push_str(" TARGET REACHED.");
     }
     if all.len() % DISTILL_EVERY == 0 {
-        out.push_str(" Distill 1-3 general lessons with add_lesson now.");
+        out.push_str(" Distill 1-3 general lessons with remember (kind lesson) now.");
     }
+    out.push_str(&format!("\n{}", strategy_text(&strategy(&goal, &all)).trim_end()));
     Ok(out)
 }
 
@@ -440,6 +550,7 @@ pub fn tool_state(st: &SharedState, project: &Project) -> Result<String> {
         if let Some(p) = suggest_parent(g, &exps) {
             out.push_str(&format!("Suggested parent: {}\n", p.id));
         }
+        out.push_str(&strategy_text(&strategy(g, &exps)));
     }
     let ls = lessons(st, &project.id)?;
     out.push_str(&lessons_text(&ls));
@@ -514,6 +625,7 @@ pub struct ResearchOverview {
     pub best_id: Option<String>,
     pub suggested_parent_id: Option<String>,
     pub target_reached: bool,
+    pub strategy: Option<Strategy>,
 }
 
 #[tauri::command]
@@ -531,7 +643,8 @@ pub fn research_overview(state: State<'_, SharedState>, project_id: String) -> C
         ),
         None => (None, None, false),
     };
-    Ok(ResearchOverview { goal, experiments, lessons, best_id, suggested_parent_id, target_reached: reached })
+    let strategy = goal.as_ref().map(|g| strategy(g, &experiments));
+    Ok(ResearchOverview { goal, experiments, lessons, best_id, suggested_parent_id, target_reached: reached, strategy })
 }
 
 #[tauri::command]
@@ -543,14 +656,23 @@ pub fn delete_experiment(state: State<'_, SharedState>, id: String) -> CmdResult
 }
 
 #[tauri::command]
-pub fn save_lesson(state: State<'_, SharedState>, project_id: String, text: String) -> CmdResult<Lesson> {
-    add_lesson(state.inner(), &project_id, &text, None).map_err(|e| e.to_string())
+pub fn save_lesson(app: tauri::AppHandle, state: State<'_, SharedState>, project_id: String, text: String) -> CmdResult<Lesson> {
+    let l = add_lesson(state.inner(), &project_id, &text, None, None).map_err(|e| e.to_string())?;
+    crate::memory::changed(&app, &project_id);
+    Ok(l)
 }
 
 #[tauri::command]
-pub fn delete_lesson(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
-    let db = state.db.lock().unwrap();
-    db.execute("DELETE FROM lessons WHERE id=?1", [&id]).map_err(|e| e.to_string())?;
+pub fn delete_lesson(app: tauri::AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<()> {
+    let project: Option<String> = {
+        let db = state.db.lock().unwrap();
+        let p = db.query_row("SELECT project_id FROM lessons WHERE id=?1", [&id], |r| r.get(0)).ok();
+        db.execute("DELETE FROM lessons WHERE id=?1", [&id]).map_err(|e| e.to_string())?;
+        p
+    };
+    if let Some(p) = project {
+        crate::memory::changed(&app, &p);
+    }
     Ok(())
 }
 
@@ -562,6 +684,7 @@ mod tests {
         Experiment {
             id: id.into(), project_id: "p".into(), run_id: None, parent_id: parent.map(Into::into), chat_id: None,
             hypothesis: id.into(), change: String::new(), metric: m, status: status.into(), lesson: String::new(), created_at: 0,
+            area: String::new(), expected: None,
         }
     }
 
@@ -576,6 +699,32 @@ mod tests {
         assert_eq!(best(&goal("min", None), &v).unwrap().id, "a");
         assert!(target_reached(&goal("max", Some(0.7)), &v));
         assert!(!target_reached(&goal("max", Some(0.8)), &v));
+    }
+
+    #[test]
+    fn the_next_step_follows_the_results() {
+        let g = goal("max", Some(0.9));
+        assert_eq!(strategy(&g, &[]).phase, "baseline");
+        let of = |id: &str, status: &str, m: f64, area: &str, x: f64| Experiment { area: area.into(), expected: Some(x), ..exp(id, status, Some(m), None) };
+        let mut v = vec![exp("a", "baseline", Some(0.5), None), of("b", "keep", 0.6, "optimizer", 0.7)];
+        let s = strategy(&g, &v);
+        assert_eq!((s.phase.as_str(), s.since_best), ("exploit", 0));
+        assert!(s.advice.contains("optimizer") && (s.gain.unwrap() - 0.1).abs() < 1e-9);
+        for i in 0..3 {
+            v.push(of(&format!("c{i}"), "discard", 0.55, "model", 0.7));
+        }
+        let s = strategy(&g, &v);
+        assert_eq!((s.phase.as_str(), s.since_best, s.predicted, s.hopeful), ("widen", 3, 4, 4));
+        assert!(s.advice.contains("Not tried yet: data") && s.advice.contains("No gain in three or more tries: model") && s.advice.contains("too hopeful in 4 of 4"), "{}", s.advice);
+        for i in 0..3 {
+            v.push(of(&format!("d{i}"), "discard", 0.5, "data", 0.6));
+        }
+        assert_eq!(strategy(&g, &v).phase, "jump");
+        v.push(exp("x", "crash", None, None));
+        v.push(exp("y", "crash", None, None));
+        assert_eq!(strategy(&g, &v).phase, "fix");
+        v.push(exp("z", "keep", Some(0.95), None));
+        assert_eq!(strategy(&g, &v).phase, "done");
     }
 
     #[test]

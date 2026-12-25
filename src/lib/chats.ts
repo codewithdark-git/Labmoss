@@ -3,12 +3,19 @@ import { create } from "zustand";
 import { api, errText, type AgentId, type Chat } from "./api";
 import { useApp } from "./store";
 
-/** The open chat's latest plan and live sub-agents, for the Tasks panel. */
+/** The open chat's latest plan and live sub-agents, for the Overview panel. */
 export interface OpenChatWork {
   chatId: string;
   plan: { content: string; status: "pending" | "in_progress" | "completed" }[];
-  subAgents: { id: string; agent: string; task: string; running: boolean }[];
+  subAgents: SubAgentWork[];
   live: boolean;
+}
+
+export interface SubAgentWork {
+  id: string; agent: string; task: string; running: boolean; failed: boolean;
+  /** Its steps so far while it runs, its answer afterwards. */
+  output: string;
+  startedAt?: number | null; endedAt?: number | null;
 }
 
 interface ChatStore {

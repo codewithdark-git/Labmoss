@@ -5,7 +5,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, typ
 import { Check, ChevronRight, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   api, errText, events,
-  type Experiment, type Lesson, type Project, type ResearchGoal, type ResearchOverview,
+  type Experiment, type Lesson, type Project, type ResearchGoal, type ResearchOverview, type Strategy,
 } from "../lib/api";
 import { useApp } from "../lib/store";
 import { EXPERIMENT_STATUS } from "../lib/labels";
@@ -89,10 +89,12 @@ function ResearchView({ project }: { project: Project }) {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => void load(), REFRESH_DEBOUNCE_MS);
     });
+    const unMem = events.onMemory((p) => { if (p === project.id) void load(); });
     return () => {
       alive.current = false;
       window.clearTimeout(timer);
       un.then((f) => f()).catch(() => { /* already gone */ });
+      unMem.then((f) => f()).catch(() => { /* already gone */ });
     };
   }, [load, project.id]);
 
@@ -128,6 +130,7 @@ function ResearchView({ project }: { project: Project }) {
           ) : overview ? (
             <>
               <ProgressSection overview={overview} goal={goal} direction={direction} />
+              <NextStepSection overview={overview} />
               <ExperimentsSection overview={overview} direction={direction} metricName={metricName} onChanged={() => void load()} />
               <LessonsSection projectId={project.id} lessons={overview.lessons} experiments={overview.experiments} onChanged={() => void load()} />
             </>
@@ -809,6 +812,11 @@ function ExperimentRow({
         <td colSpan={5} className="h-auto border-t-0 py-0">
           <Collapse open={row.open} mounted={row.mounted} id={detailId} className="space-y-2 pb-4 pt-1">
             {e.hypothesis && <p className="whitespace-pre-wrap text-[13px] leading-5 text-fg">{e.hypothesis}</p>}
+            {(e.area || isNum(e.expected)) && (
+              <p className="text-xs text-fg-muted">
+                {[e.area ? `Changed: ${e.area}` : null, isNum(e.expected) ? `expected ${fmtMetric(e.expected)}${isNum(e.metric) ? `, got ${fmtMetric(e.metric)}` : ""}` : null].filter(Boolean).join(" · ")}
+              </p>
+            )}
             {e.lesson && (
               <p className="text-xs leading-relaxed text-fg-muted">
                 <span className="mr-1.5 font-medium text-fg-subtle">Lesson</span>{e.lesson}
@@ -870,6 +878,49 @@ function ExperimentRow({
         </td>
       </tr>
     </Fragment>
+  );
+}
+
+// ---------- next step ----------
+
+const PHASE: Record<Strategy["phase"], string> = {
+  baseline: "Measure first", fix: "Get back to working code", exploit: "Keep going", widen: "Try another part", jump: "Change direction", done: "Goal reached",
+};
+
+/** What the results so far say about the next experiment. The agent gets the same advice. */
+function NextStepSection({ overview }: { overview: ResearchOverview }) {
+  const s = overview.strategy;
+  if (!s || !overview.experiments.length) return null;
+  return (
+    <section>
+      <SectionHeader title="Next step" />
+      <div className="grid gap-x-10 gap-y-5 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+        <div>
+          <p className="text-[15px] font-medium text-fg">{PHASE[s.phase]}</p>
+          <p className="pt-1 text-[13px] leading-relaxed text-fg-muted">{s.advice}</p>
+          <p className="pt-2 text-xs text-fg-subtle">
+            {[
+              s.sinceBest ? `${s.sinceBest} experiment${s.sinceBest === 1 ? "" : "s"} since the best one` : "The last experiment is the best one",
+              s.predicted ? `${s.predicted - s.hopeful} of ${s.predicted} predictions were met or beaten` : null,
+            ].filter(Boolean).join(" · ")}
+          </p>
+        </div>
+        {s.areas.length > 0 && (
+          <div>
+            <p className="pb-1 text-xs font-medium text-fg-subtle">What paid off, by kind of change</p>
+            <ul className="space-y-1.5">
+              {s.areas.map((a) => (
+                <li key={a.area} className="flex items-center gap-3 text-xs text-fg-muted">
+                  <span className="w-24 shrink-0 truncate">{a.area}</span>
+                  <span aria-hidden className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-3"><span className="block h-full rounded-full bg-good" style={{ width: `${(a.kept / a.tried) * 100}%` }} /></span>
+                  <span className="tabular w-16 shrink-0 text-right text-fg-subtle">{a.kept} of {a.tried}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 

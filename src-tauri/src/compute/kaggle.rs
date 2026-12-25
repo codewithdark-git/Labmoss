@@ -99,9 +99,21 @@ pub async fn launch(app: AppHandle, st: SharedState, run: Run, project: Project)
 
     compute::append_log(&app, &st, &run.id, &format!("[labmoss] packing {} for Kaggle\n", project.path));
     let (proj_dir, snap2) = (PathBuf::from(&project.path), snap.clone());
-    let (files, _) = tokio::task::spawn_blocking(move || compute::make_snapshot(&proj_dir, &snap2))
+    let (files, _, left_out) = tokio::task::spawn_blocking(move || compute::make_snapshot_noting(&proj_dir, &snap2))
         .await
         .map_err(|e| anyhow!("snapshot task failed: {e}"))??;
+    if !left_out.is_empty() {
+        let more = if left_out.len() > 8 { format!(" and {} more", left_out.len() - 8) } else { String::new() };
+        compute::append_log(
+            &app,
+            &st,
+            &run.id,
+            &format!(
+                "[labmoss] not sent to Kaggle, too large: {}{more}. If the run needs them, attach them as a Kaggle dataset.\n",
+                left_out.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
     let zipped = std::fs::metadata(&snap).map(|m| m.len()).unwrap_or(0);
     if zipped > MAX_SNAPSHOT {
         bail!(
@@ -1461,7 +1473,7 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
                     .filter(|t| !t.trim().is_empty());
                 if let Some(text) = full {
                     compute::append_log(app, st, &run.id, "\n[labmoss] ---- full Kaggle run log (could not line it up with the live log above) ----\n");
-                    compute::append_log(app, st, &run.id, &text);
+                    compute::append_log_again(app, st, &run.id, &text);
                     if !text.ends_with('\n') {
                         compute::append_log(app, st, &run.id, "\n");
                     }
@@ -1479,13 +1491,13 @@ fn import_logs(app: &AppHandle, st: &SharedState, run: &Run, out_dir: &Path, slu
     let kernel_log = kernel_log_path.and_then(|p| std::fs::read_to_string(p).ok()).map(|t| strip_res_lines(&parse_kernel_log(&t)));
     if let Some(bytes) = &runner_log {
         compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle run log ----\n");
-        compute::append_log(app, st, &run.id, &String::from_utf8_lossy(bytes));
+        compute::append_log_again(app, st, &run.id, &String::from_utf8_lossy(bytes));
     }
     // The notebook's own log shows failures that happened before/around the runner.
     if runner_log.is_none() || !has_receipt {
         if let Some(text) = kernel_log.filter(|t| !t.trim().is_empty()) {
             compute::append_log(app, st, &run.id, "\n[labmoss] ---- Kaggle notebook log ----\n");
-            compute::append_log(app, st, &run.id, &text);
+            compute::append_log_again(app, st, &run.id, &text);
             if !text.ends_with('\n') {
                 compute::append_log(app, st, &run.id, "\n");
             }

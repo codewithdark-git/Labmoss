@@ -2,6 +2,7 @@
 // The scale helpers and chart chrome live in chart.tsx (shared with ResourceChart and Research).
 // Hover or arrow keys read exact step/value; long series are downsampled (min/max per bucket)
 // so extremes survive; an optional EMA smoothing line sits over the faint raw line.
+import { lowerIsBetter } from "../lib/sweep";
 import { useMemo, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { MetricPoint } from "../lib/api";
 import { EmptyState, ErrorNote, SectionHeader, Toggle } from "./ui";
@@ -94,7 +95,7 @@ function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
   const [hover, setHover] = useState<number | null>(null);
   const W = Math.max(160, width);
   const pts = s.points;
-  const lossLike = /loss|err|perplex|ppl/i.test(s.key);
+  const lossLike = lowerIsBetter(s.key);
 
   const geom = useMemo(() => {
     if (!pts.length) return null;
@@ -193,7 +194,7 @@ function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
               </g>
             ))}
             {geom.xt.map((t) => (
-              <text key={`x${t}`} x={geom.sx(t)} y={H - 4} textAnchor="middle" {...AXIS_TEXT}>{fmtMetric(t)}</text>
+              <text key={`x${t}`} x={geom.sx(t)} y={H - 4} textAnchor={geom.sx(t) > W - PAD.r - 16 ? "end" : "middle"} {...AXIS_TEXT}>{fmtMetric(t)}</text>
             ))}
             <path
               d={geom.raw} fill="none" stroke="var(--lf-accent)"

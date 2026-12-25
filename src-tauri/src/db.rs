@@ -62,6 +62,9 @@ CREATE INDEX IF NOT EXISTS experiments_project ON experiments(project_id, create
 CREATE TABLE IF NOT EXISTS lessons(
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, text TEXT NOT NULL,
   experiment_id TEXT, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS chat_state(
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE, key TEXT NOT NULL, value_json TEXT NOT NULL,
+  PRIMARY KEY(chat_id, key));
 CREATE TABLE IF NOT EXISTS kaggle_quota(
   id INTEGER PRIMARY KEY CHECK (id = 1), fetched_at INTEGER, used_s REAL, total_s REAL,
   refresh_at TEXT, source TEXT, raw TEXT);
@@ -82,6 +85,11 @@ const COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE projects ADD COLUMN settings_json TEXT DEFAULT '{}'",
     "ALTER TABLE chats ADD COLUMN effort TEXT DEFAULT 'medium'",
     "ALTER TABLE chats ADD COLUMN autoresearch INTEGER DEFAULT 0",
+    "ALTER TABLE lessons ADD COLUMN kind TEXT DEFAULT 'lesson'",
+    "ALTER TABLE lessons ADD COLUMN chat_id TEXT",
+    "ALTER TABLE lessons ADD COLUMN updated_at INTEGER",
+    "ALTER TABLE experiments ADD COLUMN area TEXT DEFAULT ''",
+    "ALTER TABLE experiments ADD COLUMN expected REAL",
 ];
 
 /// Data migrations, idempotent, run at every start after the column migrations.

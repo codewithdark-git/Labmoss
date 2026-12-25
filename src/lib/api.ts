@@ -181,6 +181,8 @@ export interface Paper {
 /** The project map the agent gets at the start of each turn. */
 export interface ContextMap {
   text: string; files: number; dirs: number; readme?: string | null; configs: string[]; pdfs: string[]; truncated: boolean;
+  /** Python files whose classes and functions it lists. */
+  outlined: number;
 }
 
 /** How full the model's window is after the agent's last step (tokens). */
@@ -188,7 +190,35 @@ export interface ContextUse {
   chatId: string; model: string; used: number; window: number; reserved: number;
   /** Counted by the server; otherwise an estimate. */
   exact: boolean;
-  parts: { instructions: number; tools: number; chat: number; results: number };
+  parts: {
+    rules: number; tools: number; instructions: number; memory: number; map: number; skills: number; sources: number;
+    summary: number; chat: number; results: number;
+  };
+  /** Project files whose text it has, newest first; `dropped` ones were taken out again to save room. */
+  files: { path: string; dropped: boolean }[];
+  at: number;
+}
+
+/** The summary that stands for a long chat's older messages. */
+export interface Checkpoint {
+  /** The last message it covers. */
+  upto: string; text: string; byModel: boolean; messages: number; before: number; after: number; createdAt: number;
+}
+
+export type MemoryKind = "preference" | "decision" | "fact" | "lesson";
+/** One thing the agents remember about a project. */
+export interface Memory {
+  id: string; kind: MemoryKind; text: string; chatId?: string | null; experimentId?: string | null; createdAt: number; updatedAt: number;
+}
+
+export interface GitChange { path: string; status: "added" | "modified" | "deleted" | "renamed" | "conflict"; added?: number | null; removed?: number | null }
+export interface GitInfo {
+  installed: boolean; repo: boolean; branch?: string | null; remote?: string | null; remoteUrl?: string | null;
+  ahead: number; behind: number; changes: GitChange[]; added: number; removed: number;
+  /** Changed files beyond the listed ones. */
+  more: number;
+  /** The project is a folder of a larger repository. */
+  inside: boolean;
 }
 
 /** A paper saved to a project's literature list (by the user or an agent's save_paper). */
@@ -295,14 +325,27 @@ export interface Experiment {
   id: string; projectId: string; runId?: string | null; parentId?: string | null; chatId?: string | null;
   hypothesis: string; change: string; metric?: number | null;
   status: "keep" | "discard" | "crash" | "baseline"; lesson: string; createdAt: number;
+  /** What kind of change it was, and the metric expected before the run. */
+  area: string; expected?: number | null;
 }
 export interface Lesson { id: string; text: string; experimentId?: string | null; createdAt: number }
+/** What the experiments so far say about the next one. */
+export interface Strategy {
+  phase: "baseline" | "fix" | "exploit" | "widen" | "jump" | "done"; sinceBest: number;
+  areas: { area: string; tried: number; kept: number }[];
+  /** Against the first result; positive is better. */
+  gain?: number | null; predicted: number; hopeful: number; advice: string;
+}
 export interface ResearchOverview {
   goal?: ResearchGoal | null; experiments: Experiment[]; lessons: Lesson[];
-  bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean;
+  bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean; strategy?: Strategy | null;
 }
 
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
+export type ShelfSource = { kind: "library" } | { kind: "github"; owner: string; repo: string; commit: string };
+export interface ShelfItem { kind: "skill" | "agent"; main: string; label: string; files: string[] }
+export interface Shelf { source: ShelfSource; title: string; items: ShelfItem[] }
+export interface LibraryPreview { kind: "skill" | "agent"; name: string; description: string; tools: string[]; text: string; installed: boolean }
 export interface AgentDef { name: string; description: string; tools: string[]; prompt: string; path: string; builtin: boolean;
   /** Installed agent CLI it runs on; null = Labmoss. */
   runsOn?: ExternalAgentId | null; providerId?: string | null; model?: string | null }
@@ -420,6 +463,14 @@ export const api = {
   /** Find one paper (DOI, arXiv id, link or title), save its open PDF into the project and list it. */
   getPaper: (projectId: string, reference: string) => invoke<{ paper: SavedPaper; noPdf?: string | null }>("get_paper", { projectId, reference }),
   chatContext: (chatId: string) => invoke<ContextUse | null>("chat_context", { chatId }),
+  chatCheckpoint: (chatId: string) => invoke<Checkpoint | null>("chat_checkpoint", { chatId }),
+  compactChat: (chatId: string) => invoke<Checkpoint>("compact_chat", { chatId }),
+  listMemory: (projectId: string) => invoke<Memory[]>("list_memory", { projectId }),
+  saveMemory: (projectId: string, kind: MemoryKind, text: string, id?: string) => invoke<Memory>("save_memory", { projectId, id: id ?? null, kind, text }),
+  deleteMemory: (projectId: string, id: string) => invoke<void>("delete_memory", { projectId, id }),
+  gitInfo: (projectId: string) => invoke<GitInfo>("git_info", { projectId }),
+  gitDiff: (projectId: string, path: string) => invoke<string>("git_diff", { projectId, path }),
+  gitCommit: (projectId: string, message: string, paths: string[]) => invoke<string>("git_commit", { projectId, message, paths }),
   projectContext: (projectId: string) => invoke<ContextMap>("project_context", { projectId }),
   listProjectPapers: (projectId: string) => invoke<SavedPaper[]>("list_project_papers", { projectId }),
   saveProjectPaper: (projectId: string, paper: PaperInput) => invoke<SavedPaper>("save_project_paper", { projectId, paper }),
@@ -447,8 +498,11 @@ export const api = {
   readSkill: (path: string) => invoke<string>("read_skill", { path }),
   saveSkill: (scope: "global" | "project", content: string, projectId?: string | null) =>
     invoke<Skill>("save_skill", { scope, content, projectId: projectId ?? null }),
-  installSkill: (url: string, scope: "global" | "project", projectId?: string | null) =>
-    invoke<Skill>("install_skill", { url, scope, projectId: projectId ?? null }),
+  /** What can be installed: the library for "", else owner/repo or a GitHub link. */
+  browseLibrary: (place: string) => invoke<Shelf>("browse_library", { place }),
+  previewLibraryItem: (source: ShelfSource, item: ShelfItem) => invoke<LibraryPreview>("preview_library_item", { source, main: item.main, label: item.label }),
+  installLibraryItem: (source: ShelfSource, item: ShelfItem, scope: "global" | "project", projectId?: string | null) =>
+    invoke<string>("install_library_item", { source, main: item.main, label: item.label, scope, projectId: projectId ?? null }),
   deleteSkill: (path: string) => invoke<void>("delete_skill", { path }),
   setSkillEnabled: (name: string, enabled: boolean) => invoke<void>("set_skill_enabled", { name, enabled }),
   listAgentDefs: () => invoke<AgentDef[]>("list_agent_defs"),
@@ -491,6 +545,8 @@ export const events = {
     listen<{ askId: string; text: string; status?: string | null }>("runchat://delta", (e) => cb(e.payload)),
   onTransfer: (cb: (t: Transfer) => void) => listen<Transfer>("transfer://update", (e) => cb(e.payload)),
   onChatContext: (cb: (u: ContextUse) => void) => listen<ContextUse>("chat://context", (e) => cb(e.payload)),
+  onCheckpoint: (cb: (chatId: string) => void) => listen<string>("chat://checkpoint", (e) => cb(e.payload)),
+  onMemory: (cb: (projectId: string) => void) => listen<string>("memory://changed", (e) => cb(e.payload)),
   onModelCheck: (cb: (c: ModelCheck) => void) => listen<ModelCheck>("models://check", (e) => cb(e.payload)),
   onRunUpdate: (cb: (r: Run) => void) => listen<Run>("run://update", (e) => cb(e.payload)),
   onChatStatus: (cb: (s: ChatStatus) => void) => listen<ChatStatus>("chat://status", (e) => cb(e.payload)),

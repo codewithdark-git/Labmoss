@@ -1,5 +1,5 @@
 // Downloads and uploads as they happen: how much of how much, how fast, how long left. The backend
-// (transfers.rs) reports every one of them; this shows them in the Tasks panel and on run cards.
+// (transfers.rs) reports every one of them; this shows them in the Overview panel and on run cards.
 import { useEffect } from "react";
 import { create } from "zustand";
 import { ArrowDownToLine, ArrowUpFromLine } from "lucide-react";

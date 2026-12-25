@@ -2,9 +2,10 @@
 // can hand a self-contained task to with the delegate tool). Global page; when a project is
 // selected its project-scoped skills are listed too and new skills can be saved to it.
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
-import { Download, Eye, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { Download, Eye, Pencil, Plus, Trash2 } from "lucide-react";
 import { api, errText, SUB_AGENT_TOOLS, type AgentDef, type AgentInfo, type ExternalAgentId, type Provider, type Skill } from "../lib/api";
 import { agentLabel } from "../lib/labels";
+import LibraryDialog from "../components/LibraryDialog";
 import { useApp } from "../lib/store";
 import {
   Button, EmptyState, ErrorNote, Field, IconButton, Input, Kbd, Notice, PageHeader, SectionHeader, Select, Skeleton, Textarea, Toggle,
@@ -35,27 +36,25 @@ export default function SkillsPage() {
   const [tab, setTab] = useState<Tab>("skills");
   // Each tab owns its "new" action; the header button asks the active tab to open its editor.
   const [newSignal, setNewSignal] = useState(0);
-  const [installSignal, setInstallSignal] = useState(0);
+  const [browsing, setBrowsing] = useState(false);
+  // An install shows up at once in the list behind the dialog.
+  const [installed, setInstalled] = useState(0);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <PageHeader
         title="Skills"
         width={1040}
         actions={
-          tab === "skills" ? (
-            <>
-              <Button onClick={() => setInstallSignal((n) => n + 1)}><Download className="size-3.5" /> Install from GitHub</Button>
-              <Button variant="primary" onClick={() => setNewSignal((n) => n + 1)}><Plus className="size-3.5" /> New skill</Button>
-            </>
-          ) : (
-            <Button variant="primary" onClick={() => setNewSignal((n) => n + 1)}><Plus className="size-3.5" /> New sub-agent</Button>
-          )
+          <>
+            <Button onClick={() => setBrowsing(true)}><Download className="size-3.5" /> Browse and install</Button>
+            <Button variant="primary" onClick={() => setNewSignal((n) => n + 1)}><Plus className="size-3.5" /> {tab === "skills" ? "New skill" : "New sub-agent"}</Button>
+          </>
         }
       />
       <div className="mx-auto w-full max-w-[1040px] shrink-0 px-8">
         <UnderlineTabs
           value={tab}
-          onChange={(t) => { setTab(t); setNewSignal(0); setInstallSignal(0); }}
+          onChange={(t) => { setTab(t); setNewSignal(0); }}
           items={TABS}
           label="Skills and sub-agents"
           idBase={TAB_ID}
@@ -65,10 +64,11 @@ export default function SkillsPage() {
         <div key={tab} {...underlineTabPanelProps(TAB_ID, tab)} className="mx-auto max-w-[1040px] animate-lf-fade space-y-4 px-8 pb-16 pt-5 focus:outline-none">
           <RenamedNotice />
           {tab === "skills"
-            ? <SkillsTab newSignal={newSignal} installSignal={installSignal} />
-            : <AgentsTab newSignal={newSignal} />}
+            ? <SkillsTab key={installed} newSignal={newSignal} />
+            : <AgentsTab key={installed} newSignal={newSignal} />}
         </div>
       </div>
+      {browsing && <LibraryDialog onClose={() => setBrowsing(false)} onInstalled={(kind) => { setNewSignal(0); setInstalled((n) => n + 1); setTab(kind === "agent" ? "agents" : "skills"); }} />}
     </div>
   );
 }
@@ -102,13 +102,12 @@ type SkillEditor =
   | { mode: "new" }
   | { mode: "edit"; skill: Skill };
 
-function SkillsTab({ newSignal, installSignal }: { newSignal: number; installSignal: number }) {
+function SkillsTab({ newSignal }: { newSignal: number }) {
   const projectId = useApp((s) => s.projectId);
   const projectName = useApp((s) => s.projects.find((p) => p.id === s.projectId)?.name ?? null);
   const [skills, setSkills] = useState<Skill[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editor, setEditor] = useState<SkillEditor | null>(null);
-  const [installing, setInstalling] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -126,7 +125,6 @@ function SkillsTab({ newSignal, installSignal }: { newSignal: number; installSig
     [skills],
   );
   useSignal(newSignal, () => setEditor({ mode: "new" }));
-  useSignal(installSignal, () => setInstalling(true));
   const groups = [
     { id: "project", title: projectName ? `This project (${projectName})` : "This project", items: sorted.filter((s) => s.scope === "project") },
     { id: "global", title: "Global", items: sorted.filter((s) => s.scope !== "project") },
@@ -144,7 +142,7 @@ function SkillsTab({ newSignal, installSignal }: { newSignal: number; installSig
         <RowsSkeleton rows={4} variant="list" />
       ) : sorted.length === 0 ? (
         <EmptyState title="No skills yet">
-          Write a playbook for something you do often, like a training recipe or an evaluation checklist, or install one from GitHub.
+          Write a playbook for something you do often, like a training recipe or an evaluation checklist, or browse the ones others wrote.
         </EmptyState>
       ) : (
         <div className="space-y-6">
@@ -176,14 +174,6 @@ function SkillsTab({ newSignal, installSignal }: { newSignal: number; installSig
           projectName={projectName}
           onClose={() => setEditor(null)}
           onSaved={() => { setEditor(null); void load(); }}
-        />
-      )}
-      {installing && (
-        <InstallModal
-          projectId={projectId}
-          projectName={projectName}
-          onClose={() => setInstalling(false)}
-          onInstalled={() => { setInstalling(false); void load(); }}
         />
       )}
     </>
@@ -362,65 +352,6 @@ function SkillEditorModal({
             and when to use it, because that is all the agent sees until it loads the skill.
           </p>
         </div>
-        <ErrorNote error={error} />
-      </form>
-    </Modal>
-  );
-}
-
-function InstallModal({
-  projectId, projectName, onClose, onInstalled,
-}: { projectId: string | null; projectName: string | null; onClose: () => void; onInstalled: () => void }) {
-  const [url, setUrl] = useState("");
-  const [scope, setScope] = useState<Scope>("global");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const ids = useId();
-  const trimmed = url.trim();
-  const looksValid = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+/i.test(trimmed);
-
-  const install = async (e?: FormEvent) => {
-    e?.preventDefault();
-    if (!looksValid || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await api.installSkill(trimmed, scope, scope === "project" ? projectId : null);
-      onInstalled();
-    } catch (err) {
-      setError(errText(err));
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal
-      title="Install a skill from GitHub"
-      onClose={onClose}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={busy}>Cancel</Button>
-          <Button variant="primary" type="submit" form={`${ids}-form`} loading={busy} disabled={!looksValid}>Install</Button>
-        </>
-      }
-    >
-      <form id={`${ids}-form`} onSubmit={install} className="space-y-4">
-        <Field label="GitHub URL of the skill folder" hint={<>A folder that contains a SKILL.md. For agents, whole repositories and the Labmoss library, run <span className="font-mono">npx labmoss owner/repo</span> in a terminal.</>}>
-          <Input
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://github.com/huggingface/skills/tree/main/skills/hf-cli"
-            className="font-mono text-xs"
-            spellCheck={false}
-            autoFocus
-            aria-invalid={!!trimmed && !looksValid}
-          />
-        </Field>
-        {trimmed && !looksValid && <p className="-mt-2 animate-lf-fade text-xs text-danger">Enter a https://github.com/… link.</p>}
-        <ScopeField value={scope} onChange={setScope} projectId={projectId} projectName={projectName} />
-        <Notice tone="warn" icon={<ShieldAlert />}>
-          A skill is a set of instructions the agent will follow. Install skills only from sources you trust, and read them first.
-        </Notice>
         <ErrorNote error={error} />
       </form>
     </Modal>

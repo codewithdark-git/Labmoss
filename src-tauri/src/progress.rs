@@ -45,7 +45,7 @@ fn position(log: &str) -> Option<(f64, Option<f64>, &'static str, Option<i64>)> 
     let mut step_only = None;
     for line in log.rsplit(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()) {
         let payload = line.find("::lf::").map(|i| &line[i + 6..]).or_else(|| line.find("::orx::").map(|i| &line[i + 7..]));
-        if let Some(o) = payload.and_then(|p| serde_json::from_str::<serde_json::Value>(p.trim()).ok()).and_then(|v| v.as_object().cloned()) {
+        if let Some(o) = payload.and_then(|p| serde_json::from_str::<serde_json::Value>(&crate::compute::plain_json(p.trim())).ok()).and_then(|v| v.as_object().cloned()) {
             let step = num(&o, &["step", "global_step"]);
             let total = num(&o, &["of", "total_steps", "max_steps", "total"]);
             if let (Some(s), Some(t)) = (step, total.filter(|t| *t > 0.0)) {

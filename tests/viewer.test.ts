@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { diffLines } from "../src/lib/diff.ts";
+import { diffLines, parseUnified } from "../src/lib/diff.ts";
 import { parseNotebook } from "../src/lib/notebook.ts";
 
-const show = (a: string, b: string) => diffLines(a, b).map((r) => `${{ same: " ", add: "+", del: "-" }[r.kind]}${r.text}`).join("|");
+const show = (a: string, b: string) => diffLines(a, b).map((r) => `${{ same: " ", add: "+", del: "-", gap: "~" }[r.kind]}${r.text}`).join("|");
 
 test("a diff keeps the lines around and between two changes", () => {
   assert.equal(show("a\nb\nc\nd\ne", "a\nB\nc\nd\nx\ne"), " a|-b|+B| c| d|+x| e");
@@ -33,4 +33,13 @@ test("a notebook gives its cells, text, errors and images, never HTML", () => {
   ]);
   assert.equal(parseNotebook("{}"), null);
   assert.equal(parseNotebook("not json"), null);
+});
+
+test("git's diff becomes rows with the right line numbers", () => {
+  const d = parseUnified("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -2,3 +2,3 @@ def f():\n a\n-b\n+B\n c\n@@ -20 +20,2 @@\n--- old\n+z\n+y\n\\ No newline at end of file\n");
+  assert.deepEqual(d.map((r) => [r.kind, r.n, r.text]), [
+    ["gap", 2, "def f():"], ["same", 2, "a"], ["del", 3, "b"], ["add", 3, "B"], ["same", 4, "c"],
+    ["gap", 20, ""], ["del", 20, "-- old"], ["add", 20, "z"], ["add", 21, "y"],
+  ]);
+  assert.deepEqual(parseUnified("Binary files a/x and b/x differ\n"), []);
 });
