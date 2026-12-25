@@ -968,19 +968,21 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                             }
                         };
                         chats::emit_status(&app, &st, &chat_id, "running_tools", &format!("Sub-agent {agent} working"));
+                        let writes = def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read;
+                        let go = match go {
+                            Ok(()) if writes => note_project_edit(&st, &ctx.project.id)
+                                .map_err(|e| format!("The {agent} agent was not started, because its changes could not be recorded ({e:#}). Try again.")),
+                            go => go,
+                        };
                         match go {
                             Ok(()) => {
                                 // An installed agent's edits are not steps here: count them for Auto's local-launch
                                 // rule, before it starts so a stopped one counts too.
-                                let writes = def.runs_on.is_some() && def.access() != crate::agents::skills::Access::Read;
-                                if writes {
-                                    let _ = note_project_edit(&st, &ctx.project.id, true);
-                                }
                                 let report = crate::agents::sub::Report::Turn(&mut ctx.sink);
                                 let r = crate::agents::sub::run(&tools, &gate, &provider, &model, &effort, def, &task, &cancel, report, &call.id).await;
                                 // And after it: a launch from another chat meanwhile clears the first note.
                                 if writes {
-                                    let _ = note_project_edit(&st, &ctx.project.id, true);
+                                    let _ = note_project_edit(&st, &ctx.project.id);
                                 }
                                 r
                             }
@@ -1397,33 +1399,65 @@ fn schemas_for_turn(project: &Project, plan: bool, lean: bool) -> Vec<Value> {
 
 /// Per project: whether the agent changed files since the last local launch that ran. Filled from
 /// the chat history once per session (off the runtime), then kept current as tools finish.
-static EDITED_SINCE_LOCAL_LAUNCH: Lazy<Mutex<HashMap<String, bool>>> = Lazy::new(Default::default);
+static EDITED_SINCE_LOCAL_LAUNCH: Lazy<Mutex<HashMap<String, Edited>>> = Lazy::new(Default::default);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Edited {
+    edited: bool,
+    /// The database has this value too.
+    saved: bool,
+    /// Grows with every change, so a launch knows whether files changed after it was approved.
+    changes: u64,
+}
 
 fn edited_key(project_id: &str) -> String {
     format!("project.editedSinceLaunch.{project_id}")
 }
 
-/// Record an edit (true) or a local launch that ran (false) for the Auto local-launch rule. Also kept
-/// in the database, since the chat history does not show a stopped edit or an undo.
-pub(crate) fn note_project_edit(st: &crate::state::AppState, project_id: &str, edited: bool) -> anyhow::Result<()> {
-    let before = EDITED_SINCE_LOCAL_LAUNCH.lock().ok().and_then(|mut m| m.insert(project_id.to_string(), edited));
-    if before != Some(edited) {
-        if let Err(e) = crate::db::set_setting(st, &edited_key(project_id), &edited) {
-            // Not saved: the next change tries again.
-            if let Ok(mut m) = EDITED_SINCE_LOCAL_LAUNCH.lock() {
-                m.insert(project_id.to_string(), true);
-            }
-            eprintln!("[agent] could not record a change of the project's files: {e:#}");
-            return Err(e);
+/// Record a change of the project's files for the Auto local-launch rule. Also kept in the database, since
+/// the chat history does not show a stopped edit or an undo. Fails until the database has it.
+pub(crate) fn note_project_edit(st: &crate::state::AppState, project_id: &str) -> anyhow::Result<()> {
+    // Held while saving, so an edit and a launch at the same moment reach the database in this order too.
+    let mut m = EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(project_id.to_string()).or_default();
+    e.changes += 1;
+    if !(e.edited && e.saved) {
+        (e.edited, e.saved) = (true, false);
+        if let Err(err) = crate::db::set_setting(st, &edited_key(project_id), &true) {
+            eprintln!("[agent] could not record a change of the project's files: {err:#}");
+            return Err(err);
         }
+        e.saved = true;
     }
     Ok(())
+}
+
+/// How many changes of the project's files this session has seen.
+fn project_changes(project_id: &str) -> u64 {
+    EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()).get(project_id).map_or(0, |e| e.changes)
+}
+
+/// A local launch ran. `changes` is [`project_changes`] from before it was approved: a file changed since
+/// then was not part of what was approved, so the next launch still asks.
+fn note_local_launch(st: &crate::state::AppState, project_id: &str, changes: u64) {
+    let mut m = EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(project_id.to_string()).or_default();
+    if e.changes != changes || (!e.edited && e.saved) {
+        return;
+    }
+    match crate::db::set_setting(st, &edited_key(project_id), &false) {
+        Ok(()) => (e.edited, e.saved) = (false, true),
+        Err(err) => {
+            (e.edited, e.saved) = (true, false);
+            eprintln!("[agent] could not record a launch: {err:#}");
+        }
+    }
 }
 
 /// [`agent_edited_since_local_launch`], from the session's record when there is one. The history
 /// scan (every message of every chat in the project) runs at most once per project and session.
 async fn edited_since_local_launch(st: &SharedState, project: &Project, current: &[Part]) -> bool {
-    if let Some(v) = EDITED_SINCE_LOCAL_LAUNCH.lock().ok().and_then(|m| m.get(&project.id).copied()) {
+    if let Some(v) = EDITED_SINCE_LOCAL_LAUNCH.lock().ok().and_then(|m| m.get(&project.id).map(|e| e.edited)) {
         return v;
     }
     let (st2, p2, cur) = (st.clone(), project.clone(), current.to_vec());
@@ -1433,7 +1467,7 @@ async fn edited_since_local_launch(st: &SharedState, project: &Project, current:
     .await
     .unwrap_or(true);
     // An edit or launch noted while the scan ran is newer than the scan.
-    EDITED_SINCE_LOCAL_LAUNCH.lock().map(|mut m| *m.entry(project.id.clone()).or_insert(v)).unwrap_or(v)
+    EDITED_SINCE_LOCAL_LAUNCH.lock().map(|mut m| m.entry(project.id.clone()).or_insert(Edited { edited: v, ..Default::default() }).edited).unwrap_or(true)
 }
 
 /// Who is asking, for [`guarded`]: the chat a tool call belongs to and the mode it started in.
@@ -1499,6 +1533,7 @@ pub(crate) async fn guarded_with(
     ready: Option<Result<String, String>>,
 ) -> Option<String> {
     let (mode, ar_now) = g.mode();
+    let changes = project_changes(&g.project.id);
     let path_inside = matches!(name, "write_file" | "edit_file") && arg_str(args, "path").is_some_and(|p| tools.resolve(p).is_ok());
     let violation = (mode == Perm::Plan)
         .then(|| plan_violation(name, args))
@@ -1554,14 +1589,13 @@ pub(crate) async fn guarded_with(
         None => None,
     };
     // Before it is written, so an edit counts even when the turn is stopped during or right after it.
-    if changing.is_some() || name == "restore_code" {
-        if let Err(e) = note_project_edit(&g.st, &g.project.id, true) {
-            // Restoring replaces many files at once: never without the record that a launch must ask again.
-            if name == "restore_code" {
-                let text = format!("Error: the code was not restored, because the change could not be recorded ({e:#}). Try again.");
-                sink.tool_update(id, "error", Some(&text));
-                return Some(text);
-            }
+    // Never without that record: a launch must ask again.
+    let edits = changing.is_some() || name == "restore_code";
+    if edits {
+        if let Err(e) = note_project_edit(&g.st, &g.project.id) {
+            let text = format!("Nothing was changed, because the change could not be recorded ({e:#}). Try again.");
+            sink.tool_update(id, "error", Some(&text));
+            return Some(format!("Error: {text}"));
         }
     }
     let mut result = if let Some(r) = ready {
@@ -1581,6 +1615,10 @@ pub(crate) async fn guarded_with(
             }
         }
     };
+    // And after it: a launch from another chat meanwhile clears the first note.
+    if edits {
+        let _ = note_project_edit(&g.st, &g.project.id);
+    }
     if let (Some(path), Ok(said)) = (&changing, &mut result) {
         if let Some(old) = old {
             let (st, msg, path) = (g.st.clone(), sink.msg.id.clone(), path.clone());
@@ -1612,7 +1650,7 @@ pub(crate) async fn guarded_with(
     if status == "done" {
         match name {
             "launch_run" if effective_backend(args, &g.project) == "local" => {
-                let _ = note_project_edit(&g.st, &g.project.id, false);
+                note_local_launch(&g.st, &g.project.id, changes);
             }
             _ => {}
         }
@@ -4911,13 +4949,28 @@ mod tests {
         let id = format!("p-{}", uuid::Uuid::new_v4().simple());
         let st = crate::llm::tests::test_state();
         // After a restart only the database knows.
-        let restart = || EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap().remove(&id);
-        note_project_edit(&st, &id, true).unwrap();
+        let restart = || EDITED_SINCE_LOCAL_LAUNCH.lock().unwrap().remove(&id).map(|e| e.edited);
+        note_project_edit(&st, &id).unwrap();
         assert_eq!(restart(), Some(true));
         assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(true));
-        note_project_edit(&st, &id, false).unwrap();
+        note_local_launch(&st, &id, 0);
         assert_eq!(restart(), Some(false));
         assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(false));
+        // A file changed after the launch was approved: the next one asks.
+        let approved = project_changes(&id);
+        note_project_edit(&st, &id).unwrap();
+        note_local_launch(&st, &id, approved);
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(true));
+        note_local_launch(&st, &id, project_changes(&id));
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(false));
+        // An edit that could not be saved fails every time, until it is saved.
+        st.db.lock().unwrap().execute_batch("ALTER TABLE settings RENAME TO settings_away").unwrap();
+        assert!(note_project_edit(&st, &id).is_err());
+        assert!(note_project_edit(&st, &id).is_err());
+        st.db.lock().unwrap().execute_batch("ALTER TABLE settings_away RENAME TO settings").unwrap();
+        note_project_edit(&st, &id).unwrap();
+        assert_eq!(crate::db::get_setting::<bool>(&st, &edited_key(&id)), Some(true));
+        restart();
     }
 
     #[test]

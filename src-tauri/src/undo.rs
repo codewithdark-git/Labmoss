@@ -143,7 +143,7 @@ pub async fn undo_answer(app: AppHandle, state: State<'_, SharedState>, chat_id:
         let d = dir(&st.data_dir, &message_id).filter(|d| d.is_dir()).ok_or("There is nothing left to undo for this answer.")?;
         // Before the first file changes: a local run after this has other code than the user last saw run.
         let chat = db::get_chat(&st, &chat_id).map_err(|e| format!("{e:#}"))?;
-        crate::agents::builtin::note_project_edit(&st, &chat.project_id, true).map_err(|e| format!("{e:#}"))?;
+        crate::agents::builtin::note_project_edit(&st, &chat.project_id).map_err(|e| format!("{e:#}"))?;
         let files = restore(&d).map_err(|e| format!("Could not undo everything: {e}"))?;
         // In the answer itself, so the user sees it and the agent knows it from now on.
         let say = |changed: bool| files.iter().filter(|f| f.changed_since == changed).map(|f| format!("`{}`", name(&f.path))).collect::<Vec<_>>().join(", ");

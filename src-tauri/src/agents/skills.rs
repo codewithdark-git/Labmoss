@@ -122,7 +122,8 @@ fn made_for(a: &AgentDef) -> Option<String> {
 
 /// Whether choices saved for an agent's name are for this very agent.
 fn role_fits(r: &RoleConfig, a: &AgentDef) -> bool {
-    a.builtin || (r.made_for.is_some() && r.made_for == made_for(a))
+    // A built-in agent can be new under a name that was the user's: those choices are not for it.
+    if a.builtin { r.made_for.is_none() } else { r.made_for.is_some() && r.made_for == made_for(a) }
 }
 
 /// Choices from before 0.6 do not name their agent file: tie them to the one that is there now, once.
@@ -135,6 +136,13 @@ fn bind_roles(st: &AppState) {
     let mut roles: BTreeMap<String, RoleConfig> = db::get_setting(st, ROLES).unwrap_or_default();
     let agents = agent_defs(st);
     roles.retain(|name, r| match agents.iter().find(|a| &a.name == name) {
+        // A file under a built-in agent's name is the user's agent from before that one existed (it gets a
+        // free name next): the choices were made for the file.
+        Some(a) if a.builtin && agents_dir(st).join(format!("{name}.md")).is_file() => {
+            r.made_for = std::fs::read_to_string(agents_dir(st).join(format!("{name}.md"))).ok().map(|t| fingerprint(&t));
+            r.tools = None;
+            r.made_for.is_some()
+        }
         Some(a) => {
             r.made_for = made_for(a);
             if !a.builtin && r.tools.as_ref().is_some_and(|t| t.iter().any(|t| !a.tools.contains(t))) {
@@ -294,7 +302,16 @@ pub fn unique_names(st: &AppState) {
         }
         let free = free_name(&name, "agent", &|n| skills.contains(n) || builtin.contains(n) || agents_dir(st).join(format!("{n}.md")).exists());
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
-        if std::fs::write(agents_dir(st).join(format!("{free}.md")), set_front_name(&text, &free)).is_ok() && std::fs::remove_file(&p).is_ok() {
+        let renamed = set_front_name(&text, &free);
+        if std::fs::write(agents_dir(st).join(format!("{free}.md")), &renamed).is_ok() && std::fs::remove_file(&p).is_ok() {
+            // Its choices go with it.
+            let mut roles: BTreeMap<String, RoleConfig> = db::get_setting(st, ROLES).unwrap_or_default();
+            if roles.get(&name).is_some_and(|r| r.made_for == Some(fingerprint(&text))) {
+                if let Some(r) = roles.remove(&name) {
+                    roles.insert(free.clone(), RoleConfig { made_for: Some(fingerprint(&renamed)), ..r });
+                    let _ = db::set_setting(st, ROLES, &roles);
+                }
+            }
             notes.push(format!("The agent \"{name}\" is now \"{free}\"."));
         }
     }
@@ -883,11 +900,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_built_in_agent_does_not_take_over_choices() {
+        // Bound by an earlier 0.6, and still from before 0.6.
+        for bound in [true, false] {
+            let st = crate::llm::tests::test_state();
+            std::fs::create_dir_all(agents_dir(&st)).unwrap();
+            let text = "---\nname: critic\ndescription: mine\ntools: read_file\n---\n\nMine.\n";
+            std::fs::write(agents_dir(&st).join("critic.md"), text).unwrap();
+            let r = RoleConfig { made_for: bound.then(|| fingerprint(text)), runs_on: Some("pi".into()), tools: Some(vec!["run_shell".into()]), ..Default::default() };
+            db::set_setting(&st, ROLES, &BTreeMap::from([("critic".to_string(), r)])).unwrap();
+            db::set_setting(&st, "agents.rolesBound", &bound).unwrap();
+            unique_names(&st);
+            let defs = agent_defs(&st);
+            let critic = defs.iter().find(|a| a.name == "critic").unwrap();
+            assert!(critic.builtin && critic.runs_on.is_none() && critic.access() == Access::Read);
+            let mine = defs.iter().find(|a| !a.builtin).unwrap();
+            assert_eq!(mine.runs_on.as_deref(), Some("pi"));
+            assert_eq!(mine.access() == Access::Run, bound, "tools nobody can tell were meant for it are dropped");
+        }
+    }
+
+    #[test]
     fn choices_stay_with_the_agent_they_were_made_for() {
         let p = std::env::temp_dir().join(format!("lf-role-{}.md", uuid::Uuid::new_v4().simple()));
         std::fs::write(&p, "one\n").unwrap();
         let mut a = builtin_agents().remove(0);
         assert!(role_fits(&RoleConfig::default(), &a));
+        assert!(!role_fits(&RoleConfig { made_for: Some("x".into()), ..Default::default() }, &a));
         (a.builtin, a.path) = (false, p.display().to_string());
         let r = RoleConfig { made_for: Some(fingerprint("one\r\n")), ..Default::default() };
         assert!(role_fits(&r, &a));
