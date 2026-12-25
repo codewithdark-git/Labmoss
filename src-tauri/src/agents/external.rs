@@ -1107,6 +1107,17 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     }
 
     let perm = norm_perm(&ctx.chat.permission_mode).unwrap_or_else(|| norm_perm(&cfg.permission_mode).unwrap_or("ask"));
+    // Labmoss does not see this agent's single steps, so with administrator rights it asks once per turn.
+    // Only full access goes without asking.
+    if perm != "full" && crate::elevate::is_admin() {
+        let id = crate::db::new_id("admin");
+        ctx.sink.tool_start(&id, "start_as_admin", &serde_json::json!({ "agent": def.name }).to_string());
+        let answer = ctx.sink.ask(&id, &ctx.cancel, ctx.chat.autoresearch).await;
+        if answer != crate::chats::Answer::Yes {
+            return Ok(TurnOutcome { native_session_id: non_empty(ctx.chat.native_session_id.clone()) });
+        }
+        ctx.sink.tool_update(&id, "done", Some("Allowed for this turn."));
+    }
     let mut model = non_empty(ctx.chat.model.clone()).or_else(|| cfg.model.clone());
     let extra = match cfg.extra_args.as_deref().map(split_args).transpose() {
         Ok(v) => v.unwrap_or_default(),

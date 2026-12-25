@@ -87,7 +87,7 @@ async fn git_with(dir: &Path, args: &[&str], config: &[(String, String)], secs: 
     let mut c = crate::proc::command(program);
     // No file watcher the repository's configuration names is started just to look at it, and no lock
     // is taken that could get in the way of a git command the user runs.
-    c.args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "--no-optional-locks"])
+    c.args(["-c", "safe.bareRepository=explicit", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false", "--no-optional-locks"])
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")

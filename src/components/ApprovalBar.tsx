@@ -129,6 +129,22 @@ export function describeTool(part: ToolPart, project: Project | null): Described
       meta: <span className="text-warn">Runs on an installed agent, which can edit files and run commands without asking again</span>,
     };
   }
+  if (name === "start_as_admin") {
+    const who = str(o, "agent") || "the agent";
+    return {
+      icon: SquareTerminal, risky: true, plain: `Let ${who} work with administrator rights for this turn`,
+      title: `Let ${who} work with administrator rights?`,
+      meta: <span className="text-warn">Labmoss runs as administrator, so its commands do too. This allows one turn.</span>,
+    };
+  }
+  if (name === "remember" || name === "forget") {
+    const gone = name === "forget";
+    return {
+      icon: FilePen, risky: true, plain: gone ? "Forget something you wrote in the project's memory" : "Change something you wrote in the project's memory",
+      title: gone ? "Forget something you wrote in the project's memory?" : "Change something you wrote in the project's memory?",
+      detail: gone ? str(o, "id") : str(o, "text"),
+    };
+  }
   if (/shell|bash|exec|command|powershell/.test(name)) {
     const cmd = str(o, "command", "cmd") || (typeof v === "string" ? v : "");
     return {

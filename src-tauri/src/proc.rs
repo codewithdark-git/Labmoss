@@ -95,10 +95,25 @@ fn unwrap_npm_shim(shim: &Path) -> Option<Launch> {
     Some(Launch { program: node, prefix_args: vec![target.to_string_lossy().into_owned()] })
 }
 
+/// Git settings for every program Labmoss starts, added to those the user's own environment has. A folder
+/// that only looks like a repository is not taken for one, and git starts no file watcher that a project's
+/// configuration names.
+fn git_env() -> Vec<(String, String)> {
+    let n: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let set = [("safe.bareRepository", "explicit"), ("core.fsmonitor", "false")];
+    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), (n + set.len()).to_string())];
+    for (i, (k, v)) in set.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{}", n + i), k.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{}", n + i), v.to_string()));
+    }
+    env
+}
+
 /// A tokio Command with no console window and piped stdio defaults left to caller.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     #[allow(unused_mut)]
     let mut c = tokio::process::Command::new(program);
+    c.envs(git_env());
     #[cfg(windows)]
     c.creation_flags(CREATE_NO_WINDOW);
     c
@@ -114,6 +129,7 @@ pub fn command_for(l: &Launch) -> tokio::process::Command {
 pub fn std_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     #[allow(unused_mut)]
     let mut c = std::process::Command::new(program);
+    c.envs(git_env());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -225,6 +241,18 @@ mod job {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+    #[test]
+    fn git_does_not_take_a_plain_folder_for_a_repository() {
+        let Some(git) = crate::proc::which("git") else { return };
+        let d = std::env::temp_dir().join(crate::db::new_id("lfbare"));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(crate::proc::std_command(&git).args(["init", "-q", "--bare"]).arg(&d).status().unwrap().success());
+        let ok = |mut c: std::process::Command| c.args(["rev-parse", "--git-dir"]).current_dir(&d).output().unwrap().status.success();
+        assert!(ok(std::process::Command::new(&git)), "git alone takes it for one");
+        assert!(!ok(crate::proc::std_command(&git)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
         /// Closing the job ends the child and the process the child started.
         #[test]

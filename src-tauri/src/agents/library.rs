@@ -103,6 +103,11 @@ fn urlencoding(path: &str) -> String {
     url::form_urlencoded::parse(format!("p={}", path.replace('+', "%2B")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
+/// What a file is, for the preview and the installation alike.
+fn kind_of(main: &str) -> &'static str {
+    if main.rsplit('/').next() == Some("SKILL.md") { "skill" } else { "agent" }
+}
+
 /// Skills (a folder with SKILL.md) and agents (agents/*.md) among `paths`, below `base`.
 fn discover(paths: &[String], base: &str) -> Vec<Item> {
     let inside: Vec<&String> = paths
@@ -115,8 +120,8 @@ fn discover(paths: &[String], base: &str) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     for p in &inside {
-        let (dir, file) = split(p);
-        if file == "SKILL.md" {
+        let dir = split(p).0;
+        if kind_of(p) == "skill" {
             let files = inside.iter().filter(|f| dir.is_empty() || f.starts_with(&format!("{dir}/"))).map(|f| f.to_string()).collect();
             items.push(Item { kind: "skill", main: p.to_string(), label: if dir.is_empty() { "skill".into() } else { last(&dir) }, files });
             dirs.push(format!("{dir}/"));
@@ -269,7 +274,7 @@ pub async fn preview_library_item(state: State<'_, SharedState>, source: Source,
     let st = state.inner().clone();
     let f = async {
         check_source(&source)?;
-        let kind = if main.ends_with("SKILL.md") { "skill" } else { "agent" };
+        let kind = kind_of(&main);
         let o = open(kind, &label, &read(&st, &source, &main).await?)?;
         let installed = if kind == "skill" { skills::global_dir(&st).join(&o.name).is_dir() } else { skills::agents_dir(&st).join(format!("{}.md", o.name)).is_file() };
         Ok::<_, anyhow::Error>(Preview { kind, name: o.name, description: o.description, tools: o.tools, text: o.body, files: Vec::new(), installed })
@@ -397,6 +402,10 @@ mod tests {
 
     #[tokio::test]
     async fn installs_what_was_shown() {
+        // A name that only ends like a skill's is shown as the agent it would be installed as.
+        let odd = "agents/xSKILL.md".to_string();
+        assert_eq!((kind_of(&odd), discover(&[odd.clone()], "")[0].kind), ("agent", "agent"));
+        assert_eq!((kind_of("SKILL.md"), kind_of("a/SKILL.md")), ("skill", "skill"));
         let st = crate::llm::tests::test_state();
         let shelf = browse(&st, "").await.unwrap();
         let skill = shelf.items.iter().find(|i| i.label == "debug-training").unwrap();

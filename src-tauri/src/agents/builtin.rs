@@ -1551,7 +1551,8 @@ impl Gate {
         use crate::agents::skills::Access;
         let (mode, _) = self.mode();
         match def.access() {
-            Access::Read => Ok(false),
+            // Its own read-only mode still starts programs, such as git.
+            Access::Read => Ok(crate::elevate::is_admin() && mode != Perm::Yolo),
             _ if mode == Perm::Plan => Err(format!("Plan mode is read-only, and the {} agent can change things. Put this step in the plan.", def.name)),
             Access::Run if remote_env(&self.project).is_some() => {
                 Err(format!("Not allowed: this project runs remotely, and the {} agent would run commands on this PC. Use launch_run.", def.name))
@@ -1612,6 +1613,11 @@ pub(crate) async fn guarded_with(
         ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
     }
     ask |= asks_as_admin(crate::elevate::is_admin(), mode, name, || effective_backend(args, &g.project) == "local");
+    // What the user wrote into the project's memory is theirs to change.
+    if matches!(name, "remember" | "forget") && mode != Perm::Yolo {
+        let id = arg_str(args, if name == "forget" { "id" } else { "replaces" }).unwrap_or("").trim();
+        ask |= !id.is_empty() && crate::memory::is_users(&g.st, &g.project.id, id);
+    }
     // Loading a checkpoint can run code, so one that no run saved to its own folder is confirmed.
     let mut foreign: Option<PathBuf> = None;
     if name == "launch_run" {
@@ -1947,7 +1953,11 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         resume_from: arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         resume_ok: None,
     };
+    // Said outright, so the launch cannot pick another default than the one that was approved.
     let backend = effective_backend(args, project);
+    if !backend.is_empty() {
+        input.backend = Some(backend.clone());
+    }
     if backend == "kaggle" {
         input.gpu = Some(compute::effective_gpu(&input, project, &backend));
     }
@@ -2032,9 +2042,10 @@ fn is_plain_script_run(command: &str) -> bool {
 }
 
 /// Restarting as administrator is a choice for YOLO. It must not make the other modes stronger than what the
-/// user agreed to there, so while Labmoss has those rights everything that runs code on this PC asks.
+/// user agreed to there, so while Labmoss has those rights everything that runs a program on this PC asks. Plan
+/// mode too: even `git status` can start a program the folder's own git configuration names.
 fn asks_as_admin(admin: bool, mode: Perm, tool: &str, local: impl Fn() -> bool) -> bool {
-    admin && !matches!(mode, Perm::Yolo | Perm::Plan) && (matches!(tool, "run_shell" | "setup_python_env") || (tool == "launch_run" && local()))
+    admin && mode != Perm::Yolo && (matches!(tool, "run_shell" | "setup_python_env") || (tool == "launch_run" && local()))
 }
 
 /// Whether a tool call must wait for the user's approval.
@@ -2170,6 +2181,16 @@ fn not_git(path: &Path) -> Result<(), String> {
     });
     if hit {
         return Err("Files inside .git cannot be edited. Use git commands with run_shell instead.".into());
+    }
+    // Git also takes a plain folder with HEAD, objects and refs for a repository and obeys its config.
+    let same = |a: &str, b: &str| a.split(':').next().unwrap_or("").trim_end_matches(['.', ' ']).eq_ignore_ascii_case(b);
+    for dir in path.ancestors().skip(1) {
+        let Some(first) = path.strip_prefix(dir).ok().and_then(|r| r.components().next()) else { continue };
+        let first = first.as_os_str().to_string_lossy();
+        let part = ["HEAD", "objects", "refs", "config", "hooks"].iter().any(|n| same(&first, n));
+        if part && ["HEAD", "objects", "refs"].iter().all(|n| same(&first, n) || dir.join(n).exists()) {
+            return Err("This would make or change a git repository's own files. Use git commands with run_shell instead.".into());
+        }
     }
     Ok(())
 }
@@ -5012,8 +5033,31 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_cannot_be_made_into_a_git_repository() {
+        let d = std::env::temp_dir().join(db::new_id("lfbare"));
+        std::fs::create_dir_all(d.join("objects")).unwrap();
+        assert!(not_git(&d.join("HEAD")).is_ok(), "refs is missing, so git does not take it for one");
+        assert!(not_git(&d.join("config")).is_ok());
+        std::fs::create_dir_all(d.join("refs")).unwrap();
+        assert!(not_git(&d.join("HEAD")).is_err() && not_git(&d.join("head.")).is_err());
+        assert!(not_git(&d.join("config")).is_ok(), "no HEAD yet");
+        std::fs::write(d.join("HEAD"), "ref: refs/heads/main").unwrap();
+        assert!(not_git(&d.join("config")).is_err() && not_git(&d.join("hooks/pre-commit")).is_err());
+        assert!(not_git(&d.join("train.py")).is_ok() && not_git(&d.join("src/config")).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_launch_names_the_backend_that_was_approved() {
+        for b in ["local", "kaggle"] {
+            assert_eq!(launch_input(&json!({}), &proj(b, false), None).backend.as_deref(), Some(b));
+        }
+        assert_eq!(launch_input(&json!({"backend": " Kaggle "}), &proj("local", false), None).backend.as_deref(), Some("kaggle"));
+    }
+
+    #[test]
     fn administrator_rights_do_not_widen_the_other_modes() {
-        for mode in [Perm::Ask, Perm::Auto, Perm::AutoResearch] {
+        for mode in [Perm::Ask, Perm::Auto, Perm::AutoResearch, Perm::Plan] {
             assert!(asks_as_admin(true, mode, "launch_run", || true) && asks_as_admin(true, mode, "run_shell", || false));
             assert!(!asks_as_admin(true, mode, "launch_run", || false), "a Kaggle run has no rights on this PC");
             assert!(!asks_as_admin(true, mode, "read_file", || true) && !asks_as_admin(false, mode, "launch_run", || true));
