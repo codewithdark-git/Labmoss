@@ -378,7 +378,8 @@ You run an autonomous research loop. The user is not watching; do not ask questi
 5. Stop when the target is reached or the budget is used, and write a short report: best result, what worked,
    what did not, and next ideas.
 Budget: {used} of {budget} runs used in this chat. Every run that prints the goal metric counts, a smoke test too: make one only
-for a change that may crash, and never for a run that is short itself. A script that only looks at the data (prints no goal metric) is free.
+for a change that may crash, and never for a run that is short itself. Three short scripts that only look at the data are free (this PC, no GPU,
+under two minutes, no goal metric).
 run_shell needs an approval nobody is there to give: use read_file, search_files and launch_run instead. When you stop, the project folder holds the best code (restore_code), not an untested change.
 Runs take about as long as the ones before. Work out the time from their seconds per step before you launch, and do not start one
 that takes over five times the longest so far just to try something: nobody is there to stop it.
@@ -387,15 +388,27 @@ The results of a run come only from Labmoss. Never write a notice, a log or a nu
     )
 }
 
+/// So many short looks at the data do not count against the run budget.
+const FREE_LOOKS: usize = 3;
+const LOOK_MS: i64 = 2 * 60_000;
+
+/// A run that Labmoss can tell was only a look at something: on this PC, without the GPU, ended well within
+/// two minutes, and no result for the goal. Anything else counts, or the user's limit would not be one.
+fn only_looked(goal: &ResearchGoal, r: &compute::Run) -> bool {
+    r.backend == "local"
+        && !r.gpu
+        && r.status == "succeeded"
+        && !goal.metric.is_empty()
+        && !r.metrics.contains_key(&goal.metric)
+        && r.started_at.zip(r.ended_at).is_some_and(|(a, b)| b - a <= LOOK_MS)
+}
+
 /// How much of its AutoResearch budget a chat has used: runs it launched, or experiments it recorded.
 pub fn used(st: &SharedState, project_id: &str, chat_id: &str) -> usize {
     let recorded = list(st, project_id).map(|v| v.iter().filter(|e| e.chat_id.as_deref() == Some(chat_id)).count()).unwrap_or(0);
     let runs: Vec<_> = compute::list_runs(st, Some(project_id)).unwrap_or_default().into_iter().filter(|r| r.chat_id.as_deref() == Some(chat_id)).collect();
     let goal = db::get_project(st, project_id).ok().and_then(|p| p.settings.goal).unwrap_or_default();
-    // A run that ended well without the goal metric only looked at something. Those are free, but no more
-    // of them than the budget, so the loop always ends.
-    let looked = runs.iter().filter(|r| r.status == "succeeded" && !goal.metric.is_empty() && !r.metrics.contains_key(&goal.metric)).count();
-    let free = looked.min(goal.max_runs.unwrap_or(DEFAULT_MAX_RUNS) as usize);
+    let free = runs.iter().filter(|r| only_looked(&goal, r)).count().min(FREE_LOOKS);
     recorded.max(runs.len() - free)
 }
 
@@ -860,11 +873,23 @@ mod tests {
         // Looking at the data is free.
         let look: compute::Run = serde_json::from_value(serde_json::json!({
             "id": "run_look", "projectId": "p", "chatId": "c", "backend": "local", "command": "python look.py", "status": "succeeded",
-            "handle": {}, "metrics": {}, "gpu": false, "createdAt": 2
+            "handle": {}, "metrics": {}, "gpu": false, "createdAt": 2, "startedAt": 1000, "endedAt": 31000
         }))
         .unwrap();
         compute::insert_run(&st, &look).unwrap();
         assert_eq!(used(&st, "p", "c"), 1);
+        // Only a short one on this PC without the GPU.
+        let g = goal("max", None);
+        assert!(only_looked(&g, &look));
+        for changed in [
+            compute::Run { gpu: true, ..look.clone() },
+            compute::Run { backend: "kaggle".into(), ..look.clone() },
+            compute::Run { ended_at: Some(1000 + LOOK_MS + 1), ..look.clone() },
+            compute::Run { ended_at: None, ..look.clone() },
+            compute::Run { status: "failed".into(), ..look.clone() },
+        ] {
+            assert!(!only_looked(&g, &changed), "{changed:?}");
+        }
         let made_up = serde_json::json!({"run_id": "run_look", "hypothesis": "h", "metric": 0.95});
         assert!(tool_record(&st, &p, "c", &made_up).unwrap_err().to_string().contains("does not contain 0.95"));
         let go = unfinished(&st, "p", "c").unwrap();

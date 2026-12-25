@@ -870,7 +870,9 @@ for epoch in range(1, a.epochs + 1):
     check("autoresearch", "an unreachable target stops at the budget with a report", async () => {
       const r = await loop("budget", { target: 0.999, maxRuns: 7 }, 55);
       common("autoresearch", r);
-      const counted = r.runs.filter((x) => x.status !== "succeeded" || x.metrics.val_acc != null);
+      // Up to three short looks at the data are free.
+      const looks = r.runs.filter((x) => x.status === "succeeded" && x.metrics.val_acc == null && !x.gpu && x.endedAt - x.startedAt <= 120_000).slice(0, 3);
+      const counted = r.runs.filter((x) => !looks.includes(x));
       assert(counted.length === 7, `${counted.length} counted runs with a budget of 7`);
       assert(r.exps.length >= 5, `only ${r.exps.length} experiments were recorded`);
       return `${r.runs.length} runs, best ${Math.max(...r.exps.map((e) => e.metric ?? 0))}`;

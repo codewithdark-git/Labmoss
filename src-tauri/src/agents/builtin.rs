@@ -37,7 +37,7 @@ const MAX_REMINDERS: usize = 1;
 /// The result of a step that needed an approval nobody was there to give.
 const NOBODY: &str = "Not run: this step needs the user's approval and nobody answered. Go on without it, and do not ask for it again in this turn. \
     Look at files with read_file and search_files. To compute something from the data, write a small .py file and start it with launch_run: \
-    a run that does not print the goal metric does not use up the budget.";
+    a few short runs on this PC that only look at the data do not use up the budget.";
 /// How often one turn of an AutoResearch loop is told that the loop is not finished.
 const MAX_PUSHES: usize = 2;
 /// How often one turn may write a run notice itself before the turn just ends there.
@@ -1611,6 +1611,7 @@ pub(crate) async fn guarded_with(
     if !ask && mode == Perm::Auto && name == "launch_run" && effective_backend(args, &g.project) == "local" {
         ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
     }
+    ask |= asks_as_admin(crate::elevate::is_admin(), mode, name, || effective_backend(args, &g.project) == "local");
     // Loading a checkpoint can run code, so one that no run saved to its own folder is confirmed.
     let mut foreign: Option<PathBuf> = None;
     if name == "launch_run" {
@@ -2028,6 +2029,12 @@ fn is_plain_script_run(command: &str) -> bool {
         && script.split('/').all(|p| !p.is_empty() && p != "..");
     script_ok
         && toks.all(|t| t.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_=.,/".contains(ch)) && !t.split('/').any(|p| p == ".."))
+}
+
+/// Restarting as administrator is a choice for YOLO. It must not make the other modes stronger than what the
+/// user agreed to there, so while Labmoss has those rights everything that runs code on this PC asks.
+fn asks_as_admin(admin: bool, mode: Perm, tool: &str, local: impl Fn() -> bool) -> bool {
+    admin && !matches!(mode, Perm::Yolo | Perm::Plan) && (matches!(tool, "run_shell" | "setup_python_env") || (tool == "launch_run" && local()))
 }
 
 /// Whether a tool call must wait for the user's approval.
@@ -5002,6 +5009,16 @@ mod tests {
         assert!(lean.len() < schemas_for(&p, false).len());
         assert!(!lean_tools("low", true) && !lean_tools("medium", false));
         assert!(schemas_for_turn(&p, true, true).iter().any(|t| t["function"]["name"] == "propose_plan"));
+    }
+
+    #[test]
+    fn administrator_rights_do_not_widen_the_other_modes() {
+        for mode in [Perm::Ask, Perm::Auto, Perm::AutoResearch] {
+            assert!(asks_as_admin(true, mode, "launch_run", || true) && asks_as_admin(true, mode, "run_shell", || false));
+            assert!(!asks_as_admin(true, mode, "launch_run", || false), "a Kaggle run has no rights on this PC");
+            assert!(!asks_as_admin(true, mode, "read_file", || true) && !asks_as_admin(false, mode, "launch_run", || true));
+        }
+        assert!(!asks_as_admin(true, Perm::Yolo, "run_shell", || true));
     }
 
     #[test]

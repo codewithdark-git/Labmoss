@@ -211,20 +211,20 @@ function ExternalMode({ value }: { value: string }) {
   );
 }
 
-/** In YOLO: whether commands have administrator rights, and the way to give them. */
-function AdminRow() {
+/** Whether commands have administrator rights (shown in every mode), and in YOLO the way to give them. */
+function AdminRow({ yolo }: { yolo: boolean }) {
   const [admin, setAdmin] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { api.isAdmin().then(setAdmin).catch(() => setAdmin(null)); }, []);
-  if (admin === null) return null;
+  if (admin === null || (!admin && !yolo)) return null;
   const restart = async () => {
     setBusy(true); setError(null);
     try { await api.restartAsAdmin(); } catch (e) { setError(errText(e)); } finally { setBusy(false); }
   };
   return (
     <div className="mt-1 border-t border-border px-2 pb-1 pt-2 text-xs leading-snug text-fg-muted">
-      {admin ? "Labmoss runs as administrator, and so does every command of the agent." : (
+      {admin ? `Labmoss runs as administrator, and so does every command of the agent. ${yolo ? "In YOLO none of them asks first." : "Outside YOLO each one on this PC asks first."}` : (
         <>
           <p>If Windows blocks a command (“Access is denied”), Labmoss can restart with administrator rights. Every command of the agent then has them too, until you close Labmoss.</p>
           <Button size="sm" variant="ghost" className="mt-1.5" loading={busy} onClick={() => void restart()}>Restart as administrator</Button>
@@ -313,7 +313,7 @@ export default function PermissionPicker({
               />
             );
           })}
-          {mode === "yolo" && <AdminRow />}
+          <AdminRow yolo={mode === "yolo"} />
         </>
       )}
     </Popover>
