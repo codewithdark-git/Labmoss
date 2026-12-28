@@ -1,5 +1,6 @@
 "use client"
 
+import { webUrl } from "@/lib/safeUrl"
 import type * as React from "react"
 import { getSourceDomain, SourceTile } from "@/components/ui/chatcn/sources"
 import { ToolCall } from "@/components/ui/chatcn/tool-call"
@@ -60,9 +61,10 @@ function ToolWebFetch({
     done && url ? (
       <div className="flex min-w-0 flex-col gap-1.5">
         <a
-          href={url}
+          // Labmoss: the URL is the agent's input; only a web address becomes a link.
+          href={webUrl(url)}
           target="_blank"
-          rel="noreferrer"
+          rel="noopener noreferrer"
           className="chatcn-focus rounded-chatcn-xs group/fetch flex min-w-0 items-center gap-2"
         >
           <SourceTile source={{ url }} className="size-4" />

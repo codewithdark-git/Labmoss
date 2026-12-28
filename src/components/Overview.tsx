@@ -1,5 +1,6 @@
 // The sections of the Overview panel that are about the open project: where it lives, how its goal is
 // going, what the model has in view, what changed on disk, and the runs that ended.
+import { webUrl } from "../lib/safeUrl";
 import { useState } from "react";
 import {
   Brain, CircleCheck, FileDiff, FolderOpen, GitBranch, HardDrive, Layers, Cloud, NotebookPen, Package, TrendingUp,
@@ -14,7 +15,8 @@ import { ContextBar, formatTokens, useContextUse } from "./ContextPanel";
 import { Counts, Row, Section } from "./PanelRow";
 import { Button, ErrorNote, Notice, Textarea } from "./ui";
 
-const openWeb = (url: string) => void openUrl(url).catch(() => { /* no browser */ });
+// The remote URL comes from the repository's own config: only a web address is opened.
+const openWeb = (url: string) => { const u = webUrl(url); if (u) void openUrl(u).catch(() => { /* no browser */ }); };
 
 function Environment({ project, git }: { project: Project; git: GitInfo | null }) {
   const openPage = useApp((s) => s.openPage);

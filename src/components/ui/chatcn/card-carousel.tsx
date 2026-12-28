@@ -1,4 +1,5 @@
 import * as React from "react"
+import { webUrl } from "@/lib/safeUrl"
 import { Button } from "@/components/ui/chatcn/button"
 import { ChevronLeftIcon, ChevronRightIcon, ImageOffIcon, StarIcon } from "@/lib/chatcn-icons"
 import { cn } from "@/lib/utils"
@@ -161,10 +162,10 @@ function CarouselCard({
     "chatcn-focus rounded-chatcn-lg bg-chatcn-card shadow-chatcn-sm flex h-full flex-col overflow-hidden text-start",
     "ease-chatcn-standard hover:shadow-chatcn-sm-hover transition-shadow duration-150",
   )
-  if (item.href) {
+  if (webUrl(item.href)) {
     return (
       <a
-        href={item.href}
+        href={webUrl(item.href)}
         target="_blank"
         rel="noreferrer noopener"
         onClick={onSelect}
