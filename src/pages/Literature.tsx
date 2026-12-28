@@ -1,39 +1,20 @@
 // Literature: paper search (arXiv and OpenAlex) everywhere; inside a project also its saved papers, with
-// the open PDF in the project's literature/ folder when there is one.
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { Bookmark, BookmarkCheck, Check, Copy, Download, ExternalLink, FileText, MessageSquare, Search, Trash2, X } from "lucide-react";
+// the open PDF in the project's literature/ folder when there is one. Search results are chatcn
+// SearchResults rows (site, title link, date and the abstract with the query words set heavier), each
+// with the paper's own actions under it.
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Bookmark, BookmarkCheck, Check, ChevronRight, Copy, Download, ExternalLink, FileText, MessageSquare, Search, Trash2, X } from "lucide-react";
+import { SearchResults, type SearchResult } from "@/components/ui/chatcn/search-results";
+import { safeOpen } from "../components/chat/SafeMarkdown";
 import { api, errText, type Paper, type SavedPaper } from "../lib/api";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
 import {
-  Button, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, PageHeader, Skeleton, Tooltip, UnderlineTabs, cn, shortAgo, underlineTabPanelProps, FOCUS_RING, REVEAL,
+  Button, Collapse, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, PageHeader, Skeleton, Tooltip, UnderlineTabs, cn, underlineTabPanelProps, useDisclosure, FOCUS_RING, REVEAL,
 } from "../components/ui";
 
 const RECENT_KEY = "lf.literature.recent";
 
-/** Abstract preview: two lines of 13px text on a 20px line height. */
-const CLAMP_PX = 40;
-
-function fmtDate(s: string) {
-  const d = new Date(s);
-  if (Number.isNaN(d.getTime())) return s;
-  return d.toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
-}
-
-/** Relative age for recent papers (shortAgo: "5h", "3d", "2w"), else the publication date. */
-function dateLabel(s: string) {
-  const t = new Date(s).getTime();
-  if (Number.isNaN(t)) return s;
-  const days = (Date.now() - t) / 86_400_000;
-  if (days >= 0 && days < 60) return shortAgo(t);
-  return fmtDate(s);
-}
-
-function fullDate(s: string) {
-  const d = new Date(s);
-  return Number.isNaN(d.getTime()) ? s : `Published ${d.toLocaleDateString([], { year: "numeric", month: "long", day: "numeric" })}`;
-}
 
 /** Display names for stored source values. */
 const SOURCE: Record<string, string> = {
@@ -51,9 +32,8 @@ function authorsLine(a: string[]) {
   return `${a.slice(0, 3).join(", ")} +${a.length - 3} more`;
 }
 
-function open(url?: string | null) {
-  if (url && /^https?:\/\//i.test(url)) openUrl(url).catch(() => { /* ignore */ });
-}
+/** Opens http(s) links in the system browser, never in the app window. */
+const open = (url?: string | null) => safeOpen(url ?? undefined);
 
 function readRecent(): string[] {
   try {
@@ -83,70 +63,33 @@ const IN_ROW_HOVER = "hover:bg-surface-3";
 const TITLE = "text-left text-[14px] font-medium leading-snug text-fg";
 const TITLE_LINK = `rounded-md decoration-fg-subtle underline-offset-2 transition-colors duration-150 hover:underline ${FOCUS_RING}`;
 
-/**
- * Two-line abstract that expands in place. The height animates between the clamp and the full text;
- * the ellipsis clamp is only applied once the collapse has finished so the text never jumps.
- */
-function Abstract({ text, expanded, onOverflow }: { text: string; expanded: boolean; onOverflow: (v: boolean) => void }) {
-  const ref = useRef<HTMLParagraphElement>(null);
-  const [clamped, setClamped] = useState(!expanded);
-  const first = useRef(true);
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    if (first.current) {
-      first.current = false;
-      el.style.maxHeight = expanded ? "none" : `${CLAMP_PX}px`;
-      return;
-    }
-    if (expanded) {
-      setClamped(false);
-      // Unclamp first, then grow to the measured full height.
-      requestAnimationFrame(() => {
-        el.style.maxHeight = `${el.scrollHeight}px`;
-      });
-      const t = window.setTimeout(() => { el.style.maxHeight = "none"; }, 240);
-      return () => window.clearTimeout(t);
-    }
-    el.style.maxHeight = `${el.scrollHeight}px`;
-    void el.offsetHeight; // commit the start height so the collapse transitions
-    el.style.maxHeight = `${CLAMP_PX}px`;
-    const t = window.setTimeout(() => setClamped(true), 240);
-    return () => window.clearTimeout(t);
-  }, [expanded]);
-
-  // Only offer "More" when the abstract really is longer than two lines.
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const check = () => { if (!expanded) onOverflow(el.scrollHeight > CLAMP_PX + 2); };
-    check();
-    const ro = new ResizeObserver(check);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [expanded, onOverflow, text]);
-
-  return (
-    <p
-      ref={ref}
-      className={cn(
-        "mt-1.5 overflow-hidden text-[13px] leading-5 text-fg-muted transition-[max-height] duration-200 ease-[var(--ease-out)]",
-        clamped && !expanded && "line-clamp-2",
-      )}
-    >
-      {text}
-    </p>
-  );
+/** A search result as chatcn's SearchResults expects it: the source and venue as the site, the abstract as the snippet. */
+function toResult(p: Paper): SearchResult {
+  const source = SOURCE[p.source?.toLowerCase()] ?? p.source;
+  return {
+    id: p.id,
+    url: p.url,
+    title: p.title.replace(/\s+/g, " ").trim(),
+    snippet: p.summary.replace(/\s+/g, " ").trim() || undefined,
+    site: [source, p.venue].filter(Boolean).join(" · ") || undefined,
+    date: p.published || undefined,
+  };
 }
 
-function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: () => Promise<void> }) {
+const openResult = (r: SearchResult, _i: number, e: { preventDefault: () => void }) => { e.preventDefault(); safeOpen(r.url); };
+
+/**
+ * One paper of a search: the chatcn SearchResults row (one result, no header: the list has one), then
+ * what the row cannot hold: authors and citations, the full abstract, copy id, save and the PDF.
+ */
+function PaperResult({ p, query, saved, onSave }: { p: Paper; query: string; saved?: boolean; onSave?: () => Promise<void> }) {
   const [saving, setSaving] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const [long, setLong] = useState(false);
   const [copied, setCopied] = useState(false);
+  const full = useDisclosure();
+  const absId = useId();
   const copyTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+  const cite = citeId(p);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(cite ?? p.url);
@@ -155,81 +98,77 @@ function PaperRow({ p, saved, onSave }: { p: Paper; saved?: boolean; onSave?: ()
       copyTimer.current = window.setTimeout(() => setCopied(false), 1400);
     } catch { /* clipboard unavailable */ }
   };
-  const cite = citeId(p);
-  const extra = [p.venue, p.citations ? `${p.citations.toLocaleString()} citation${p.citations === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ");
-  const summary = p.summary.replace(/\s+/g, " ").trim();
+  const result = toResult(p);
+  const summary = result.snippet ?? "";
+  // The row shows two lines of the abstract; offer the rest when there is clearly more.
+  const long = summary.length > 220;
   const authors = authorsLine(p.authors) || "Unknown authors";
-  const title = p.title.replace(/\s+/g, " ");
+  const cites = p.citations ? `${p.citations.toLocaleString()} citation${p.citations === 1 ? "" : "s"}` : null;
   return (
-    <article className={ROW}>
-      <div className="flex items-baseline gap-4">
-        <h3 className="min-w-0 flex-1">
-          <Tooltip content="Open the abstract page" align="start" className="max-w-full">
-            <button type="button" className={cn(TITLE, TITLE_LINK)} onClick={() => open(p.url)}>
-              {title}
+    <li className="group border-b border-chatcn-border last:border-b-0">
+      {/* aria-label undefined: one result per instance, so no landmark per paper. */}
+      <SearchResults results={[result]} query={query} hideHeader onResultClick={openResult} aria-label={undefined} />
+      <div className="-mt-1.5 pb-3">
+        <p className="flex min-w-0 items-baseline gap-1.5 text-xs">
+          <span className="truncate text-fg-muted" title={p.authors.join(", ")}>{authors}</span>
+          {cites && <span className="tabular shrink-0 text-fg-subtle">· {cites}</span>}
+        </p>
+        {long && (
+          <Collapse open={full.open} mounted={full.mounted} id={absId}>
+            <p className="mt-1.5 text-[13px] leading-5 text-fg-muted">{summary}</p>
+          </Collapse>
+        )}
+        <div className="-ml-2 mt-1.5 flex h-7 items-center gap-1">
+          <Tooltip content={copied ? "Copied" : cite ? "Copy id" : "Copy link"} align="start">
+            <button
+              type="button"
+              onClick={copy}
+              aria-label={cite ? `Copy id ${cite}` : "Copy link"}
+              className={cn("lf-row inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] text-fg-subtle hover:text-fg", IN_ROW_HOVER, FOCUS_RING)}
+            >
+              {copied ? <Check aria-hidden className="size-3.5 text-good" /> : <Copy aria-hidden className="size-3.5" />}
+              <span className="tabular max-w-[18rem] truncate font-mono">{cite ?? "Copy link"}</span>
             </button>
           </Tooltip>
-        </h3>
-        {p.published && (
-          <time dateTime={p.published} className="tabular shrink-0 whitespace-nowrap text-[11px] text-fg-subtle" title={fullDate(p.published)}>
-            {dateLabel(p.published)}
-          </time>
-        )}
+          <span className="sr-only" role="status">{copied ? "Copied" : ""}</span>
+          {long && (
+            <button
+              type="button"
+              onClick={full.toggle}
+              aria-expanded={full.open}
+              aria-controls={absId}
+              className={cn("inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs text-fg-muted transition-colors duration-150 hover:text-fg", IN_ROW_HOVER, FOCUS_RING)}
+            >
+              <ChevronRight aria-hidden className={cn("size-3.5 transition-transform duration-200 ease-[var(--ease-out)] motion-reduce:transition-none", full.open && "rotate-90")} />
+              Full abstract
+            </button>
+          )}
+          <div className="flex-1" />
+          {onSave && saved && (
+            <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-muted" title="Already in this project's literature">
+              <BookmarkCheck aria-hidden className="size-3.5 text-good" /> Saved
+            </span>
+          )}
+          {onSave && !saved && (
+            <Button
+              size="sm"
+              variant="ghost"
+              loading={saving}
+              onClick={async () => { setSaving(true); try { await onSave(); } finally { setSaving(false); } }}
+              title="Save to this project's literature with its open PDF, where agents can read it"
+              className={IN_ROW_HOVER}
+            >
+              {!saving && <Bookmark className="size-3.5" />} Save to project
+            </Button>
+          )}
+          {p.pdfUrl && (
+            <IconButton label={`Open PDF of ${result.title}`} tip="Open PDF" onClick={() => safeOpen(p.pdfUrl ?? undefined)} className={cn(IN_ROW_HOVER, REVEAL)}>
+              <FileText className="size-4" />
+            </IconButton>
+          )}
+        </div>
       </div>
-      <div className="mt-0.5 flex min-w-0 items-baseline gap-1.5 text-xs">
-        <span className="truncate text-fg-muted" title={p.authors.join(", ")}>{authors}</span>
-        {extra && <span className="tabular min-w-0 shrink-0 max-w-[60%] truncate text-fg-subtle" title={extra}>· {extra}</span>}
-      </div>
-      {summary && <Abstract text={summary} expanded={expanded} onOverflow={setLong} />}
-      {(long || expanded) && (
-        <button
-          type="button"
-          onClick={() => setExpanded((e) => !e)}
-          aria-expanded={expanded}
-          className={cn("-ml-1 mt-1 rounded-md px-1 text-xs text-fg-muted transition-colors duration-150 hover:text-fg", FOCUS_RING)}
-        >
-          {expanded ? "Show less" : "Show more"}
-        </button>
-      )}
-
-      <div className="-ml-2 mt-2 flex h-7 items-center gap-1">
-        <Tooltip content={copied ? "Copied" : cite ? "Copy id" : "Copy link"} align="start">
-          <button
-            type="button"
-            onClick={copy}
-            aria-label={cite ? `Copy id ${cite}` : "Copy link"}
-            className={cn("lf-row inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] text-fg-subtle hover:text-fg", IN_ROW_HOVER, FOCUS_RING)}
-          >
-            {copied ? <Check aria-hidden className="size-3.5 text-good" /> : <Copy aria-hidden className="size-3.5" />}
-            <span className="tabular max-w-[18rem] truncate font-mono">{cite ?? "Copy link"}</span>
-          </button>
-        </Tooltip>
-        <span className="sr-only" role="status">{copied ? "Copied" : ""}</span>
-        <div className="flex-1" />
-        {onSave && saved && (
-          <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-fg-muted" title="Already in this project's literature">
-            <BookmarkCheck aria-hidden className="size-3.5 text-good" /> Saved
-          </span>
-        )}
-        {onSave && !saved && (
-          <Button
-            size="sm"
-            variant="ghost"
-            loading={saving}
-            onClick={async () => { setSaving(true); try { await onSave(); } finally { setSaving(false); } }}
-            title="Save to this project's literature with its open PDF, where agents can read it"
-            className={IN_ROW_HOVER}
-          >
-            {!saving && <Bookmark className="size-3.5" />} Save to project
-          </Button>
-        )}
-        {p.pdfUrl && (
-          <IconButton label="Open PDF" onClick={() => open(p.pdfUrl)} className={cn(IN_ROW_HOVER, REVEAL)}>
-            <FileText className="size-4" />
-          </IconButton>
-        )}
-      </div>
-    </article>
+    </li>
   );
 }
 
@@ -361,6 +300,7 @@ export default function Literature() {
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<string[]>([]);
   const [lastQuery, setLastQuery] = useState("");
+  const [took, setTook] = useState<number | undefined>(undefined);
   const [recent, setRecent] = useState<string[]>(readRecent);
   const projectId = useApp((s) => (s.projectOpen ? s.projectId : null));
   const [tab, setTab] = useState<Tab>(projectId ? "saved" : "search");
@@ -423,8 +363,10 @@ export default function Literature() {
     setError(null);
     try {
       setTab("search");
+      const t0 = performance.now();
       const r = await api.searchPapers(query, 20);
       if (my !== seq.current) return;
+      setTook(performance.now() - t0);
       setResults(r.papers);
       setNotes(r.notes);
       setLastQuery(query);
@@ -510,7 +452,7 @@ export default function Literature() {
         <div
           key={showSaved ? "saved" : "search"}
           {...(projectId ? underlineTabPanelProps(tabIds, tab) : {})}
-          className={cn("mx-auto w-full max-w-[760px] animate-lf-fade px-8 pb-16 focus:outline-none", projectId ? "pt-4" : "pt-6")}
+          className={cn("mx-auto w-full max-w-[760px] px-8 pb-16 focus:outline-none", projectId ? "pt-4" : "pt-6")}
         >
           {showSaved ? (
             <div className="space-y-3">
@@ -540,25 +482,29 @@ export default function Literature() {
                 </EmptyState>
               )}
               {results && results.length > 0 && (
-                <>
-                  <div className="text-xs text-fg-subtle">
-                    <span className="tabular">{results.length}</span> result{results.length === 1 ? "" : "s"} for “{lastQuery}”
-                    {loading && <span> · Updating…</span>}
-                  </div>
+                <section aria-label={`Search results for ${lastQuery}`}>
+                  {/* chatcn SearchResults' header, for the whole list (each row below is its own one-result instance). */}
+                  <header className="flex min-h-8 flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                    <h2 className="chatcn-text-14 min-w-0 truncate text-chatcn-fg-muted">
+                      Results for <span className="font-medium text-chatcn-fg">{lastQuery}</span>
+                    </h2>
+                    <p className="chatcn-text-12 tabular shrink-0 text-chatcn-fg-subtle">
+                      {loading ? "Updating" : `${results.length.toLocaleString()} ${results.length === 1 ? "result" : "results"}${took != null ? ` in ${(took / 1000).toFixed(took < 10_000 ? 2 : 1)} s` : ""}`}
+                    </p>
+                  </header>
                   {notes.map((n) => <p key={n} className="text-xs text-warn">Some results may be missing. {n}</p>)}
-                  <div className={cn("transition-opacity duration-150", loading && "opacity-60")}>
-                    <List>
-                      {results.map((p) => (
-                        <PaperRow
-                          key={p.id}
-                          p={p}
-                          saved={projectId ? isSaved(p, saved ?? []) : undefined}
-                          onSave={projectId ? () => savePaper(p) : undefined}
-                        />
-                      ))}
-                    </List>
-                  </div>
-                </>
+                  <ul className={cn("transition-opacity duration-150 ease-out", loading && "opacity-60")}>
+                    {results.map((p) => (
+                      <PaperResult
+                        key={p.id}
+                        p={p}
+                        query={lastQuery}
+                        saved={projectId ? isSaved(p, saved ?? []) : undefined}
+                        onSave={projectId ? () => savePaper(p) : undefined}
+                      />
+                    ))}
+                  </ul>
+                </section>
               )}
             </div>
           )}

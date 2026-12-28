@@ -243,6 +243,9 @@ function ProviderRow({
   const moreRef = useRef<HTMLButtonElement>(null);
   const preset = PROVIDER_PRESETS[p.preset] ?? PROVIDER_PRESETS.custom;
   const host = (() => { try { return new URL(p.baseUrl).host; } catch { return p.baseUrl; } })();
+  const checks = useModelChecks()[p.id];
+  const down = !!p.defaultModel && !modelWorks(checks, p.defaultModel);
+  const standIn = down && checks?.defaultModel !== p.defaultModel ? checks?.defaultModel : null;
   const status: { tone: StatusTone; word: string } = busy
     ? { tone: "live", word: "Saving" }
     : !p.enabled
@@ -251,7 +254,9 @@ function ProviderRow({
       ? { tone: "warn", word: "Key missing" }
       : !p.defaultModel
         ? { tone: "warn", word: "No model" }
-        : { tone: "good", word: "Ready" };
+        : down
+          ? { tone: "warn", word: "Default model fails" }
+          : { tone: "good", word: "Ready" };
   const ctx = p.defaultModel ? (contextOverride ? `${fmtTokens(contextOverride)} context (set by you)` : null) : null;
   return (
     <li className="group lf-row flex min-h-11 items-center gap-4 rounded-lg px-2 py-1.5 hover:bg-surface-2">
@@ -266,6 +271,11 @@ function ProviderRow({
             : <span className="text-warn">No default model: edit and test to pick one</span>}
           <span aria-hidden>·</span>
           <span className="min-w-0 truncate" title={p.baseUrl}>{p.name === preset.label ? host : `${preset.label}, ${host}`}</span>
+          {down && (
+            <><span aria-hidden>·</span><span className="shrink-0 text-warn" title={checks?.results[p.defaultModel!]?.reason ?? undefined}>
+              {standIn ? `chats use ${standIn.split("/").pop()} instead` : "pick another default"}
+            </span></>
+          )}
           {ctx && <><span aria-hidden>·</span><span className="shrink-0" title="Context window the agent budgets its history against">{ctx}</span></>}
         </div>
       </div>

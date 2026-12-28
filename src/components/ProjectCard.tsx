@@ -17,7 +17,7 @@ export function shortPath(p: string) {
 }
 
 const RESULT_TONE: Record<string, StatusTone> = {
-  succeeded: "good", failed: "bad", lost: "bad", cancelled: "neutral",
+  succeeded: "good", diverged: "bad", failed: "bad", lost: "bad", cancelled: "neutral",
 };
 
 export interface ProjectCardData {

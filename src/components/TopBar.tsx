@@ -7,20 +7,22 @@ import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 import { useApp, type View } from "../lib/store";
 import { useChats } from "../lib/chats";
 import { useLive } from "../lib/status";
+import { useSourcesDot } from "../lib/sourcesDot";
 import { PANEL_TABS } from "./RightPanel";
 import { MenuItem } from "./PermissionPicker";
 import ChatMenu from "./ChatMenu";
 import { Badge, IconButton, Input, Tooltip, cn, FOCUS_RING } from "./ui";
 
-// The project crumb shows only on views that belong to the open project. Home and the global pages
-// (Settings, Skills, Literature) show nothing here: they have their own PageHeader (no double header),
-// and a project name there would suggest the page is per project.
-const PROJECT_VIEWS: View[] = ["chat", "runs", "research", "project-settings"];
+// The project crumb shows only on views that belong to the open project. Literature and Skills are
+// per project while one is open (global on the home screen, where no project is open and nothing
+// shows). Settings and Home show nothing: a project name there would suggest they are per project.
+const PROJECT_VIEWS: View[] = ["chat", "runs", "research", "literature", "skills", "project-settings"];
 
 const SHORTCUT: Record<string, string[]> = {
   files: ["Ctrl", "Shift", "E"],
   terminal: ["Ctrl", "`"],
   tasks: ["Ctrl", "."],
+  sources: ["Ctrl", "Shift", "S"],
 };
 
 // ---------- chat title (inline rename) ----------
@@ -119,10 +121,12 @@ function ChatActions({ chat, onRename }: { chat: Chat; onRename: () => void }) {
 /** A panel toggle: an IconButton (plus the live run count on Tasks). The tip sits on a wrapper so a
  *  disabled toggle still explains itself. */
 function PanelButton({
-  label, tip, shortcut, active, disabled, onClick, children, count,
+  label, tip, shortcut, active, disabled, onClick, children, count, dot,
 }: {
   label: string; tip: ReactNode; shortcut?: string[]; active: boolean; disabled?: boolean;
   onClick: () => void; children: ReactNode; count?: number;
+  /** A static mark for news in a tab that is not shown (new searches on Sources). */
+  dot?: boolean;
 }) {
   return (
     <Tooltip content={tip} shortcut={shortcut} side="bottom" align="end">
@@ -133,9 +137,10 @@ function PanelButton({
         aria-pressed={active}
         disabled={disabled}
         onClick={onClick}
-        className={count ? "h-7 w-auto min-w-7 gap-1 px-1.5" : undefined}
+        className={cn(count ? "h-7 w-auto min-w-7 gap-1 px-1.5" : undefined, dot && "relative")}
       >
         {children}
+        {dot && <span aria-hidden className="absolute right-1 top-1 size-1.5 rounded-full bg-accent ring-2 ring-chrome" />}
         {!!count && <span className="tabular text-[11px] font-medium leading-none text-accent">{count}</span>}
       </IconButton>
     </Tooltip>
@@ -153,6 +158,7 @@ export default function TopBar() {
   const project = useApp((s) => (s.projectOpen ? s.projects.find((p) => p.id === s.projectId) ?? null : null));
   const chat = useChats((s) => (s.projectId === projectId && chatId ? s.chats?.find((c) => c.id === chatId) ?? null : null));
   const activeRuns = useLive((s) => Object.keys(s.runs).length);
+  const sourcesUnseen = useSourcesDot((s) => s.unseen);
   const [editing, setEditing] = useState(false);
   useEffect(() => { setEditing(false); }, [chatId, view]);
 
@@ -181,13 +187,15 @@ export default function TopBar() {
             const disabled = t.needsProject && !project;
             const on = panel === t.id;
             const runs = t.id === "tasks" ? activeRuns : 0;
+            const dot = t.id === "sources" && sourcesUnseen && !on;
             return (
               <PanelButton
                 key={t.id}
-                label={runs ? `${t.label}, ${runs} active run${runs === 1 ? "" : "s"}` : t.label}
+                label={runs ? `${t.label}, ${runs} active run${runs === 1 ? "" : "s"}` : dot ? `${t.label}, new searches` : t.label}
                 active={on}
                 disabled={disabled}
                 count={runs}
+                dot={dot}
                 onClick={() => togglePanel(t.id)}
                 tip={disabled ? `Open a project to use ${t.label}` : on ? `Hide ${t.label}` : t.label}
                 shortcut={disabled ? undefined : SHORTCUT[t.id]}

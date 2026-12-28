@@ -11,6 +11,7 @@ import DataSettings, { WebSearchSettings } from "./DataSettings";
 import SystemCheck from "./SystemCheck";
 import { GOOGLE_ENABLED } from "../../lib/features";
 import { RowsSkeleton, TextButton, systemReportCache } from "./common";
+import { clearPromptHistory, recallPrompts } from "../../lib/promptHistory";
 
 /** One colour theme as a small picture of the app: sidebar, page, a button and a line of text. */
 function PaletteCard({ p, dark, on, pick }: { p: (typeof PALETTES)[number]; dark: boolean; on: boolean; pick: () => void }) {
@@ -21,7 +22,7 @@ function PaletteCard({ p, dark, on, pick }: { p: (typeof PALETTES)[number]; dark
       role="radio"
       aria-checked={on}
       onClick={pick}
-      className={cn("rounded-xl p-1.5 text-left transition-shadow", FOCUS_RING, on ? "shadow-[0_0_0_2px_var(--lf-accent)]" : "shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)]")}
+      className={cn("rounded-xl p-1.5 text-left transition-[box-shadow,transform] duration-[160ms] ease-out active:scale-[0.97]", FOCUS_RING, on ? "shadow-[0_0_0_2px_var(--lf-accent)]" : "shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)]")}
     >
       <span aria-hidden className="flex h-14 overflow-hidden rounded-lg" style={{ background: bg }}>
         <span className="flex w-1/3 flex-col gap-1.5 p-2" style={{ background: chrome }}>
@@ -110,6 +111,28 @@ function NotificationsRow({ initial }: { initial: boolean }) {
     >
       <Button size="sm" variant="secondary" onClick={() => void test()} loading={testing} disabled={!on}>Send a test</Button>
       <Toggle checked={on} onChange={(v) => void change(v)} label="Desktop notifications" />
+    </SettingRow>
+  );
+}
+
+/** The home prompt's completions come from earlier prompts kept on this PC; this forgets them. */
+function PromptHistoryRow() {
+  const [count, setCount] = useState(() => recallPrompts().length);
+  const [cleared, setCleared] = useState(false);
+  return (
+    <SettingRow
+      label="Prompt history"
+      description="Your earlier prompts, kept on this PC only to complete what you type on the home page. Prompts that look like they hold a key are never kept."
+      below={cleared && <p className="animate-lf-fade text-xs text-fg-muted">Cleared.</p>}
+    >
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={count === 0}
+        onClick={() => { clearPromptHistory(); setCount(0); setCleared(true); }}
+      >
+        Clear prompt history
+      </Button>
     </SettingRow>
   );
 }
@@ -306,6 +329,7 @@ export default function GeneralSettings() {
       </SettingGroup>
 
       <SettingGroup title="Data and privacy">
+        <PromptHistoryRow />
         <ul className="space-y-2 py-1 text-xs leading-relaxed text-fg-muted">
           <li>No server and no telemetry. Projects, chats, runs and settings live in a local SQLite database in your app data folder.</li>
           <li>API keys{GOOGLE_ENABLED ? ", Kaggle keys and Google tokens are" : " and Kaggle keys are"} stored in Windows Credential Manager, never in the database or in plain files.</li>

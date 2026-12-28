@@ -2,10 +2,14 @@
 // Every primitive merges `className` last through `cn`, so a caller's class wins over the base one
 // (no "!" needed). See internal/DESIGN.md §5 for when to use each one.
 import clsx, { type ClassValue } from "clsx";
-import { Eye, EyeOff, Loader2, TriangleAlert } from "lucide-react";
-import { forwardRef, useEffect, useId, useRef, useState } from "react";
+import { Check, ChevronDown, Eye, EyeOff, Loader2, TriangleAlert } from "lucide-react";
+import { Children, Fragment, forwardRef, isValidElement, useEffect, useId, useRef, useState } from "react";
+import { Select as RadixSelect } from "radix-ui";
+import { motion, useReducedMotion } from "motion/react";
+import { Switch as UiSwitch } from "./ui/switch";
+import { Tooltip as UiTooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import type {
-  ButtonHTMLAttributes, InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes,
+  ButtonHTMLAttributes, ChangeEvent, InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes,
 } from "react";
 
 // ---------- class merging ----------
@@ -100,29 +104,37 @@ export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   loading?: boolean;
 };
 
+/**
+ * Buttons: a solid ink chip for the one main action, a surface button with a hairline, a quiet ghost and a
+ * light red fill. Press scales to 97% (160 ms); colour changes take 150 ms. Loading swaps in a spinner and
+ * keeps the label, so the width does not jump.
+ */
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { variant = "secondary", size = "md", tone = "default", loading, className, children, disabled, ...rest },
+  { variant = "secondary", size = "md", tone = "default", loading, className, children, disabled, type = "button", ...rest },
   ref,
 ) {
   const danger = tone === "danger";
   return (
     <button
       ref={ref}
+      type={type}
       {...rest}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       className={cn(
-        "inline-flex select-none items-center justify-center gap-1.5 rounded-lg font-medium transition-[background-color,border-color,color,opacity,transform,box-shadow] duration-150 ease-out active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45 whitespace-nowrap [&_svg]:shrink-0",
+        "inline-flex select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-lg font-medium [&_svg]:shrink-0",
+        "transition-[background-color,color,box-shadow,opacity,transform] duration-150 ease-out active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45",
         FOCUS_RING,
-        size === "sm" ? "h-7 px-2.5 text-xs" : "h-8 px-3 text-[13px]",
-        variant === "primary" && "lf-primary shadow-sm",
-        variant === "secondary" && "bg-surface shadow-[0_0_0_1px_var(--lf-border-strong)]",
+        size === "sm" ? "h-7 px-2.5 text-xs [&_svg]:size-3.5" : "h-8 px-3 text-[13px] [&_svg]:size-4",
+        variant === "primary" && "bg-fg text-bg shadow-[0_1px_2px_rgb(0_0_0/0.18)] hover:bg-fg/85",
+        variant === "secondary" && "bg-surface shadow-[0_0_0_1px_var(--lf-border-strong),0_1px_2px_rgb(0_0_0/0.05)]",
         variant === "secondary" && (danger ? "text-danger hover:bg-danger/10" : "text-fg hover:bg-surface-2"),
         variant === "ghost" && (danger ? "text-danger hover:bg-danger/10" : "text-fg-muted hover:bg-surface-2 hover:text-fg"),
         variant === "danger" && "bg-danger/12 text-danger hover:bg-danger/20",
         className,
       )}
     >
-      {loading && <Loader2 className="size-3.5 animate-spin" />}
+      {loading && <Loader2 className="animate-spin" aria-hidden />}
       {children}
     </button>
   );
@@ -145,24 +157,21 @@ export type IconButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   tipAlign?: "center" | "start" | "end";
 };
 
-/** Square icon-only button. The styled tooltip is rendered inside the button, so no wrapper changes layout. */
+/** Square icon-only button with a Radix tooltip (label and shortcut), which flips to stay on screen. */
 export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconButton(
   { label, className, children, active, size = "md", tone = "default", shortcut, tip, tipSide = "top", tipAlign = "center", ...rest },
   ref,
 ) {
   const keys = shortcut == null ? [] : Array.isArray(shortcut) ? shortcut : [shortcut];
   const content = tip === false ? null : tip ?? (keys.length ? <TipWithKeys label={label} keys={keys} /> : label);
-  return (
+  const button = (
     <button
       ref={ref}
       type="button"
       aria-label={label}
       {...rest}
-      data-side={content != null ? tipSide : undefined}
-      data-align={content != null ? tipAlign : undefined}
       className={cn(
-        content != null && "lf-tip",
-        "inline-flex shrink-0 items-center justify-center rounded-lg transition-[background-color,color,opacity,transform] duration-150 active:scale-95 disabled:pointer-events-none disabled:opacity-40",
+        "inline-flex shrink-0 items-center justify-center rounded-lg transition-[background-color,color,opacity,transform] duration-150 ease-out active:scale-[0.94] disabled:pointer-events-none disabled:opacity-40",
         FOCUS_RING,
         size === "sm" ? "size-6 rounded-md [&_svg]:size-3.5" : "size-7",
         active ? "bg-surface-2 text-fg"
@@ -172,8 +181,14 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
       )}
     >
       {children}
-      {content != null && <TipBubble>{content}</TipBubble>}
     </button>
+  );
+  if (content == null) return button;
+  return (
+    <UiTooltip>
+      <TooltipTrigger asChild>{button}</TooltipTrigger>
+      <TooltipContent side={tipSide} align={tipAlign}>{content}</TooltipContent>
+    </UiTooltip>
   );
 });
 
@@ -181,24 +196,15 @@ function TipWithKeys({ label, keys }: { label: ReactNode; keys: string[] }) {
   return (
     <span className="flex items-center gap-1.5">
       {label}
-      <span className="flex gap-0.5">{keys.map((k) => <Kbd key={k}>{k}</Kbd>)}</span>
-    </span>
-  );
-}
-
-function TipBubble({ children }: { children: ReactNode }) {
-  return (
-    <span role="tooltip" className="rounded-lg bg-raised px-2 py-1 text-[11px] font-normal leading-snug text-fg shadow-pop">
-      {children}
+      <span className="flex gap-0.5">{keys.map((k) => <Kbd key={k} tone="inverse">{k}</Kbd>)}</span>
     </span>
   );
 }
 
 /**
- * Hover / keyboard-focus tooltip on a wrapper span. Use it for controls that are not an IconButton
- * (IconButton has its own). The wrapper also hosts the tip over a disabled trigger, which ignores the
- * pointer. `suppress` hides it without remounting the children, e.g. while the trigger's menu is open.
- * `shortcut` appends Kbd keys to the content.
+ * Hover / keyboard-focus tooltip for controls that are not an IconButton (IconButton has its own). The
+ * wrapper span is the trigger, so a disabled control still shows its tip. `suppress` hides it, e.g. while
+ * the trigger's menu is open. `shortcut` appends Kbd keys to the content.
  */
 export function Tooltip({
   content, children, side = "top", align = "center", className, suppress, shortcut,
@@ -209,14 +215,16 @@ export function Tooltip({
   const keys = shortcut == null ? [] : Array.isArray(shortcut) ? shortcut : [shortcut];
   const empty = content == null || content === "";
   return (
-    <span className={cn("lf-tip", className)} data-side={side} data-align={align}>
-      {children}
-      {!suppress && !empty && <TipBubble>{keys.length ? <TipWithKeys label={content} keys={keys} /> : content}</TipBubble>}
-    </span>
+    <UiTooltip open={suppress || empty ? false : undefined}>
+      <TooltipTrigger asChild>
+        <span className={cn("inline-flex", className)}>{children}</span>
+      </TooltipTrigger>
+      <TooltipContent side={side} align={align}>{keys.length ? <TipWithKeys label={content} keys={keys} /> : content}</TooltipContent>
+    </UiTooltip>
   );
 }
 
-/** Keyboard key. `inverse` sits on a primary (ink) button. */
+/** Keyboard key. `inverse` sits on a primary (ink) button or inside a tooltip. */
 export function Kbd({ children, className, tone = "default" }: { children: ReactNode; className?: string; tone?: "default" | "inverse" }) {
   return (
     <kbd
@@ -292,11 +300,123 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
   return <textarea ref={ref} {...rest} className={cn(FIELD_BASE, FIELD_READONLY, "w-full px-2.5 py-2 leading-relaxed", className)} />;
 });
 
-export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement>>(function Select({ className, children, ...rest }, ref) {
+type SelectOption = { value: string; label: ReactNode; disabled: boolean; group?: string; groupKey?: number };
+
+/** The <option>s (and <optgroup>s) a caller wrote, in order. */
+function readOptions(children: ReactNode, group?: string, groupKey?: number, counter = { n: 0 }): SelectOption[] {
+  const out: SelectOption[] = [];
+  Children.forEach(children, (c) => {
+    if (!isValidElement(c)) return;
+    const props = c.props as { value?: unknown; children?: ReactNode; disabled?: boolean; label?: string };
+    if (c.type === Fragment) out.push(...readOptions(props.children, group, groupKey, counter));
+    // Each <optgroup> is its own group, also when two share a label (two providers of the same name).
+    else if (c.type === "optgroup") out.push(...readOptions(props.children, props.label ?? "", ++counter.n, counter));
+    else if (c.type === "option") {
+      const text = typeof props.children === "string" || typeof props.children === "number" ? String(props.children) : "";
+      out.push({ value: props.value === undefined ? text : String(props.value), label: props.children, disabled: !!props.disabled, group, groupKey });
+    }
+  });
+  return out;
+}
+
+// Radix items cannot have an empty value; "" (e.g. "Same as the app") travels as this instead.
+const EMPTY = "\u0000none";
+const enc = (v: string) => (v === "" ? EMPTY : v);
+const dec = (v: string) => (v === EMPTY ? "" : v);
+
+export type SelectProps = Pick<SelectHTMLAttributes<HTMLSelectElement>,
+  "id" | "value" | "defaultValue" | "onChange" | "disabled" | "autoFocus" | "name" | "className" | "children" | "title" |
+  "aria-label" | "aria-labelledby" | "aria-describedby" | "aria-invalid">;
+
+/**
+ * A select with the app's own menu (Radix), written like a native one: <option> and <optgroup>
+ * children, `value`, and `onChange(e)` with `e.target.value`. The ref is the trigger button.
+ */
+export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select(
+  { className, children, value, defaultValue, onChange, disabled, autoFocus, name, id, title, ...aria }, ref,
+) {
+  const options = readOptions(children);
+  const current = value === undefined ? undefined : enc(String(value));
+  const selected = options.find((o) => enc(o.value) === (current ?? (defaultValue === undefined ? undefined : enc(String(defaultValue)))));
+  const groups: { name?: string; key?: number; items: SelectOption[] }[] = [];
+  for (const o of options) {
+    const last = groups[groups.length - 1];
+    if (last && last.key === o.groupKey) last.items.push(o);
+    else groups.push({ name: o.group, key: o.groupKey, items: [o] });
+  }
+  // A saved value no option offers (a model or provider since removed) still shows what is saved.
+  const shownValue = value === undefined ? defaultValue : value;
+  const fallback = !selected && shownValue !== undefined && String(shownValue) !== "" ? String(shownValue) : undefined;
+  const item = (o: SelectOption, i: number) => (
+    <RadixSelect.Item
+      key={`${o.value}:${i}`}
+      value={o.disabled && !o.value ? `\u0000disabled${i}` : enc(o.value)}
+      disabled={o.disabled}
+      className="relative flex min-h-7 cursor-default select-none items-center rounded-md py-1 pl-7 pr-2 text-[13px] text-fg outline-none data-[disabled]:opacity-50 data-[highlighted]:bg-surface-2"
+    >
+      <RadixSelect.ItemIndicator className="absolute left-2 inline-flex">
+        <Check className="size-3.5" aria-hidden />
+      </RadixSelect.ItemIndicator>
+      <RadixSelect.ItemText>{o.label}</RadixSelect.ItemText>
+    </RadixSelect.Item>
+  );
   return (
-    <select ref={ref} {...rest} className={cn(FIELD_BASE, "h-8 px-2", !hasWidth(className) && "w-full", className)}>
-      {children}
-    </select>
+    <RadixSelect.Root
+      value={current}
+      defaultValue={defaultValue === undefined ? undefined : enc(String(defaultValue))}
+      onValueChange={(v) => {
+        const target = { value: dec(v), name: name ?? "", id: id ?? "" };
+        onChange?.({ target, currentTarget: target } as unknown as ChangeEvent<HTMLSelectElement>);
+      }}
+      disabled={disabled}
+      name={name}
+    >
+      <RadixSelect.Trigger
+        ref={ref}
+        id={id}
+        title={title}
+        autoFocus={autoFocus}
+        {...aria}
+        className={cn(
+          FIELD_BASE,
+          // Tailwind v4 scale-* sets the `scale` property, so that is what the press transition names.
+          "inline-flex h-8 min-w-0 items-center justify-between gap-2 px-2.5 text-left active:scale-[0.99] [transition-property:border-color,box-shadow,scale]",
+          !hasWidth(className) && "w-full",
+          className,
+        )}
+      >
+        <span className="min-w-0 truncate">
+          <RadixSelect.Value placeholder="Choose…">{selected?.label ?? fallback}</RadixSelect.Value>
+        </span>
+        <RadixSelect.Icon asChild>
+          <ChevronDown className="size-3.5 shrink-0 text-fg-subtle" aria-hidden />
+        </RadixSelect.Icon>
+      </RadixSelect.Trigger>
+      <RadixSelect.Portal>
+        <RadixSelect.Content
+          position="popper"
+          sideOffset={4}
+          collisionPadding={8}
+          // Radix puts focus back on the trigger when the menu closes. If the change handler moved
+          // focus on purpose (e.g. to a confirm's Cancel button), leave it there.
+          onCloseAutoFocus={(e) => {
+            const a = document.activeElement;
+            if (a && a !== document.body && !a.closest("[role=listbox]")) e.preventDefault();
+          }}
+          className="z-50 max-h-[min(var(--radix-select-content-available-height),20rem)] min-w-[var(--radix-select-trigger-width)] origin-(--radix-select-content-transform-origin) overflow-hidden rounded-lg border border-border bg-surface shadow-sheet data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-[0.97] motion-reduce:data-[state=open]:zoom-in-100 data-[state=open]:duration-150"
+        >
+          <RadixSelect.Viewport className="p-1">
+            {groups.map((g, gi) =>
+              g.name === undefined ? g.items.map((o, i) => item(o, gi * 1000 + i)) : (
+                <RadixSelect.Group key={`g${gi}`}>
+                  <RadixSelect.Label className="px-2 pb-1 pt-2 text-[11px] font-medium text-fg-subtle">{g.name}</RadixSelect.Label>
+                  {g.items.map((o, i) => item(o, gi * 1000 + i))}
+                </RadixSelect.Group>
+              ))}
+          </RadixSelect.Viewport>
+        </RadixSelect.Content>
+      </RadixSelect.Portal>
+    </RadixSelect.Root>
   );
 });
 
@@ -329,26 +449,18 @@ export function Field({ label, hint, children, className }: { label: string; hin
 }
 
 export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (v: boolean) => void; label?: string; disabled?: boolean }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={cn("relative h-[18px] w-8 shrink-0 rounded-full transition-colors duration-200 disabled:opacity-45", FOCUS_RING, checked ? "bg-accent" : "bg-surface-3")}
-    >
-      <span className={cn("absolute left-0.5 top-0.5 size-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[var(--ease-out)]", checked ? "translate-x-[14px]" : "translate-x-0")} />
-    </button>
-  );
+  return <UiSwitch checked={checked} onCheckedChange={onChange} aria-label={label} disabled={disabled} />;
 }
 
 // ---------- choice controls ----------
 
 export type SegmentedItem<T extends string> = { id: T; label: ReactNode; title?: string; disabled?: boolean };
 
-/** Segmented single choice with radio semantics and arrow keys (Theme, Permission, Runs on, list filters). */
+/**
+ * Segmented single choice with radio semantics and arrow keys (Theme, Permission, Runs on, list filters).
+ * The white pill glides to the chosen segment (Motion layout animation, 220 ms ease-out; instant with
+ * reduced motion).
+ */
 export function Segmented<T extends string>({
   value, onChange, items, label, labelledBy, className, size = "md",
 }: {
@@ -358,6 +470,8 @@ export function Segmented<T extends string>({
   size?: "sm" | "md";
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const pillId = useId();
+  const reduce = useReducedMotion();
   const move = (dir: 1 | -1) => {
     const enabled = items.filter((it) => !it.disabled);
     if (!enabled.length) return;
@@ -373,7 +487,7 @@ export function Segmented<T extends string>({
       role="radiogroup"
       aria-label={label}
       aria-labelledby={labelledBy}
-      className={cn("inline-flex max-w-full gap-0.5 rounded-lg bg-surface-2 p-0.5", className)}
+      className={cn("inline-flex w-fit max-w-full gap-0.5 rounded-lg bg-surface-2 p-0.5", className)}
       onKeyDown={(e) => {
         if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); move(1); }
         else if (e.key === "ArrowLeft" || e.key === "ArrowUp") { e.preventDefault(); move(-1); }
@@ -394,13 +508,21 @@ export function Segmented<T extends string>({
             title={it.title}
             onClick={() => onChange(it.id)}
             className={cn(
-              "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-[background-color,color,box-shadow] duration-150 disabled:pointer-events-none disabled:opacity-45",
+              "relative inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45",
               FOCUS_RING,
               size === "sm" ? "h-6" : "h-7",
-              on ? "bg-surface text-fg shadow-[0_0_0_1px_var(--lf-border),0_1px_2px_rgb(0_0_0/0.12)]" : "text-fg-muted hover:text-fg",
+              on ? "text-fg" : "text-fg-muted hover:text-fg",
             )}
           >
-            {it.label}
+            {on && (
+              <motion.span
+                layoutId={pillId}
+                aria-hidden
+                className="absolute inset-0 rounded-md bg-surface shadow-[0_0_0_1px_var(--lf-border),0_1px_2px_rgb(0_0_0/0.12)]"
+                transition={reduce ? { duration: 0 } : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+              />
+            )}
+            <span className="relative inline-flex items-center gap-1.5">{it.label}</span>
           </button>
         );
       })}

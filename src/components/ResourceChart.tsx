@@ -4,7 +4,7 @@
 import { useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { ResourceSample, ResourceSummary, Run } from "../lib/api";
 import { isTerminalRun } from "../lib/status";
-import { AXIS_TEXT, CHART_PAD, ChartTip, Legend, TipRow, downsample, niceStep, seriesColor, ticks, useWidth, type Pt } from "./chart";
+import { AXIS_TEXT, CHART_PAD, CROSSHAIR, ChartTip, GRID_LINE, LINE_W, Legend, TipRow, downsample, niceStep, seriesColor, ticks, useWidth, type Pt } from "./chart";
 import { EmptyState, Stat, formatDuration, formatMb } from "./ui";
 
 /** Height of one resource chart's plot; loading skeletons reserve the same space. */
@@ -149,7 +149,7 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
           >
             {geom.yt.map((t) => (
               <g key={`y${t}`}>
-                <line x1={PAD.l} x2={W - PAD.r} y1={geom.sy(t)} y2={geom.sy(t)} stroke="var(--lf-border)" strokeWidth={1} shapeRendering="crispEdges" />
+                <line x1={PAD.l} x2={W - PAD.r} y1={geom.sy(t)} y2={geom.sy(t)} {...GRID_LINE} />
                 <text x={PAD.l - 8} y={geom.sy(t) + 3.5} textAnchor="end" {...AXIS_TEXT}>{spec.fmt(t)}</text>
               </g>
             ))}
@@ -158,14 +158,14 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
             ))}
             {/* Draw later series first so the accent line stays on top. */}
             {geom.paths.map((d, i) => ({ d, i })).reverse().map(({ d, i }) => (
-              <path key={i} d={d} fill="none" stroke={seriesColor(i)} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
+              <path key={i} d={d} fill="none" stroke={seriesColor(i)} strokeWidth={LINE_W} strokeLinejoin="round" strokeLinecap="round" />
             ))}
-            {lines.length === 1 && base.length === 1 && <circle cx={geom.sx(base[0].x)} cy={geom.sy(base[0].y)} r={3} fill="var(--lf-accent)" />}
+            {lines.length === 1 && base.length === 1 && <circle cx={geom.sx(base[0].x)} cy={geom.sy(base[0].y)} r={3} fill={seriesColor(0)} />}
             {h != null && (
               <g pointerEvents="none">
-                <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} stroke="var(--lf-border-strong)" strokeWidth={1} shapeRendering="crispEdges" />
+                <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} {...CROSSHAIR} />
                 {hoverVals.map((v) => v.v != null && (
-                  <circle key={v.label} cx={hx} cy={geom.sy(v.v)} r={3.5} fill={v.color} stroke="var(--lf-bg)" strokeWidth={1.5} />
+                  <circle key={v.label} cx={hx} cy={geom.sy(v.v)} r={3.5} fill={v.color} stroke="var(--chatcn-card)" strokeWidth={2} />
                 ))}
               </g>
             )}

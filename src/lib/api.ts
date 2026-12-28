@@ -11,7 +11,8 @@ export const isBuiltinAgent = (a: string) => a === "builtin" || a === "mlintern"
 export type Backend = "local" | "kaggle" | "colab";
 export type RunStatus =
   | "submitting" | "waiting_user" | "queued" | "running"
-  | "succeeded" | "failed" | "cancelled" | "lost";
+  /** "diverged": it ran to its end, but the loss became NaN. */
+  | "succeeded" | "diverged" | "failed" | "cancelled" | "lost";
 
 export interface Project {
   id: string; name: string; path: string; runCommand: string;
@@ -62,10 +63,12 @@ export interface ProjectSettings {
 }
 
 /** Kaggle accelerators a run can request (P100 is retired and falls back to T4). */
-export const KAGGLE_ACCELERATORS: { id: string; label: string }[] = [
+/** `limited`: Kaggle gives it only for some competitions, so a run asking for it may never start. */
+export const KAGGLE_ACCELERATORS: { id: string; label: string; limited?: boolean }[] = [
   { id: "NvidiaTeslaT4", label: "2 × T4 (16 GB each)" },
-  { id: "NvidiaL4", label: "L4 (24 GB)" },
-  { id: "NvidiaL4X1", label: "1 × L4" },
+  { id: "NvidiaL4X1", label: "1 × L4 (24 GB), only for some competitions", limited: true },
+  // Kaggle's own id without a number of GPUs.
+  { id: "NvidiaL4", label: "L4, Kaggle decides how many (24 GB each), only for some competitions", limited: true },
 ];
 
 export interface Chat {
@@ -81,13 +84,14 @@ export type ToolStatus = "pending_approval" | "running" | "done" | "error" | "de
 export type Part =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
-  | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus; startedAt?: number | null; endedAt?: number | null }
+  | { type: "tool"; id: string; name: string; input: string; output?: string; status: ToolStatus; startedAt?: number | null; endedAt?: number | null; waitedMs?: number | null }
   | { type: "error"; text: string }
   /** Written by the user while the agent worked, where the agent read it. */
   | { type: "said"; id: string; text: string }
   | { type: "notice"; runId?: string | null; kind: NoticeKind; title: string; detail: string };
 
-export type NoticeKind = "terminal" | "attention" | "recovered" | "shell_done";
+/** `started`: a Kaggle run left the queue and began running (it may have waited a long time). */
+export type NoticeKind = "terminal" | "attention" | "recovered" | "started" | "shell_done";
 
 export interface Message {
   id: string; chatId: string; role: "user" | "assistant"; parts: Part[]; createdAt: number;
@@ -152,10 +156,18 @@ export interface Provider {
   id: string; name: string; preset: ProviderPreset; baseUrl: string;
   defaultModel?: string | null; models: string[]; hasKey: boolean; enabled: boolean;
 }
-export interface ModelStatus { ok: boolean; reason?: string | null; checkedAt: number }
+export interface ModelStatus {
+  ok: boolean; reason?: string | null; checkedAt: number;
+  /** Down at the provider for now; asked again soon. */
+  temporary?: boolean;
+  /** False when it refuses requests with tools, which the agent works through. */
+  tools?: boolean | null;
+}
 /** Which of a provider's models answered a one-token test, and the check that is running. */
 export interface ModelCheck {
   providerId: string; running: boolean; done: number; total: number; error?: string | null;
+  /** What a chat without its own model uses: the default, or a working one while the default does not work. */
+  defaultModel?: string | null;
   results: Record<string, ModelStatus>;
 }
 export interface ProviderInput {
@@ -327,6 +339,10 @@ export interface Experiment {
   status: "keep" | "discard" | "crash" | "baseline"; lesson: string; createdAt: number;
   /** What kind of change it was, and the metric expected before the run. */
   area: string; expected?: number | null;
+  /** The best value on the way and the last one; the last is the result. */
+  best?: number | null; last?: number | null;
+  /** Why the result cannot be relied on; empty when it was checked. */
+  doubt?: string | null;
 }
 export interface Lesson { id: string; text: string; experimentId?: string | null; createdAt: number }
 /** What the experiments so far say about the next one. */
@@ -338,7 +354,9 @@ export interface Strategy {
 }
 export interface ResearchOverview {
   goal?: ResearchGoal | null; experiments: Experiment[]; lessons: Lesson[];
-  bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean; strategy?: Strategy | null;
+  bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean;
+  /** The target in the unit the runs report. */
+  target?: number | null; strategy?: Strategy | null;
 }
 
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
@@ -402,7 +420,7 @@ export const api = {
   // projects
   listProjects: () => invoke<Project[]>("list_projects"),
   /** Omit `settings` to keep the project's current settings. */
-  saveProject: (input: { id?: string; name: string; path: string; runCommand?: string; defaultBackend?: Backend; settings?: ProjectSettings }) =>
+  saveProject: (input: { id?: string; name: string; path: string; runCommand?: string; defaultBackend?: Backend; settings?: ProjectSettings; createFolder?: boolean }) =>
     invoke<Project>("save_project", { input }),
   deleteProject: (id: string) => invoke<void>("delete_project", { id }),
 
@@ -435,6 +453,8 @@ export const api = {
   getRunResources: (id: string) => invoke<RunResources>("get_run_resources", { id }),
 
   // runs
+  /** Ask Kaggle about a run now; false when nothing is following it. */
+  checkRun: (id: string) => invoke<boolean>("check_run", { id }),
   launchRun: (input: LaunchInput) => invoke<Run>("launch_run", { input }),
   listRuns: (projectId?: string) => invoke<Run[]>("list_runs", { projectId }),
   isAdmin: () => invoke<boolean>("app_is_admin"),
@@ -455,7 +475,8 @@ export const api = {
   listTransfers: () => invoke<Transfer[]>("list_transfers"),
   runFailure: (id: string) => invoke<RunFailure | null>("run_failure", { id }),
   /** Stop a Kaggle run and launch it again on another accelerator; null = CPU. */
-  moveRun: (id: string, accelerator: string | null) => invoke<Run>("move_run", { id, accelerator }),
+  /** Stop a Kaggle run and start it again: on another Kaggle machine, or `to: "local"` on this PC. */
+  moveRun: (id: string, accelerator: string | null, to?: "kaggle" | "local") => invoke<Run>("move_run", { id, accelerator, to: to ?? null }),
   cancelRun: (id: string) => invoke<Run>("cancel_run", { id }),
   abandonRun: (id: string) => invoke<Run>("abandon_run", { id }),
   deleteRun: (id: string) => invoke<void>("delete_run", { id }),
@@ -560,7 +581,7 @@ export const events = {
   onRunResources: (cb: (d: { runId: string; samples: ResourceSample[] }) => void) =>
     listen<{ runId: string; samples: ResourceSample[] }>("run://resources", (e) => cb(e.payload)),
   /** New log bytes are available for runId. */
-  onRunLog: (cb: (d: { runId: string }) => void) => listen<{ runId: string }>("run://log", (e) => cb(e.payload)),
+  onRunLog: (cb: (d: { runId: string; replaced?: boolean }) => void) => listen<{ runId: string; replaced?: boolean }>("run://log", (e) => cb(e.payload)),
   onTermData: (cb: (d: { id: string; data: string }) => void) => listen<{ id: string; data: string }>("term:data", (e) => cb(e.payload)),
   onTermExit: (cb: (d: { id: string }) => void) => listen<{ id: string }>("term:exit", (e) => cb(e.payload)),
 };

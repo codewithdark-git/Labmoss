@@ -195,7 +195,7 @@ export function ProjectSections({ project }: { project: Project }) {
 /** "12 finished, 2 failed": the way to the runs that ended. */
 export function FinishedRow({ projectId }: { projectId: string }) {
   const runs = useProjectRuns(projectId).value?.filter((r) => isTerminalRun(r.status)) ?? [];
-  const failed = runs.filter((r) => r.status === "failed" || r.status === "lost").length;
+  const failed = runs.filter((r) => r.status === "failed" || r.status === "lost" || r.status === "diverged").length;
   if (!runs.length) return null;
   return (
     <Row

@@ -1,6 +1,6 @@
 // Runs: a filterable list of the project's runs, and a detail pane with a status stepper,
 // metrics, the resources the run actually used (CPU or GPU, never both) and a live log.
-import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
+import { filesMissing, isStopping, kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -8,8 +8,9 @@ import {
   MessageCircleQuestion,
 } from "lucide-react";
 import {
-  api, errText, events, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunCheckpoint, type RunStatus as RunState,
+  api, errText, events, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunCheckpoint, type RunProgress, type RunStatus as RunState,
 } from "../lib/api";
+import { BackgroundRun, type BackgroundRunStatus } from "@/components/ui/chatcn/background-run";
 import { useApp } from "../lib/store";
 import { BACKEND_LABEL, backendLabel } from "../lib/labels";
 import {
@@ -43,12 +44,21 @@ const isLive = (s: RunState) => !isTerminalRun(s);
 /** Tone per run state; the words come from RUN_STATUS_TEXT so every screen says the same thing. */
 const TONE: Record<RunState, StatusTone> = {
   submitting: "live", waiting_user: "warn", queued: "live", running: "live",
-  succeeded: "good", failed: "bad", lost: "bad", cancelled: "neutral",
+  succeeded: "good", diverged: "bad", failed: "bad", lost: "bad", cancelled: "neutral",
 };
 const statusOf = (s: RunState): { tone: StatusTone; label: string } => ({
   tone: TONE[s] ?? "neutral",
   label: RUN_STATUS_TEXT[s] ?? String(s),
 });
+
+/** A live run's state in chatcn BackgroundRun's words. Starting reads as running, with Preparing as its step. */
+const CARD_STATUS: Record<RunState, BackgroundRunStatus> = {
+  submitting: "running", waiting_user: "needs-input", queued: "queued", running: "running",
+  succeeded: "done", diverged: "failed", failed: "failed", lost: "failed", cancelled: "cancelled",
+};
+const STAGE_WORD: Record<RunProgress["stage"], string> = {
+  preparing: "Preparing", queued: "Waiting in the queue", running: "Running", finishing: "Finishing", done: "Done",
+};
 
 /** Fill of a stepper dot that reached a terminal state. */
 const STEP_FILL: Record<StatusTone, string> = { good: "bg-good", warn: "bg-warn", bad: "bg-danger", neutral: "bg-fg-subtle", live: "bg-accent" };
@@ -76,7 +86,7 @@ function keyMetrics(m: Record<string, number> | null | undefined, n = 3) {
 
 type Filter = "all" | "live" | "finished" | "failed";
 const FILTER_OF = (s: RunState): Exclude<Filter, "all"> =>
-  isLive(s) ? "live" : s === "failed" || s === "lost" ? "failed" : "finished";
+  isLive(s) ? "live" : s === "failed" || s === "lost" || s === "diverged" ? "failed" : "finished";
 
 /** Interpunct-separated meta line. */
 function Meta({ items, className }: { items: ReactNode[]; className?: string }) {
@@ -173,8 +183,10 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
   useEffect(() => {
     alive.current = true;
     fetchMore();
-    const un = events.onRunLog(({ runId }) => {
+    const un = events.onRunLog(({ runId, replaced }) => {
       if (runId !== run.id) return;
+      // The full log took the place of the live one: read it from the start.
+      if (replaced) { offset.current = 0; setText(""); setTruncated(false); }
       if (timer.current) return;
       timer.current = setTimeout(() => { timer.current = null; fetchMore(); }, 250);
     });
@@ -215,7 +227,7 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
         actions={
           <>
             {truncated && (
-              <span className="pr-1 text-[11px] text-fg-subtle" title="Showing the last 2 MB. Open the run folder for the full log.">Last 2 MB</span>
+              <span className="pr-1 text-[11px] text-fg-subtle" title="Showing the end of a long log. Open the run folder for all of it.">Last {LOG_CAP / 1024} KB</span>
             )}
             <IconButton label={copied ? "Copied" : "Copy log"} onClick={() => void copyLog()} disabled={!text}>
               {copied ? <Check className="size-4 text-good" /> : <Copy className="size-4" />}
@@ -273,12 +285,11 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
 
 type StepState = "done" | "current" | "pending" | "skipped";
 
-function Timeline({ run, now }: { run: Run; now: number }) {
+function Timeline({ run, now, p }: { run: Run; now: number; p: RunProgress | null }) {
   const idx = run.status === "submitting" || run.status === "waiting_user" ? 0 : run.status === "queued" ? 1 : run.status === "running" ? 2 : 3;
   const terminal = idx === 3;
   const st = statusOf(run.status);
   const kt = kaggleTiming(run, now);
-  const p = useRunProgress(run);
   const finishing = p?.stage === "finishing";
   const steps: { label: string; time?: number | null; state: StepState; tone?: StatusTone; extra?: string }[] = [
     { label: run.status === "waiting_user" ? RUN_STATUS_TEXT.waiting_user : idx === 0 ? "Preparing" : "Prepared", time: run.createdAt, state: idx === 0 ? "current" : "done" },
@@ -336,16 +347,38 @@ function Timeline({ run, now }: { run: Run; now: number }) {
           );
         })}
       </ol>
-      {p?.reason && !terminal && <p className="mt-3 text-xs text-fg-muted">{p.reason}</p>}
+      {/* While live, the reason and the progress bar are on the run card above. */}
       <QueueHelp run={run} className="mt-3" />
-      <RunProgressLine p={p} className="mt-3 max-w-md" />
-      {kt && kt.failures > 0 && (
+      <RunProgressLine p={p} bar={terminal} className="mt-3 max-w-md" />
+      {kt && !terminal && kt.checkedAt != null && (
+        <p className="mt-3 flex items-center gap-2 text-xs text-fg-subtle">
+          <span className="tabular">Kaggle was asked {shortDuration(Math.max(0, now - kt.checkedAt))} ago.</span>
+          <CheckNow runId={run.id} checkedAt={kt.checkedAt} />
+        </p>
+      )}
+      {kt && !terminal && kt.failures > 0 && (
         <p className="mt-4 text-xs leading-relaxed text-fg-subtle" title={kt.lastError ?? undefined}>
           {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. Labmoss keeps retrying with backoff.
         </p>
       )}
     </div>
   );
+}
+
+/** Ask Kaggle now instead of at the next check. Busy until an answer came in. */
+function CheckNow({ runId, checkedAt }: { runId: string; checkedAt: number }) {
+  const [asked, setAsked] = useState<number | null>(null);
+  const busy = asked === checkedAt;
+  useEffect(() => {
+    if (!busy) return;
+    const t = window.setTimeout(() => setAsked(null), 30_000);
+    return () => window.clearTimeout(t);
+  }, [busy]);
+  const ask = () => {
+    setAsked(checkedAt);
+    api.checkRun(runId).then((ok) => { if (!ok) setAsked(null); }).catch(() => setAsked(null));
+  };
+  return <Button size="sm" variant="ghost" loading={busy} onClick={ask}>Check now</Button>;
 }
 
 // ---------- detail ----------
@@ -533,6 +566,7 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
   const [menuOpen, setMenuOpen] = useState(false);
   const live = isLive(run.status);
   const now = useNow(live);
+  const p = useRunProgress(run);
 
   const metricsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pointsRef = useRef(0);
@@ -572,10 +606,10 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
     try { await fn(); } catch (e) { setError(errText(e)); } finally { setBusy(null); }
   };
 
-  // A stopped run on this PC that saved a checkpoint can go on from its step.
+  // A stopped run that saved a checkpoint can go on from its step.
   const [checkpoint, setCheckpoint] = useState<RunCheckpoint | null>(null);
   const [askResume, setAskResume] = useState(false);
-  const canResume = !live && run.backend === "local" && run.status !== "succeeded";
+  const canResume = !live && run.backend !== "colab" && run.status !== "succeeded";
   useEffect(() => {
     let alive = true;
     setCheckpoint(null);
@@ -584,7 +618,7 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
   }, [run.id, canResume]);
   const resume = () => act("resume", async () => {
     const next = await api.launchRun({
-      projectId: run.projectId, backend: "local", command: run.command, gpu: run.gpu,
+      projectId: run.projectId, backend: run.backend, command: run.command, gpu: run.gpu, accelerator: typeof run.handle?.accelerator === "string" ? run.handle.accelerator : undefined,
       chatId: run.chatId ?? undefined, note: title || undefined, resumeFrom: run.id,
       resumeOk: checkpoint && !checkpoint.own ? checkpoint.path : undefined,
     });
@@ -611,10 +645,133 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
 
   const deleting = busy === "delete";
 
+  // The run's actions: on the live run card, or next to the title once it ended.
+  const actions = (
+    <>
+        <Tooltip content="Ask questions about this run, or have it analyzed. Nothing is started or changed." side="bottom" align="end">
+          <Button size="sm" onClick={() => { useRunChat.getState().setRun(run.id); useApp.getState().openPanel("ask"); }}>
+            <MessageCircleQuestion className="size-3.5" /> Ask
+          </Button>
+        </Tooltip>
+        {live && (
+          <Button size="sm" variant="danger" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
+            {busy !== "cancel" && <Square className="size-3.5 fill-current" />} {isStopping(run) ? "End now, without its files" : "Stop run"}
+          </Button>
+        )}
+        {filesMissing(run) && (
+          <Tooltip content="Its files are still on Kaggle. Download them again." side="bottom" align="end">
+            <Button size="sm" loading={busy === "fetch"} disabled={!!busy} onClick={() => act("fetch", async () => { await api.checkRun(run.id); })}>Get results</Button>
+          </Tooltip>
+        )}
+        {checkpoint?.step != null && (
+          <Tooltip content={`Trains only the steps that are left. Checkpoint: ${checkpoint.path}`} side="bottom" align="end">
+            <Button size="sm" loading={busy === "resume"} disabled={!!busy} onClick={() => (checkpoint.own ? void resume() : setAskResume(true))}>
+              {busy !== "resume" && <Play className="size-3.5" />} Resume from step {checkpoint.step.toLocaleString()}
+            </Button>
+          </Tooltip>
+        )}
+        {askResume && checkpoint && (
+          <Modal
+            title="Load this checkpoint?"
+            onClose={() => setAskResume(false)}
+            footer={<>
+              <Button variant="ghost" onClick={() => setAskResume(false)}>Cancel</Button>
+              <Button variant="primary" onClick={() => { setAskResume(false); void resume(); }}>Load and resume</Button>
+            </>}
+          >
+            <p className="text-[13px] text-fg-muted">This file is not in the run's own output folder. Loading a checkpoint can run code, so continue only if you know it.</p>
+            <p className="mt-2 break-all rounded-lg bg-chrome px-3 py-2 font-mono text-xs text-fg">{checkpoint.path}</p>
+          </Modal>
+        )}
+        {run.externalUrl && (
+          <Button size="sm" onClick={openExternal}>
+            <ExternalLink className="size-3.5" /> Open in {where}
+          </Button>
+        )}
+        {hub ? (
+          <Tooltip content={hub.repo ? `Pushed to ${hub.repo}` : "Pushed to the Hugging Face Hub"} side="bottom" align="end">
+            <Button size="sm" onClick={() => void act("hub", () => openUrl(hub.url))}>
+              <ExternalLink className="size-3.5" /> View on the Hub
+            </Button>
+          </Tooltip>
+        ) : !live && (
+          <Tooltip content="Upload the run card, metrics, log and outputs (models, checkpoints) to the project's Hugging Face repo" side="bottom" align="end">
+            <Button
+              size="sm"
+              loading={busy === "push"}
+              disabled={!!busy}
+              onClick={() => act("push", async () => { await api.hfPushRun(run.id); onChanged(await api.getRun(run.id)); })}
+            >
+              {busy !== "push" && <UploadCloud className="size-3.5" />} Push to Hub
+            </Button>
+          </Tooltip>
+        )}
+        <Tooltip content="More actions" align="end" suppress={menuOpen} className="min-w-0">
+          <Popover
+            open={menuOpen}
+            onOpenChange={setMenuOpen}
+            trigger={<MoreHorizontal className="size-4" />}
+            triggerLabel="More actions"
+            triggerSize="icon"
+            triggerRef={moreRef}
+            side="bottom"
+            align="end"
+            panelClass="w-64"
+          >
+            <MenuItem icon={<Play />} label="Run again with changes" hint="Opens New run with this command, to edit or to sweep" onSelect={menu(() => onAgain(run))} />
+            <MenuItem icon={<FolderOpen />} label="Open run folder" disabled={!!busy} onSelect={menu(() => void openFolder())} />
+            {live && (
+              <MenuItem
+                icon={<Ban />}
+                label="Abandon"
+                hint="Stop tracking this run without contacting the backend"
+                disabled={!!busy}
+                onSelect={menu(() => void act("abandon", async () => onChanged(await api.abandonRun(run.id))))}
+              />
+            )}
+            <MenuSeparator />
+            <MenuItem
+              icon={<Trash2 />}
+              tone="danger"
+              label="Delete run…"
+              hint={live ? "Stops tracking it and removes its files" : undefined}
+              disabled={!!busy}
+              onSelect={menu(() => setConfirmDel(true))}
+            />
+          </Popover>
+        </Tooltip>
+    </>
+  );
+  // The backend's own status line. Not the log tail: it changes every few seconds and the card's step
+  // line crossfades on each change; the log is right below.
+  const step = p?.reason || (p ? STAGE_WORD[p.stage] : run.status === "submitting" ? "Preparing" : undefined);
+  const context = [
+    backendLabel(run.backend),
+    usesGpu ? runAccelerator(run) ?? "GPU" : run.backend === "colab" ? null : "CPU only",
+  ].filter(Boolean).join(" · ");
+
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-[1040px] animate-lf-fade space-y-8 px-8 pb-16 pt-1">
+      <div className="mx-auto max-w-[1040px] space-y-8 px-8 pb-16 pt-1">
         <header className="space-y-4">
+          {live ? (
+            <BackgroundRun
+              title={<span title={title || run.command}>{title || run.command}</span>}
+              context={context}
+              status={CARD_STATUS[run.status] ?? "running"}
+              step={step}
+              request={run.status === "waiting_user" ? (run.backend === "colab" ? "Colab is waiting for you to start the notebook" : "Waiting for an action on the backend") : undefined}
+              steps={p?.step != null && p.total ? { done: p.step, total: p.total } : undefined}
+              startedAt={run.startedAt ?? run.createdAt}
+              actions={
+                <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-2">
+                  <span className="mr-auto min-w-0"><CopyId id={run.id} /></span>
+                  {actions}
+                </div>
+              }
+            />
+          ) : (
           <div className="flex items-start gap-4">
             <div className="min-w-0 flex-1">
               <h2
@@ -638,97 +795,12 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
               />
             </div>
             <div className="flex shrink-0 items-center gap-2">
-              <Tooltip content="Ask questions about this run, or have it analyzed. Nothing is started or changed." side="bottom" align="end">
-                <Button size="sm" onClick={() => { useRunChat.getState().setRun(run.id); useApp.getState().openPanel("ask"); }}>
-                  <MessageCircleQuestion className="size-3.5" /> Ask
-                </Button>
-              </Tooltip>
-              {live && (
-                <Button size="sm" variant="danger" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
-                  {busy !== "cancel" && <Square className="size-3.5 fill-current" />} Stop run
-                </Button>
-              )}
-              {checkpoint?.step != null && (
-                <Tooltip content={`Trains only the steps that are left. Checkpoint: ${checkpoint.path}`} side="bottom" align="end">
-                  <Button size="sm" loading={busy === "resume"} disabled={!!busy} onClick={() => (checkpoint.own ? void resume() : setAskResume(true))}>
-                    {busy !== "resume" && <Play className="size-3.5" />} Resume from step {checkpoint.step.toLocaleString()}
-                  </Button>
-                </Tooltip>
-              )}
-              {askResume && checkpoint && (
-                <Modal
-                  title="Load this checkpoint?"
-                  onClose={() => setAskResume(false)}
-                  footer={<>
-                    <Button variant="ghost" onClick={() => setAskResume(false)}>Cancel</Button>
-                    <Button variant="primary" onClick={() => { setAskResume(false); void resume(); }}>Load and resume</Button>
-                  </>}
-                >
-                  <p className="text-[13px] text-fg-muted">This file is not in the run's own output folder. Loading a checkpoint can run code, so continue only if you know it.</p>
-                  <p className="mt-2 break-all rounded-lg bg-chrome px-3 py-2 font-mono text-xs text-fg">{checkpoint.path}</p>
-                </Modal>
-              )}
-              {run.externalUrl && (
-                <Button size="sm" onClick={openExternal}>
-                  <ExternalLink className="size-3.5" /> Open in {where}
-                </Button>
-              )}
-              {hub ? (
-                <Tooltip content={hub.repo ? `Pushed to ${hub.repo}` : "Pushed to the Hugging Face Hub"} side="bottom" align="end">
-                  <Button size="sm" onClick={() => void act("hub", () => openUrl(hub.url))}>
-                    <ExternalLink className="size-3.5" /> View on the Hub
-                  </Button>
-                </Tooltip>
-              ) : !live && (
-                <Tooltip content="Upload the run card, metrics, log and outputs (models, checkpoints) to the project's Hugging Face repo" side="bottom" align="end">
-                  <Button
-                    size="sm"
-                    loading={busy === "push"}
-                    disabled={!!busy}
-                    onClick={() => act("push", async () => { await api.hfPushRun(run.id); onChanged(await api.getRun(run.id)); })}
-                  >
-                    {busy !== "push" && <UploadCloud className="size-3.5" />} Push to Hub
-                  </Button>
-                </Tooltip>
-              )}
-              <Tooltip content="More actions" align="end" suppress={menuOpen} className="min-w-0">
-                <Popover
-                  open={menuOpen}
-                  onOpenChange={setMenuOpen}
-                  trigger={<MoreHorizontal className="size-4" />}
-                  triggerLabel="More actions"
-                  triggerSize="icon"
-                  triggerRef={moreRef}
-                  side="bottom"
-                  align="end"
-                  panelClass="w-64"
-                >
-                  <MenuItem icon={<Play />} label="Run again with changes" hint="Opens New run with this command, to edit or to sweep" onSelect={menu(() => onAgain(run))} />
-                  <MenuItem icon={<FolderOpen />} label="Open run folder" disabled={!!busy} onSelect={menu(() => void openFolder())} />
-                  {live && (
-                    <MenuItem
-                      icon={<Ban />}
-                      label="Abandon"
-                      hint="Stop tracking this run without contacting the backend"
-                      disabled={!!busy}
-                      onSelect={menu(() => void act("abandon", async () => onChanged(await api.abandonRun(run.id))))}
-                    />
-                  )}
-                  <MenuSeparator />
-                  <MenuItem
-                    icon={<Trash2 />}
-                    tone="danger"
-                    label="Delete run…"
-                    hint={live ? "Stops tracking it and removes its files" : undefined}
-                    disabled={!!busy}
-                    onSelect={menu(() => setConfirmDel(true))}
-                  />
-                </Popover>
-              </Tooltip>
+              {actions}
             </div>
           </div>
+          )}
 
-          {(run.status === "failed" || run.status === "lost") && (
+          {(run.status === "failed" || run.status === "lost" || run.status === "diverged") && (
             <section aria-label="Why it failed" className="rounded-lg bg-surface px-4 py-3 shadow-sheet empty:hidden">
               <FailureDetails runId={run.id} />
             </section>
@@ -757,7 +829,7 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
           )}
 
           <div className="pt-2">
-            <Timeline run={run} now={now} />
+            <Timeline run={run} now={now} p={p} />
           </div>
 
           {(run.chatId || (run.backend === "kaggle" && run.gpu && !railOpen)) && (

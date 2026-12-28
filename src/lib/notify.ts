@@ -6,7 +6,9 @@
 // Settings toggle applies immediately.
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api, events, type Message, type Run } from "./api";
-import { findChat, runLabel, useLive } from "./status";
+import { toast } from "sonner";
+import { findChat, openRunAnywhere, runLabel, useLive } from "./status";
+import { useApp } from "./store";
 
 export const NOTHING_NEW = "NOTHING_NEW";
 const APPROVAL_GRACE_MS = 6000;
@@ -126,6 +128,26 @@ export function startNotifications(): () => void {
       } catch { /* keep generic wording */ }
       await notify(`Labmoss · ${await chatTitle(s.chatId)}`, `The agent is waiting for your approval to run ${what}.`);
     }, APPROVAL_GRACE_MS));
+  }));
+
+  // In the app: a run that was live in this session and ends gets a toast with a way to it, unless its
+  // page is already open. Only runs seen live here, so old runs never toast on start.
+  const liveRuns = new Set<string>();
+  const toasted = new Set<string>();
+  unsubs.push(events.onRunUpdate(async (r: Run) => {
+    if (r.status === "running" || r.status === "queued") { liveRuns.add(r.id); return; }
+    if (!liveRuns.has(r.id) || toasted.has(r.id) || unfocused()) return;
+    if (r.status !== "failed" && r.status !== "succeeded" && r.status !== "diverged" && r.status !== "cancelled") return;
+    toasted.add(r.id);
+    const app = useApp.getState();
+    if (app.view === "runs" && app.runId === r.id) return;
+    if (!(await enabled())) return;
+    const what = plainSnippet(runLabel(r) || r.command, 80);
+    const open = { label: "Open", onClick: () => { void openRunAnywhere(r); } };
+    if (r.status === "failed") toast.error("Run failed", { description: what, action: open });
+    else if (r.status === "diverged") toast.warning("Run ended with NaN loss", { description: what, action: open });
+    else if (r.status === "cancelled") toast("Run stopped", { description: what, action: open });
+    else toast.success("Run finished", { description: what, action: open });
   }));
 
   unsubs.push(events.onRunUpdate(async (r: Run) => {

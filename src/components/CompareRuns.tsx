@@ -1,18 +1,23 @@
-// Several runs next to each other: what each one changed, its results with the best marked, and every
-// metric as one chart with a line per run.
+// Several runs next to each other: what each one changed, its results with the best marked, the final
+// value of each metric as chatcn bars (best run in full colour), and every metric as one chart with a
+// line per run.
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { api, errText, type MetricPoint, type Run } from "../lib/api";
 import { commandDiffs, lowerIsBetter } from "../lib/sweep";
 import { isTerminalRun, runLabel, RUN_STATUS_TEXT } from "../lib/status";
 import { useApp } from "../lib/store";
-import { AXIS_TEXT, CHART_PAD as PAD, ChartTip, TipRow, downsample, fmtTick, niceStep, ticks, useWidth, type Pt } from "./chart";
+import { Chart } from "@/components/ui/chatcn/chart";
+import { AXIS_TEXT, CHART_PAD as PAD, CROSSHAIR, ChartTip, GRID_LINE, LINE_W, TipRow, downsample, fmtTick, niceStep, ticks, useWidth, type Pt } from "./chart";
 import { fmtMetric, metricOrder } from "./MetricChart";
 import { Dot, ErrorNote, SectionHeader, Skeleton, cn, formatDuration, type StatusTone, FOCUS_RING } from "./ui";
 
-const toneOf = (r: Run): StatusTone => (!isTerminalRun(r.status) ? "live" : r.status === "succeeded" ? "good" : r.status === "failed" || r.status === "lost" ? "bad" : "neutral");
+const toneOf = (r: Run): StatusTone => (!isTerminalRun(r.status) ? "live" : r.status === "succeeded" ? "good" : r.status === "failed" || r.status === "lost" || r.status === "diverged" ? "bad" : "neutral");
 
-/** One clearly different hue per run, readable on the light and the dark theme. */
-const RUN_COLORS = ["#7f86f5", "#e08a3c", "#2fa58a", "#d4579a", "#3f9ade", "#b0962a", "#a05fd6", "#d85f4c"];
+/** One clearly different hue per run: chatcn's chart palette, then two deeper mixes of it for runs 7 and 8. */
+const RUN_COLORS = [
+  "var(--chatcn-chart-1)", "var(--chatcn-chart-2)", "var(--chatcn-chart-3)", "var(--chatcn-chart-4)", "var(--chatcn-chart-5)", "var(--chatcn-chart-6)",
+  "color-mix(in oklab, var(--chatcn-chart-1) 55%, var(--chatcn-fg))", "color-mix(in oklab, var(--chatcn-chart-2) 55%, var(--chatcn-fg))",
+];
 const seriesColor = (i: number) => RUN_COLORS[i % RUN_COLORS.length];
 
 const H = 180;
@@ -63,15 +68,15 @@ function Overlay({ metric, lines, names }: { metric: string; lines: Line[]; name
           >
             {g.yt.map((t) => (
               <g key={t}>
-                <line x1={PAD.l} x2={W - PAD.r} y1={g.sy(t)} y2={g.sy(t)} stroke="var(--lf-border)" strokeWidth={1} />
+                <line x1={PAD.l} x2={W - PAD.r} y1={g.sy(t)} y2={g.sy(t)} {...GRID_LINE} />
                 <text x={PAD.l - 6} y={g.sy(t) + 3.5} textAnchor="end" {...AXIS_TEXT}>{fmtTick(t, g.ystep)}</text>
               </g>
             ))}
             {g.xt.map((t) => <text key={t} x={g.sx(t)} y={H - 6} textAnchor={g.sx(t) > W - PAD.r - 16 ? "end" : "middle"} {...AXIS_TEXT}>{t.toLocaleString()}</text>)}
-            {g.paths.map((d, i) => <path key={lines[i].run} d={d} fill="none" stroke={seriesColor(lines[i].run)} strokeWidth={1.5} strokeLinejoin="round" />)}
+            {g.paths.map((d, i) => <path key={lines[i].run} d={d} fill="none" stroke={seriesColor(lines[i].run)} strokeWidth={LINE_W} strokeLinejoin="round" strokeLinecap="round" />)}
             {lines.map((l, i) => l.pts.length === 1 && <circle key={l.run} cx={g.sx(l.pts[0].x)} cy={g.sy(l.pts[0].y)} r={3} fill={seriesColor(lines[i].run)} />)}
-            {hover != null && <line x1={hover} x2={hover} y1={PAD.t} y2={H - PAD.b} stroke="var(--lf-fg-subtle)" strokeWidth={1} strokeDasharray="2 3" />}
-            {at?.map((p, i) => p && <circle key={lines[i].run} cx={g.sx(p.x)} cy={g.sy(p.y)} r={3} fill={seriesColor(lines[i].run)} />)}
+            {hover != null && <line x1={hover} x2={hover} y1={PAD.t} y2={H - PAD.b} {...CROSSHAIR} />}
+            {at?.map((p, i) => p && <circle key={lines[i].run} cx={g.sx(p.x)} cy={g.sy(p.y)} r={3.5} fill={seriesColor(lines[i].run)} stroke="var(--chatcn-card)" strokeWidth={2} />)}
           </svg>
         )}
         {hover != null && at && (
@@ -91,6 +96,50 @@ function line(points: MetricPoint[], key: string): Pt[] {
   const pts = own.map((p, i) => ({ x: stepped ? p.step : i, y: p.value }));
   if (stepped) pts.sort((a, b) => a.x - b.x);
   return downsample(pts, MAX_POINTS);
+}
+
+/** Category names must be unique for the chart; repeated run names get their place in the list. */
+function uniqueNames(names: string[]): string[] {
+  // A name used once keeps it; numbered labels skip those and each other ("a", "a", "a (1)" gives
+  // "a (2)", "a (3)", "a (1)"), so no two labels are the same.
+  const once = new Set(names.filter((n) => names.indexOf(n) === names.lastIndexOf(n)));
+  const used = new Set<string>();
+  const next = new Map<string, number>();
+  return names.map((n) => {
+    let label = n;
+    if (!once.has(n)) {
+      let k = next.get(n) ?? 0;
+      do { k += 1; label = `${n} (${k})`; } while (once.has(label) || used.has(label));
+      next.set(n, k);
+    }
+    used.add(label);
+    return label;
+  });
+}
+
+/** The final value of one metric per run as horizontal chatcn bars, the best run highlighted. */
+function FinalBars({ metric, names, values }: { metric: string; names: string[]; values: (number | null)[] }) {
+  const low = lowerIsBetter(metric);
+  const labels = uniqueNames(names);
+  const data = labels.map((label, i) => ({ label, value: values[i] }));
+  const finite = values.filter((v): v is number => v != null);
+  if (finite.length < 2) return null;
+  const top = new Set(finite).size > 1 ? (low ? Math.min(...finite) : Math.max(...finite)) : null;
+  const winner = top == null ? undefined : labels[values.indexOf(top)];
+  return (
+    <Chart
+      type="bar"
+      layout="horizontal"
+      title={<span className="font-mono">{metric}</span>}
+      description={low ? "Lower is better" : "Higher is better"}
+      data={data}
+      series={[{ key: "value", label: metric }]}
+      format={fmtMetric}
+      highlight={winner}
+      height={Math.max(72, data.length * 30)}
+      summary={`${metric}, last value per run. ${winner ? `Best: ${winner}, ${fmtMetric(top as number)}.` : "No single best run."}`}
+    />
+  );
 }
 
 export default function CompareRuns({ runs }: { runs: Run[] }) {
@@ -189,6 +238,14 @@ export default function CompareRuns({ runs }: { runs: Run[] }) {
         {table.length > shown.length && <p className="pt-2 text-xs text-fg-subtle">{table.length - shown.length} more metrics are in the charts below.</p>}
         {loaded && !metrics.length && <p className="pt-3 text-xs text-fg-subtle">None of these runs reported metrics.</p>}
       </section>
+      {loaded && shown.some((m) => m.cells.filter((c) => c.last != null).length > 1) && (
+        <section>
+          <SectionHeader title="Final values" description="The last value each run reported. The best run is drawn in full colour." />
+          <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(360px, 100%), 1fr))" }}>
+            {shown.map((m) => <FinalBars key={m.k} metric={m.k} names={names} values={m.cells.map((c) => c.last)} />)}
+          </div>
+        </section>
+      )}
       {metrics.length > 0 && (
         <section>
           <SectionHeader title="Curves" />

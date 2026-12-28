@@ -61,7 +61,7 @@ export default function SkillsPage() {
         />
       </div>
       <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
-        <div key={tab} {...underlineTabPanelProps(TAB_ID, tab)} className="mx-auto max-w-[1040px] animate-lf-fade space-y-4 px-8 pb-16 pt-5 focus:outline-none">
+        <div key={tab} {...underlineTabPanelProps(TAB_ID, tab)} className="mx-auto max-w-[1040px] space-y-4 px-8 pb-16 pt-5 focus:outline-none">
           <RenamedNotice />
           {tab === "skills"
             ? <SkillsTab key={installed} newSignal={newSignal} />
@@ -103,8 +103,8 @@ type SkillEditor =
   | { mode: "edit"; skill: Skill };
 
 function SkillsTab({ newSignal }: { newSignal: number }) {
-  const projectId = useApp((s) => s.projectId);
-  const projectName = useApp((s) => s.projects.find((p) => p.id === s.projectId)?.name ?? null);
+  const projectId = useApp((s) => (s.projectOpen ? s.projectId : null));
+  const projectName = useApp((s) => (s.projectOpen ? s.projects.find((p) => p.id === s.projectId)?.name ?? null : null));
   const [skills, setSkills] = useState<Skill[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editor, setEditor] = useState<SkillEditor | null>(null);

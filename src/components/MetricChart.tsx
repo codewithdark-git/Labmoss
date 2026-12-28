@@ -6,7 +6,7 @@ import { lowerIsBetter } from "../lib/sweep";
 import { useMemo, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import type { MetricPoint } from "../lib/api";
 import { EmptyState, ErrorNote, SectionHeader, Toggle } from "./ui";
-import { AXIS_TEXT, CHART_PAD, ChartTip, TipRow, downsample, fmtTick, niceStep, ticks, useWidth, type Pt } from "./chart";
+import { AXIS_TEXT, CHART_PAD, CROSSHAIR, ChartTip, GRID_LINE, LINE_W, SERIES_COLORS, TipRow, downsample, fmtTick, niceStep, ticks, useWidth, type Pt } from "./chart";
 
 // The chart kit moved to chart.tsx; re-exported for old imports.
 export { AXIS_TEXT, ChartTip, Legend, SERIES_COLORS, TipRow, downsample, niceStep, seriesColor, ticks, useWidth, type Pt } from "./chart";
@@ -30,6 +30,8 @@ const PAD = CHART_PAD;
 const MAX_POINTS = 2000;
 const SMOOTH_WEIGHT = 0.6;
 const SMOOTH_KEY = "lf.metrics.smooth";
+/** chatcn's first series colour, so these charts match the chatcn ones elsewhere. */
+const LINE = SERIES_COLORS[0];
 
 export function fmtMetric(v: number): string {
   if (!Number.isFinite(v)) return String(v);
@@ -183,13 +185,13 @@ function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
             onMouseMove={onMove} onMouseLeave={() => setHover(null)}
             onKeyDown={onKey} onBlur={() => setHover(null)}
             tabIndex={0}
-            className="block cursor-crosshair select-none overflow-visible rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            className="block cursor-crosshair select-none overflow-visible rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lf-ring)]"
             role="img"
             aria-label={`${s.key}: ${s.total} point${s.total === 1 ? "" : "s"}, latest ${s.last != null ? fmtMetric(s.last) : "none"}. Use the arrow keys to read values.`}
           >
             {geom.yt.map((t) => (
               <g key={`y${t}`}>
-                <line x1={PAD.l} x2={W - PAD.r} y1={geom.sy(t)} y2={geom.sy(t)} stroke="var(--lf-border)" strokeWidth={1} shapeRendering="crispEdges" />
+                <line x1={PAD.l} x2={W - PAD.r} y1={geom.sy(t)} y2={geom.sy(t)} {...GRID_LINE} />
                 <text x={PAD.l - 8} y={geom.sy(t) + 3.5} textAnchor="end" {...AXIS_TEXT}>{fmtTick(t, geom.ystep)}</text>
               </g>
             ))}
@@ -197,33 +199,33 @@ function SmallChart({ s, smooth }: { s: Series; smooth: boolean }) {
               <text key={`x${t}`} x={geom.sx(t)} y={H - 4} textAnchor={geom.sx(t) > W - PAD.r - 16 ? "end" : "middle"} {...AXIS_TEXT}>{fmtMetric(t)}</text>
             ))}
             <path
-              d={geom.raw} fill="none" stroke="var(--lf-accent)"
+              d={geom.raw} fill="none" stroke={LINE}
               strokeOpacity={showSmooth ? 0.25 : 1}
-              strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round"
-              className="transition-[stroke-opacity] duration-200"
+              strokeWidth={LINE_W} strokeLinejoin="round" strokeLinecap="round"
+              className="transition-[stroke-opacity] duration-200 ease-out motion-reduce:transition-none"
             />
             {showSmooth && (
-              <path d={geom.smoothPath} fill="none" stroke="var(--lf-accent)" strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
+              <path d={geom.smoothPath} fill="none" stroke={LINE} strokeWidth={LINE_W} strokeLinejoin="round" strokeLinecap="round" />
             )}
-            {pts.length === 1 && <circle cx={geom.sx(pts[0].x)} cy={geom.sy(pts[0].y)} r={3} fill="var(--lf-accent)" />}
+            {pts.length === 1 && <circle cx={geom.sx(pts[0].x)} cy={geom.sy(pts[0].y)} r={3} fill={LINE} />}
             {hp && (
               <g pointerEvents="none">
-                <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} stroke="var(--lf-border-strong)" strokeWidth={1} shapeRendering="crispEdges" />
-                <circle cx={hx} cy={geom.sy(hs ?? hp.y)} r={3.5} fill="var(--lf-accent)" stroke="var(--lf-bg)" strokeWidth={1.5} />
+                <line x1={hx} x2={hx} y1={PAD.t} y2={H - PAD.b} {...CROSSHAIR} />
+                <circle cx={hx} cy={geom.sy(hs ?? hp.y)} r={3.5} fill={LINE} stroke="var(--chatcn-card)" strokeWidth={2} />
               </g>
             )}
           </svg>
         )}
         {hp && geom && width > 0 && (
           <ChartTip x={hx} width={W}>
-            <div className="text-fg-subtle">{s.usesStep ? "Step" : "Point"} {fmtMetric(hp.x)}</div>
+            <div className="text-chatcn-fg-subtle">{s.usesStep ? "Step" : "Point"} {fmtMetric(hp.x)}</div>
             {hs != null ? (
               <>
-                <TipRow color="var(--lf-accent)" label="Smoothed" value={fmtMetric(hs)} />
+                <TipRow color={LINE} label="Smoothed" value={fmtMetric(hs)} />
                 <TipRow color="transparent" label="Raw" value={fmtMetric(hp.y)} />
               </>
             ) : (
-              <TipRow color="var(--lf-accent)" value={fmtMetric(hp.y)} />
+              <TipRow color={LINE} value={fmtMetric(hp.y)} />
             )}
           </ChartTip>
         )}

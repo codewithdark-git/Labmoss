@@ -29,3 +29,7 @@ test("commands are compared by their settings", () => {
   assert.deepEqual(commandDiffs(["python a.py --x 1", "python a.py --x 1"]), ["", ""]);
   assert.ok(lowerIsBetter("val_loss") && lowerIsBetter("WER") && !lowerIsBetter("accuracy"));
 });
+
+test("code after python -c is compared as one thing", () => {
+  assert.deepEqual(commandDiffs(['python -c "print(1)"', 'python -c "print(2)"']), ["print(1)", "print(2)"]);
+});

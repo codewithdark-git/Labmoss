@@ -276,7 +276,7 @@ function AgentPage({ id }: { id: string }) {
 
 // ---------- finished runs ----------
 
-const TONE: Partial<Record<RunStatus, StatusTone>> = { succeeded: "good", failed: "bad", lost: "bad" };
+const TONE: Partial<Record<RunStatus, StatusTone>> = { succeeded: "good", diverged: "bad", failed: "bad", lost: "bad" };
 
 function FinishedPage({ project }: { project: Project }) {
   const { value, error } = useProjectRuns(project.id);

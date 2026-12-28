@@ -1,20 +1,27 @@
-// Research memory for the current project: the goal that drives AutoResearch, every archived
-// experiment with its metric (keep or discard is decided by the metric), a progress plot of
-// best-so-far over time, and the lessons that are shown to every future agent chat.
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
+// Research memory for the current project: AutoResearch at work (chatcn ResearchProgress), the goal
+// that drives it, a chatcn line chart of best-so-far over the experiments, every archived experiment
+// as a chatcn EvalResults case (keep or discard is decided by the metric), and the lessons that are
+// shown to every future agent chat.
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ChevronRight, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   api, errText, events,
-  type Experiment, type Lesson, type Project, type ResearchGoal, type ResearchOverview, type Strategy,
+  type Chat, type ChatStatus, type Experiment, type Lesson, type Project, type ResearchGoal, type ResearchOverview, type Run, type Strategy,
 } from "../lib/api";
 import { useApp } from "../lib/store";
 import { EXPERIMENT_STATUS } from "../lib/labels";
+import { lowerIsBetter } from "../lib/sweep";
+import { isBusy, runLabel, useLive } from "../lib/status";
 import {
   Button, Collapse, EmptyState, ErrorNote, Field, IconButton, InlineConfirm, Input, PageHeader, RelTime, SectionHeader, Segmented, Skeleton, Stat,
   Status, Textarea, Toggle, Tooltip, cn, useDisclosure, FOCUS_RING, REVEAL,
 } from "../components/ui";
-import { AXIS_TEXT, CHART_PAD, ChartTip, Legend, SERIES_COLORS, TipRow, fmtTick, niceStep, ticks, useWidth } from "../components/chart";
 import { fmtMetric } from "../components/MetricChart";
+import { Chart } from "@/components/ui/chatcn/chart";
+import { EvalResults, type EvalCase, type EvalLabels } from "@/components/ui/chatcn/eval-results";
+import {
+  ResearchProgress, type ResearchCurrent, type ResearchPhase, type ResearchPlanStep,
+} from "@/components/ui/chatcn/research-progress";
 
 type Direction = ResearchGoal["direction"];
 type ExpStatus = Experiment["status"];
@@ -28,13 +35,6 @@ const better = (a: number, b: number, dir: Direction) => (dir === "min" ? a < b 
 const absTime = (ms: number) => new Date(ms).toLocaleString();
 
 const signed = (d: number) => `${d > 0 ? "+" : d < 0 ? "−" : ""}${fmtMetric(Math.abs(d))}`;
-
-function ExperimentStatus({ status, className }: { status: ExpStatus; className?: string }) {
-  const st = statusOf(status);
-  return <Status tone={st.tone} className={className}>{st.label}</Status>;
-}
-
-/** Secondary row action: hidden until the row is hovered or holds focus, then fades in. */
 
 const unset = <span className="font-normal text-fg-subtle">Not set</span>;
 const dash = <span className="font-sans font-normal text-fg-subtle">–</span>;
@@ -60,6 +60,8 @@ export default function ResearchPage() {
 
 function ResearchView({ project }: { project: Project }) {
   const [overview, setOverview] = useState<ResearchOverview | null>(null);
+  // Runs give each experiment its run time; without them the column stays empty.
+  const [runs, setRuns] = useState<Run[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const alive = useRef(true);
@@ -67,9 +69,10 @@ function ResearchView({ project }: { project: Project }) {
   const load = useCallback(async () => {
     setRefreshing(true);
     try {
-      const o = await api.researchOverview(project.id);
+      const [o, rs] = await Promise.all([api.researchOverview(project.id), api.listRuns(project.id).catch(() => null)]);
       if (!alive.current) return;
       setOverview(o);
+      if (rs) setRuns(rs);
       setLoadError(null);
     } catch (e) {
       if (alive.current) setLoadError(errText(e));
@@ -99,8 +102,8 @@ function ResearchView({ project }: { project: Project }) {
   }, [load, project.id]);
 
   const goal = overview ? overview.goal ?? null : project.settings?.goal ?? null;
-  const direction: Direction = goal?.direction ?? "max";
   const metricName = goal?.metric || "metric";
+  const direction: Direction = goal?.direction ?? (lowerIsBetter(metricName) ? "min" : "max");
   const spinning = refreshing && !!overview;
 
   return (
@@ -123,6 +126,7 @@ function ResearchView({ project }: { project: Project }) {
       />
       <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-[1040px] animate-lf-fade space-y-8 px-8 pb-16 pt-2">
+          <AutoResearchLive projectId={project.id} experiments={overview?.experiments ?? []} metricName={metricName} />
           {loadError && <ErrorNote error={`Could not load research memory: ${loadError.replace(/\.$/, "")}. Try Refresh.`} />}
           <GoalSection project={project} goal={goal} loaded={!!overview || !!loadError} onSaved={() => void load()} />
           {!overview && !loadError ? (
@@ -131,7 +135,7 @@ function ResearchView({ project }: { project: Project }) {
             <>
               <ProgressSection overview={overview} goal={goal} direction={direction} />
               <NextStepSection overview={overview} />
-              <ExperimentsSection overview={overview} direction={direction} metricName={metricName} onChanged={() => void load()} />
+              <ExperimentsSection overview={overview} direction={direction} metricName={metricName} runs={runs} onChanged={() => void load()} />
               <LessonsSection projectId={project.id} lessons={overview.lessons} experiments={overview.experiments} onChanged={() => void load()} />
             </>
           ) : null}
@@ -420,6 +424,126 @@ function GoalSection({
   );
 }
 
+// ---------- AutoResearch, live ----------
+
+// What an AutoResearch turn is doing, in ResearchProgress' four phases: choose, work on the code, wait
+// for the run, record the result. The chat status is the only source, so nothing here is guessed.
+const AR_PHASE_LABELS: Record<ResearchPhase, string> = { planning: "Plan", searching: "Work", reading: "Run", writing: "Record" };
+const AR_VERBS: Record<ResearchPhase, string> = {
+  planning: "Choosing the next step", searching: "Working", reading: "Waiting for the run", writing: "Recording the result",
+};
+const AR_KIND: Record<ResearchPhase, ResearchCurrent["kind"]> = { planning: "plan", searching: "search", reading: "plan", writing: "write" };
+
+function arPhase(s: ChatStatus): ResearchPhase {
+  if (s.state === "waiting_run" || /launch_run|run_status/.test(s.message)) return "reading";
+  if (/record_experiment/.test(s.message)) return "writing";
+  if (s.state === "thinking") return "planning";
+  return "searching";
+}
+
+const arLive = (s?: ChatStatus) => !!s && (isBusy(s.state) || s.state === "waiting_run");
+
+/** Every AutoResearch chat of the project that is working right now, as chatcn ResearchProgress. */
+function AutoResearchLive({ projectId, experiments, metricName }: { projectId: string; experiments: Experiment[]; metricName: string }) {
+  const chats = useLive((s) => s.chats);
+  const byChat = useLive((s) => s.byChat);
+  const live = useMemo(
+    () => Object.values(chats).filter((c) => c.projectId === projectId && c.autoresearch && arLive(byChat[c.id])),
+    [chats, byChat, projectId],
+  );
+  const index = useMemo(() => {
+    const chron = [...experiments].sort((a, b) => a.createdAt - b.createdAt);
+    return new Map(chron.map((e, i) => [e.id, i + 1]));
+  }, [experiments]);
+  if (!live.length) return null;
+  return (
+    <section aria-label="AutoResearch at work" className="space-y-3">
+      {live.map((c) => (
+        <AutoResearchCard key={c.id} chat={c} status={byChat[c.id] as ChatStatus} experiments={experiments} index={index} metricName={metricName} />
+      ))}
+    </section>
+  );
+}
+
+function AutoResearchCard({
+  chat, status, experiments, index, metricName,
+}: { chat: Chat; status: ChatStatus; experiments: Experiment[]; index: Map<string, number>; metricName: string }) {
+  const openChat = useApp((s) => s.openChat);
+  const runs = useLive((s) => s.runs);
+  const [startedAt, setStartedAt] = useState<number | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+  // The run this chat is waiting for, if any: the newest live run it launched.
+  const run = useMemo(
+    () => Object.values(runs).filter((r) => r.chatId === chat.id).sort((a, b) => b.createdAt - a.createdAt)[0] ?? null,
+    [runs, chat.id],
+  );
+  // Started when the user last asked: the AutoResearch loop runs from that message on.
+  useEffect(() => {
+    let alive = true;
+    api.getMessages(chat.id)
+      .then((ms) => {
+        const asked = [...ms].reverse().find((m) => m.role === "user" && !m.hidden);
+        if (alive && asked) setStartedAt(asked.createdAt);
+      })
+      .catch(() => { /* no start time: the elapsed counter is left out */ });
+    return () => { alive = false; };
+  }, [chat.id]);
+
+  const phase = arPhase(status);
+  const runText = run ? runLabel(run) || run.command : null;
+  const current: ResearchCurrent | undefined = phase === "reading" && runText
+    ? { kind: AR_KIND.reading, text: runText }
+    // "Thinking" only repeats the phase, so the line keeps just the verb then.
+    : status.message && !/^thinking$/i.test(status.message.trim()) ? { kind: AR_KIND[phase], text: status.message } : undefined;
+  // The last experiments this chat archived, then the one in progress.
+  const plan: ResearchPlanStep[] = [
+    ...experiments
+      .filter((e) => e.chatId === chat.id)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(-4)
+      .map((e) => ({
+        id: e.id,
+        status: "done" as const,
+        title: (
+          <>
+            <span className="tabular text-fg-subtle">#{index.get(e.id)}</span> {e.hypothesis || "No hypothesis recorded"}
+            <span className="text-fg-subtle"> · {e.doubt ? "Unverified" : statusOf(e.status).label}{isNum(e.metric) ? `, ${metricName} ${fmtMetric(e.metric)}` : ""}</span>
+          </>
+        ),
+      })),
+    { id: "now", status: "active", title: runText ? <>Running <span className="font-mono text-[12px]">{runText}</span></> : "Next experiment" },
+  ];
+  const stop = isBusy(status.state)
+    ? () => { setError(null); api.stopTurn(chat.id).catch((e) => setError(`Could not stop AutoResearch: ${errText(e)}`)); }
+    : undefined;
+
+  return (
+    <div className="space-y-2">
+      <ResearchProgress
+        status="running"
+        phase={phase}
+        phaseLabels={AR_PHASE_LABELS}
+        liveLabels={AR_VERBS}
+        current={current}
+        plan={plan}
+        startedAt={startedAt}
+        onCancel={stop}
+        title={
+          <button
+            type="button"
+            onClick={() => openChat(chat.id)}
+            title="Open the chat"
+            className={`rounded-md text-left underline-offset-2 hover:underline ${FOCUS_RING}`}
+          >
+            AutoResearch in “{chat.title || "Untitled chat"}”
+          </button>
+        }
+      />
+      <ErrorNote error={error} />
+    </div>
+  );
+}
+
 // ---------- progress ----------
 
 function ProgressSection({ overview, goal, direction }: { overview: ResearchOverview; goal: ResearchGoal | null; direction: Direction }) {
@@ -435,13 +559,14 @@ function ProgressSection({ overview, goal, direction }: { overview: ResearchOver
     if (byId && isNum(byId.metric)) return byId.metric;
     let b: number | null = null;
     for (const e of exps) {
-      if ((e.status === "keep" || e.status === "baseline") && isNum(e.metric) && (b == null || better(e.metric, b, direction))) b = e.metric;
+      if ((e.status === "keep" || e.status === "baseline") && !e.doubt && isNum(e.metric) && (b == null || better(e.metric, b, direction))) b = e.metric;
     }
     return b;
   }, [exps, overview.bestId, direction]);
 
-  const baseline = isNum(goal?.baseline) ? goal.baseline : exps.find((e) => e.status === "baseline" && isNum(e.metric))?.metric ?? null;
-  const target = isNum(goal?.target) ? goal.target : null;
+  const baseline = isNum(goal?.baseline) ? goal.baseline : exps.find((e) => e.status === "baseline" && !e.doubt && isNum(e.metric))?.metric ?? null;
+  // In the unit the runs report: 90.5 in the goal is 0.905 when they print fractions.
+  const target = isNum(overview.target) ? overview.target : isNum(goal?.target) ? goal.target : null;
   const delta = best != null && baseline != null ? best - baseline : null;
   const improved = delta != null && delta !== 0 && better(best as number, baseline as number, direction);
   const metricName = goal?.metric || "metric";
@@ -463,10 +588,10 @@ function ProgressSection({ overview, goal, direction }: { overview: ResearchOver
       ) : (
         <div className="space-y-4">
           <dl className="flex flex-wrap gap-x-8 gap-y-4">
-            <Stat dl label={<>Best <span className="font-mono">{metricName}</span></>} value={best != null ? fmtMetric(best) : dash} />
+            {/* The best value itself is the chart's headline. */}
             <Stat
               dl
-              label="Versus baseline"
+              label={<>Best versus baseline</>}
               hint={baseline != null ? `Baseline ${fmtMetric(baseline)}` : "No baseline yet"}
               value={delta == null ? dash
                 : delta === 0 ? <span className="font-normal text-fg-muted">No change</span>
@@ -487,264 +612,169 @@ function ProgressSection({ overview, goal, direction }: { overview: ResearchOver
   );
 }
 
-interface ChartPt { idx: number; exp: Experiment; y: number | null; bestSoFar: number | null }
-
-const CH = 240;
-// Same padding as MetricChart so gridlines line up across the two charts.
-const CPAD = CHART_PAD;
-const KEPT_COLOR = SERIES_COLORS[0];
-const OTHER_COLOR = "var(--lf-fg-subtle)";
-
+/** Best so far after each experiment, and each experiment's own value, as a chatcn line chart. */
 function ProgressChart({
   experiments, direction, target, metricName,
 }: { experiments: Experiment[]; direction: Direction; target: number | null; metricName: string }) {
-  const [ref, width] = useWidth<HTMLDivElement>();
-  const [hover, setHover] = useState<number | null>(null);
-  const W = Math.max(260, width);
-
-  const pts = useMemo<ChartPt[]>(() => {
+  const rows = useMemo(() => {
     const chron = [...experiments].sort((a, b) => a.createdAt - b.createdAt);
     let best: number | null = null;
     return chron.map((exp, i) => {
       const y = isNum(exp.metric) ? exp.metric : null;
-      if (y != null && (exp.status === "keep" || exp.status === "baseline") && (best == null || better(y, best, direction))) best = y;
-      return { idx: i + 1, exp, y, bestSoFar: best };
+      if (y != null && !exp.doubt && (exp.status === "keep" || exp.status === "baseline") && (best == null || better(y, best, direction))) best = y;
+      return { label: `#${i + 1}`, best, result: y };
     });
   }, [experiments, direction]);
 
-  const geom = useMemo(() => {
-    const ys = pts.map((p) => p.y).filter(isNum);
-    if (target != null) ys.push(target);
-    if (!ys.length) return null;
-    const n = pts.length;
-    let x0 = 1, x1 = Math.max(1, n);
-    if (x0 === x1) { x0 = 0; x1 = 2; }
-    let y0 = Math.min(...ys), y1 = Math.max(...ys);
-    if (y0 === y1) { const d = Math.abs(y0) * 0.1 || 1; y0 -= d; y1 += d; }
-    const ystep = niceStep(y0, y1, 4);
-    if (ystep > 0) { y0 = Math.floor(y0 / ystep) * ystep; y1 = Math.ceil(y1 / ystep) * ystep; }
-    const iw = W - CPAD.l - CPAD.r, ih = CH - CPAD.t - CPAD.b;
-    // 8px inset left and right so the first and last dots are not clipped.
-    const sx = (x: number) => CPAD.l + 8 + ((x - x0) / (x1 - x0)) * (iw - 16);
-    const sy = (y: number) => CPAD.t + (1 - (y - y0) / (y1 - y0)) * ih;
-
-    // Running best as a step line: flat until the next improvement, then a vertical jump.
-    let d = "";
-    let last: number | null = null;
-    for (const p of pts) {
-      if (p.bestSoFar == null) continue;
-      if (last == null) d = `M${sx(p.idx).toFixed(1)},${sy(p.bestSoFar).toFixed(1)}`;
-      else if (p.bestSoFar !== last) d += `H${sx(p.idx).toFixed(1)}V${sy(p.bestSoFar).toFixed(1)}`;
-      last = p.bestSoFar;
-    }
-    if (d) d += `H${sx(pts[pts.length - 1].idx).toFixed(1)}`;
-
-    const xt = ticks(x0, x1, Math.max(1, niceStep(x0, x1, Math.max(2, Math.floor(iw / 70))))).filter((t) => Number.isInteger(t) && t >= 1 && t <= n);
-    return { sx, sy, bestPath: d, yt: ticks(y0, y1, ystep), ystep, xt };
-  }, [pts, target, W]);
-
-  const nearest = (px: number) => {
-    if (!geom || !pts.length) return null;
-    let bi = 0, bd = Infinity;
-    pts.forEach((p, i) => {
-      const dd = Math.abs(geom.sx(p.idx) - px);
-      if (dd < bd) { bd = dd; bi = i; }
-    });
-    return bi;
-  };
-  const onMove = (e: MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width) setHover(nearest(((e.clientX - rect.left) / rect.width) * W));
-  };
-  const onKey = (e: KeyboardEvent<SVGSVGElement>) => {
-    if (!pts.length) return;
-    let next: number | null = null;
-    if (e.key === "ArrowRight") next = Math.min(pts.length - 1, (hover ?? -1) + 1);
-    else if (e.key === "ArrowLeft") next = Math.max(0, (hover ?? pts.length) - 1);
-    else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = pts.length - 1;
-    else if (e.key === "Escape") { setHover(null); return; }
-    if (next != null) { e.preventDefault(); setHover(next); }
-  };
-
-  const hp = hover != null ? pts[hover] : null;
-  const hx = hp && geom ? geom.sx(hp.idx) : 0;
-  const withMetric = pts.filter((p) => p.y != null).length;
-
-  if (!geom) {
+  const firstAt = rows.findIndex((r) => r.best != null);
+  if (!rows.some((r) => r.result != null)) {
     return (
       <p className="text-xs text-fg-muted">
         No experiment has reported <span className="font-mono text-fg">{metricName}</span> yet, so there is nothing to plot.
       </p>
     );
   }
+  const first = firstAt >= 0 ? (rows[firstAt].best as number) : null;
+  const last = rows[rows.length - 1].best;
+  const headline = last != null && first != null ? {
+    value: last,
+    // Relative change of the best against the first kept result.
+    delta: firstAt < rows.length - 1 && first !== 0 ? (last - first) / Math.abs(first) : undefined,
+    label: firstAt < rows.length - 1 ? `best so far, from ${fmtMetric(first)} at ${rows[firstAt].label}` : "best so far",
+    goodDirection: direction === "min" ? "down" as const : "up" as const,
+  } : undefined;
 
   return (
-    <figure className="m-0 space-y-2">
-      <div ref={ref} className="relative">
-        {width === 0 ? <div style={{ height: CH }} /> : (
-          <svg
-            width={W} height={CH} viewBox={`0 0 ${W} ${CH}`}
-            onMouseMove={onMove} onMouseLeave={() => setHover(null)}
-            onKeyDown={onKey} onBlur={() => setHover(null)}
-            tabIndex={0}
-            role="img"
-            aria-label={`${metricName} across ${pts.length} experiments, ${withMetric} with a value. Use the arrow keys to read each experiment.`}
-            className={`block select-none rounded-lg ${FOCUS_RING}`}
-          >
-            {geom.yt.map((t) => (
-              <g key={`y${t}`}>
-                <line x1={CPAD.l} x2={W - CPAD.r} y1={geom.sy(t)} y2={geom.sy(t)} stroke="var(--lf-border)" strokeWidth={1} shapeRendering="crispEdges" />
-                <text x={CPAD.l - 8} y={geom.sy(t) + 3.5} textAnchor="end" {...AXIS_TEXT}>{fmtTick(t, geom.ystep)}</text>
-              </g>
-            ))}
-            {geom.xt.map((t) => (
-              <text key={`x${t}`} x={geom.sx(t)} y={CH - 4} textAnchor="middle" {...AXIS_TEXT}>{t}</text>
-            ))}
-
-            {target != null && (
-              <g>
-                <line x1={CPAD.l} x2={W - CPAD.r} y1={geom.sy(target)} y2={geom.sy(target)} stroke="var(--lf-fg-subtle)" strokeWidth={1} strokeDasharray="4 4" shapeRendering="crispEdges" />
-                <text x={CPAD.l + 4} y={geom.sy(target) < CPAD.t + 14 ? geom.sy(target) + 14 : geom.sy(target) - 6} textAnchor="start" {...AXIS_TEXT} fill="var(--lf-fg-muted)">Target {fmtMetric(target)}</text>
-              </g>
-            )}
-
-            {geom.bestPath && (
-              <path d={geom.bestPath} fill="none" stroke={KEPT_COLOR} strokeWidth={1.5} strokeLinejoin="round" />
-            )}
-
-            {hp && (
-              <line x1={hx} x2={hx} y1={CPAD.t} y2={CH - CPAD.b} stroke="var(--lf-border-strong)" strokeWidth={1} pointerEvents="none" shapeRendering="crispEdges" />
-            )}
-
-            {pts.map((p, i) => {
-              const cx = geom.sx(p.idx);
-              const active = hover === i;
-              if (p.y == null) {
-                // No metric (usually a crash): a small cross on the floor of the plot.
-                const cy = CH - CPAD.b - 4;
-                return (
-                  <g key={p.exp.id} stroke={p.exp.status === "crash" ? "var(--lf-danger)" : OTHER_COLOR} strokeOpacity={active ? 1 : 0.6} strokeWidth={1.25} strokeLinecap="round">
-                    <line x1={cx - 2.5} x2={cx + 2.5} y1={cy - 2.5} y2={cy + 2.5} />
-                    <line x1={cx - 2.5} x2={cx + 2.5} y1={cy + 2.5} y2={cy - 2.5} />
-                  </g>
-                );
-              }
-              const cy = geom.sy(p.y);
-              const kept = p.exp.status === "keep" || p.exp.status === "baseline";
-              return kept ? (
-                <circle key={p.exp.id} cx={cx} cy={cy} r={active ? 4.5 : 3.5} fill={KEPT_COLOR} stroke="var(--lf-bg)" strokeWidth={1.5} />
-              ) : (
-                <circle
-                  key={p.exp.id} cx={cx} cy={cy} r={active ? 4 : 3}
-                  fill={OTHER_COLOR} fillOpacity={active ? 0.9 : 0.45}
-                  stroke={p.exp.status === "crash" ? "var(--lf-danger)" : "none"} strokeWidth={1}
-                />
-              );
-            })}
-          </svg>
-        )}
-        {hp && width > 0 && (
-          <ChartTip x={hx} width={W}>
-            <div className="w-60">
-              <div className="flex items-center gap-2">
-                <span className="text-fg-subtle">#{hp.idx}</span>
-                <ExperimentStatus status={hp.exp.status} className="text-[11px]" />
-                <span className="ml-auto font-mono font-medium">{hp.y != null ? fmtMetric(hp.y) : <span className="font-sans font-normal text-fg-subtle">No value</span>}</span>
-              </div>
-              <div className="mt-0.5 line-clamp-3 text-fg-muted">{hp.exp.hypothesis || "No hypothesis recorded."}</div>
-              {hp.bestSoFar != null && <div className="mt-1"><TipRow color={KEPT_COLOR} label="Best so far" value={fmtMetric(hp.bestSoFar)} /></div>}
-            </div>
-          </ChartTip>
-        )}
-      </div>
-      <figcaption aria-hidden className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-fg-subtle">
-        <Legend items={[
-          { label: "Kept or baseline", color: KEPT_COLOR },
-          { label: "Discarded", color: "color-mix(in oklab, var(--lf-fg-subtle) 60%, transparent)" },
-        ]} />
-        <span className="inline-flex items-center gap-1.5"><span className="text-[11px] leading-none text-danger">×</span>Crashed, no value</span>
-        <span className="inline-flex items-center gap-1.5"><span className="h-[1.5px] w-3 rounded-full bg-accent" />Best so far</span>
-        {target != null && <span className="inline-flex items-center gap-1.5"><span className="w-3 border-t border-dashed border-fg-subtle" />Target</span>}
-        <span className="ml-auto">Experiment number</span>
-      </figcaption>
-    </figure>
+    <Chart
+      type="line"
+      curve="linear"
+      variant="plain"
+      data={rows}
+      xKey="label"
+      series={[{ key: "best", label: "Best so far" }, { key: "result", label: `Each ${metricName}` }]}
+      format={fmtMetric}
+      headline={headline}
+      height={220}
+      footer={[
+        target != null ? `Target ${fmtMetric(target)}.` : null,
+        "Only kept and baseline experiments move the best line; crashed ones leave a gap.",
+      ].filter(Boolean).join(" ")}
+      summary={`${metricName} over ${rows.length} experiment${rows.length === 1 ? "" : "s"}${last != null ? `, best so far ${fmtMetric(last)}` : ""}${target != null ? `, target ${fmtMetric(target)}` : ""}.`}
+    />
   );
 }
 
 // ---------- experiments ----------
 
+const EXP_LABELS: EvalLabels = {
+  case: "Experiment", input: "Idea", expected: "Predicted", noExpected: "No prediction recorded.", output: "Result", score: "Score",
+  latency: "Run time", result: "Outcome", reasoning: "Agent's note", passed: "Kept", failed: "Not kept", error: "Crashed",
+  passRate: "Kept", avgScore: "Average score", durationMs: "Run time",
+};
+
 function ExperimentsSection({
-  overview, direction, metricName, onChanged,
-}: { overview: ResearchOverview; direction: Direction; metricName: string; onChanged: () => void }) {
-  const list = useMemo(() => [...overview.experiments].sort((a, b) => b.createdAt - a.createdAt), [overview.experiments]);
-  const index = useMemo(() => {
-    const chron = [...overview.experiments].sort((a, b) => a.createdAt - b.createdAt);
-    return new Map(chron.map((e, i) => [e.id, i + 1]));
-  }, [overview.experiments]);
-  const metricById = useMemo(() => new Map(overview.experiments.map((e) => [e.id, e.metric ?? null])), [overview.experiments]);
-  if (!list.length) return null;
+  overview, direction, metricName, runs, onChanged,
+}: { overview: ResearchOverview; direction: Direction; metricName: string; runs: Run[]; onChanged: () => void }) {
+  const chron = useMemo(() => [...overview.experiments].sort((a, b) => a.createdAt - b.createdAt), [overview.experiments]);
+  const index = useMemo(() => new Map(chron.map((e, i) => [e.id, i + 1])), [chron]);
+  const byId = useMemo(() => new Map(chron.map((e) => [e.id, e])), [chron]);
+  const runsById = useMemo(() => new Map(runs.map((r) => [r.id, r])), [runs]);
+
+  const { cases, baseline, durationMs } = useMemo(() => {
+    // Score: where the value sits between the worst (0) and the best (1) of these experiments. The
+    // range comes from the results that count, as "best" does: an unverified outlier does not set
+    // either end (it is clamped to it instead). With fewer than two of those, every value counts.
+    const reported = chron.filter((e) => e.status !== "crash" && isNum(e.metric));
+    const counted = reported.filter((e) => !e.doubt).map((e) => e.metric as number);
+    const values = counted.length >= 2 ? counted : reported.map((e) => e.metric as number);
+    const lo = values.length ? Math.min(...values) : 0, hi = values.length ? Math.max(...values) : 0;
+    const score = (m: number) => {
+      if (!(hi > lo)) return 1;
+      const t = direction === "min" ? (hi - m) / (hi - lo) : (m - lo) / (hi - lo);
+      return Number.isFinite(t) ? Math.min(1, Math.max(0, t)) : 1;
+    };
+    const took = (e: Experiment) => {
+      const r = e.runId ? runsById.get(e.runId) : undefined;
+      return r?.startedAt && r.endedAt && r.endedAt >= r.startedAt ? r.endedAt - r.startedAt : undefined;
+    };
+    const cases: EvalCase[] = chron.map((e) => {
+      const parent = e.parentId ? byId.get(e.parentId) : undefined;
+      const d = isNum(e.metric) && parent && isNum(parent.metric) && e.status !== "crash" ? e.metric - parent.metric : null;
+      const crashed = e.status === "crash";
+      const note = [
+        e.area ? `Changed: ${e.area}.` : null,
+        e.doubt ? `Not counted as a result: ${e.doubt}` : null,
+        isNum(e.best) && isNum(e.last) && Math.abs(e.best - e.last) > 1e-9 ? `Ended at ${fmtMetric(e.last)}, which counts. Its best on the way was ${fmtMetric(e.best)}.` : null,
+        e.lesson ? `Lesson: ${e.lesson}` : null,
+        e.id === overview.bestId ? "This is the best experiment." : null,
+        e.id === overview.suggestedParentId ? "Suggested parent for the next experiment." : null,
+      ].filter(Boolean).join(" ");
+      return {
+        id: e.id,
+        input: e.hypothesis || "No hypothesis recorded",
+        expected: isNum(e.expected) ? fmtMetric(e.expected) : undefined,
+        output: crashed ? undefined : isNum(e.metric)
+          ? `${fmtMetric(e.metric)}${e.doubt ? " · unverified" : e.status === "baseline" ? " · baseline" : ""}${d != null && parent ? ` (${signed(d)} vs #${index.get(parent.id)})` : ""}`
+          : "No value",
+        score: crashed || !isNum(e.metric) ? undefined : score(e.metric),
+        status: crashed ? "error" : !e.doubt && (e.status === "keep" || e.status === "baseline") ? "passed" : "failed",
+        errorText: crashed ? (isNum(e.metric) ? `Crashed after reporting ${fmtMetric(e.metric)}.` : "The run crashed before it reported a value.") : undefined,
+        latencyMs: took(e),
+        grader: `${metricName}, ${direction === "min" ? "lower" : "higher"} is better`,
+        reasoning: note || undefined,
+      };
+    });
+    const base = chron.find((e) => e.status === "baseline" && !e.doubt && isNum(e.metric));
+    const known = cases.map((c) => c.latencyMs).filter((v): v is number => v != null);
+    return {
+      cases,
+      baseline: base && values.length > 1 ? { label: `baseline #${index.get(base.id)}, ${metricName} ${fmtMetric(base.metric as number)}`, avgScore: score(base.metric as number) } : undefined,
+      durationMs: known.length ? known.reduce((a, b) => a + b, 0) : undefined,
+    };
+  }, [chron, byId, index, runsById, direction, metricName, overview.bestId, overview.suggestedParentId]);
+
+  if (!cases.length) return null;
   return (
     <section>
       <SectionHeader
         title="Experiments"
-        description="Discarded and crashed experiments stay here so the agent does not repeat them."
+        description="Discarded and crashed experiments stay here so the agent does not repeat them. Score places each result between the worst (0) and the best (1) one."
       />
-      <table className="lf-table table-fixed" aria-label="Experiments, newest first">
-        <colgroup>
-          <col className="w-8" />
-          <col className="w-12" />
-          <col />
-          <col className="w-28" />
-          <col className="w-24" />
-          <col className="w-24" />
-          <col className="w-14" />
-        </colgroup>
-        <thead>
-          <tr>
-            <th className="pr-0"><span className="sr-only">Details</span></th>
-            <th className="text-right">#</th>
-            <th>Hypothesis</th>
-            <th>Status</th>
-            <th className="truncate text-right font-mono" title={metricName}>{metricName}</th>
-            <th className="text-right" title="Change versus the parent experiment">Change</th>
-            <th className="text-right"><span className="sr-only">Archived</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {list.map((e) => (
-            <ExperimentRow
+      <EvalResults
+        title="Results"
+        meta={`${metricName}, ${direction === "min" ? "lower" : "higher"} is better`}
+        cases={cases}
+        baseline={baseline}
+        metrics={{ durationMs }}
+        summaryMetrics={["passRate", "avgScore", "durationMs"]}
+        labels={EXP_LABELS}
+        defaultSort={{ key: "index", direction: "desc" }}
+        maxHeight={640}
+        renderDetails={(c) => {
+          const e = byId.get(c.id);
+          if (!e) return null;
+          return (
+            <ExperimentActions
               key={e.id}
               e={e}
               n={index.get(e.id) ?? 0}
               parentN={e.parentId ? index.get(e.parentId) ?? null : null}
-              parentMetric={e.parentId ? metricById.get(e.parentId) ?? null : null}
-              direction={direction}
-              metricName={metricName}
-              isBest={e.id === overview.bestId}
-              isNext={e.id === overview.suggestedParentId}
               onChanged={onChanged}
             />
-          ))}
-        </tbody>
-      </table>
+          );
+        }}
+      />
     </section>
   );
 }
 
-function ExperimentRow({
-  e, n, parentN, parentMetric, direction, metricName, isBest, isNext, onChanged,
-}: {
-  e: Experiment; n: number; parentN: number | null; parentMetric: number | null; direction: Direction; metricName: string;
-  isBest: boolean; isNext: boolean; onChanged: () => void;
-}) {
+/** What an open experiment offers beyond its figures: the code change, its parent and run, and Delete. */
+function ExperimentActions({ e, n, parentN, onChanged }: { e: Experiment; n: number; parentN: number | null; onChanged: () => void }) {
   const openRun = useApp((s) => s.openRun);
-  const row = useDisclosure();
   const change = useDisclosure();
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const detailId = useId();
   const changeId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
 
@@ -760,124 +790,61 @@ function ExperimentRow({
     }
   };
 
-  const delta = isNum(e.metric) && isNum(parentMetric) && e.status !== "crash" ? e.metric - parentMetric : null;
-  const deltaTone = delta == null || Math.abs(delta) < 1e-12 ? "text-fg-subtle" : better(e.metric as number, parentMetric as number, direction) ? "text-good" : "text-danger";
-
-  const rowLabel = [
-    `Experiment ${n}: ${e.hypothesis || "no hypothesis recorded"}`,
-    statusOf(e.status).label,
-    `${metricName} ${isNum(e.metric) ? fmtMetric(e.metric) : "no value"}`,
-    delta != null ? `${signed(delta)} versus parent` : null,
-    isBest ? "best" : null,
-    isNext ? "next parent" : null,
-  ].filter(Boolean).join(", ");
-
   return (
-    <Fragment>
-      <tr onClick={row.toggle} aria-selected={row.open} className="cursor-pointer">
-        <td className="pr-0">
-          <IconButton
-            size="sm"
-            label={rowLabel}
-            tip={false}
-            aria-expanded={row.open}
-            aria-controls={detailId}
-            onClick={(ev) => { ev.stopPropagation(); row.toggle(); }}
-            className="-ml-1 hover:bg-surface-3"
+    <div className="space-y-2 pb-4 pe-4 ps-9">
+      <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-subtle">
+        {e.change && (
+          <button
+            type="button"
+            onClick={change.toggle}
+            aria-expanded={change.open}
+            aria-controls={changeId}
+            className={`-ml-1 inline-flex h-6 items-center gap-1 rounded-md px-1 text-fg-muted transition-colors duration-150 hover:bg-surface-3 hover:text-fg ${FOCUS_RING}`}
           >
-            <ChevronRight aria-hidden className={cn("transition-transform duration-200 ease-[var(--ease-out)]", row.open && "rotate-90")} />
+            <ChevronRight aria-hidden className={cn("size-3.5 transition-transform duration-200 ease-[var(--ease-out)] motion-reduce:transition-none", change.open && "rotate-90")} /> Code change
+          </button>
+        )}
+        {e.parentId && (
+          <span title={`Parent experiment ${e.parentId}`}>
+            Parent {parentN ? <span className="tabular">#{parentN}</span> : <span className="font-mono">{shortId(e.parentId)}</span>}
+          </span>
+        )}
+        {e.runId && (
+          <Tooltip content="Open this run">
+            <button
+              type="button"
+              onClick={() => openRun(e.runId ?? null)}
+              className={`rounded-md text-accent underline-offset-2 hover:underline ${FOCUS_RING}`}
+            >
+              Run <span className="font-mono">{shortId(e.runId)}</span>
+            </button>
+          </Tooltip>
+        )}
+        <span className="tabular">{absTime(e.createdAt)}</span>
+        <span className="flex-1" />
+        {confirm ? (
+          <InlineConfirm
+            layout="row"
+            question="Delete this experiment?"
+            verb="Delete experiment"
+            busy={busy}
+            onConfirm={() => void remove()}
+            onCancel={() => setConfirm(false)}
+            returnFocus={() => triggerRef.current}
+          />
+        ) : (
+          <IconButton ref={triggerRef} label={`Delete experiment #${n}`} tip="Delete experiment…" tone="danger" onClick={() => setConfirm(true)}>
+            <Trash2 className="size-4" />
           </IconButton>
-        </td>
-        <td className="num meta">{n}</td>
-        <td>
-          <div className="flex min-w-0 items-center gap-2">
-            <span className={cn("truncate", e.hypothesis ? "text-fg" : "text-fg-subtle")} title={e.hypothesis || undefined}>
-              {e.hypothesis || "No hypothesis recorded"}
-            </span>
-            {isBest && <span className="shrink-0 text-[11px] font-medium text-good">Best</span>}
-            {isNext && <span className="shrink-0 text-[11px] text-fg-subtle" title="Suggested parent for the next experiment">Next parent</span>}
-          </div>
-        </td>
-        <td><ExperimentStatus status={e.status} className="max-w-full" /></td>
-        <td className={cn("num truncate font-mono text-xs", isBest ? "font-semibold" : undefined)}>
-          {isNum(e.metric) ? fmtMetric(e.metric) : dash}
-        </td>
-        <td className={cn("num font-mono text-xs", deltaTone)} title={isNum(parentMetric) ? `Parent ${fmtMetric(parentMetric)}` : undefined}>
-          {delta == null ? dash : signed(delta)}
-        </td>
-        <td className="num"><RelTime ms={e.createdAt} /></td>
-      </tr>
-      <tr className={cn("hover:bg-transparent", row.open && "bg-surface-2 hover:bg-surface-2")}>
-        <td colSpan={2} className="h-auto border-t-0 p-0" />
-        <td colSpan={5} className="h-auto border-t-0 py-0">
-          <Collapse open={row.open} mounted={row.mounted} id={detailId} className="space-y-2 pb-4 pt-1">
-            {e.hypothesis && <p className="whitespace-pre-wrap text-[13px] leading-5 text-fg">{e.hypothesis}</p>}
-            {(e.area || isNum(e.expected)) && (
-              <p className="text-xs text-fg-muted">
-                {[e.area ? `Changed: ${e.area}` : null, isNum(e.expected) ? `expected ${fmtMetric(e.expected)}${isNum(e.metric) ? `, got ${fmtMetric(e.metric)}` : ""}` : null].filter(Boolean).join(" · ")}
-              </p>
-            )}
-            {e.lesson && (
-              <p className="text-xs leading-relaxed text-fg-muted">
-                <span className="mr-1.5 font-medium text-fg-subtle">Lesson</span>{e.lesson}
-              </p>
-            )}
-            <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-subtle">
-              {e.change && (
-                <button
-                  type="button"
-                  onClick={change.toggle}
-                  aria-expanded={change.open}
-                  aria-controls={changeId}
-                  className={`-ml-1 inline-flex h-6 items-center gap-1 rounded-md px-1 text-fg-muted transition-colors duration-150 hover:bg-surface-3 hover:text-fg ${FOCUS_RING}`}
-                >
-                  <ChevronRight aria-hidden className={cn("size-3.5 transition-transform duration-200 ease-[var(--ease-out)]", change.open && "rotate-90")} /> Change
-                </button>
-              )}
-              {e.parentId && (
-                <span title={`Parent experiment ${e.parentId}`}>
-                  Parent {parentN ? <span className="tabular">#{parentN}</span> : <span className="font-mono">{shortId(e.parentId)}</span>}
-                </span>
-              )}
-              {e.runId && (
-                <Tooltip content="Open this run">
-                  <button
-                    type="button"
-                    onClick={() => openRun(e.runId ?? null)}
-                    className={`rounded-md text-accent underline-offset-2 hover:underline ${FOCUS_RING}`}
-                  >
-                    Run <span className="font-mono">{shortId(e.runId)}</span>
-                  </button>
-                </Tooltip>
-              )}
-              <span className="tabular">{absTime(e.createdAt)}</span>
-              <span className="flex-1" />
-              {confirm ? (
-                <InlineConfirm
-                  layout="row"
-                  question="Delete this experiment?"
-                  verb="Delete experiment"
-                  busy={busy}
-                  onConfirm={() => void remove()}
-                  onCancel={() => setConfirm(false)}
-                  returnFocus={() => triggerRef.current}
-                />
-              ) : (
-                <IconButton ref={triggerRef} label={`Delete experiment #${n}`} tip="Delete experiment…" tone="danger" onClick={() => setConfirm(true)}>
-                  <Trash2 className="size-4" />
-                </IconButton>
-              )}
-            </div>
-            {e.change && (
-              <Collapse open={change.open} mounted={change.mounted} id={changeId}>
-                <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-2 px-3 py-2.5 font-mono text-xs leading-relaxed text-fg">{e.change}</pre>
-              </Collapse>
-            )}
-            <ErrorNote error={error} />
-          </Collapse>
-        </td>
-      </tr>
-    </Fragment>
+        )}
+      </div>
+      {e.change && (
+        <Collapse open={change.open} mounted={change.mounted} id={changeId}>
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-2 px-3 py-2.5 font-mono text-xs leading-relaxed text-fg">{e.change}</pre>
+        </Collapse>
+      )}
+      <ErrorNote error={error} />
+    </div>
   );
 }
 

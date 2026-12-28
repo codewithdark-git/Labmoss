@@ -105,7 +105,7 @@ pub(crate) async fn run(
     let model = match (&def.model, &own) {
         (Some(m), _) => m.clone(),
         (None, Some(p)) if p.id != provider.id => {
-            p.default_model.clone().filter(|m| !m.is_empty()).ok_or_else(|| format!("The {} agent uses {}, which has no default model. Pick a model for the agent.", def.name, p.name))?
+            crate::model_check::default_of(st, p).filter(|m| !m.is_empty()).ok_or_else(|| format!("The {} agent uses {}, which has no default model. Pick a model for the agent.", def.name, p.name))?
         }
         _ => model.to_string(),
     };
@@ -207,7 +207,7 @@ pub(crate) async fn run(
                 };
                 sink.tool_start(&id, &t.name, &serde_json::to_string_pretty(&args).unwrap_or_default());
                 let Some(text) = guarded(sink, tools, gate, &id, &t.name, &args, cancel).await else { return Err("Cancelled".into()) };
-                log.push_str(&format!("{} {} {}\n", if text.starts_with("Error") || text.starts_with("User denied") { "✗" } else { "✓" }, t.name, one_line(&args)));
+                log.push_str(&format!("{} {} {}\n", if text.starts_with("Error") || crate::agents::guard::refused(&text) { "✗" } else { "✓" }, t.name, one_line(&args)));
                 sink.tool_update(call_id, "running", Some(&log));
                 messages.push(json!({"role": "tool", "tool_call_id": t.id, "name": t.name, "content": cap(&text, SUB_RESULT_CAP)}));
                 continue;

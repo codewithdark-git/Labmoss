@@ -1,5 +1,8 @@
 // Chart kit shared by every SVG chart (metrics, resources, research): scale helpers, the hover
-// read-out, the legend, axis text props and the series colours. Dependency-free.
+// read-out, the legend, axis text props and the series colours. Dependency-free. Its look follows
+// chatcn's Chart (components/ui/chatcn/chart.tsx) so the hand-drawn charts and the chatcn ones read
+// as one system: chatcn's series palette, 1.75 px lines, quiet dashed gridlines, 11 px subtle axis
+// figures and the same floating tooltip card.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 export interface Pt { x: number; y: number }
@@ -74,14 +77,24 @@ export function useWidth<T extends HTMLElement>() {
 
 // ---------- chart chrome ----------
 
-/** Series colours: the first line is the accent, later ones stay quiet. No status colours, no rainbow. */
+/** Series colours: chatcn's chart palette, picked to stay apart for the common colour blindness types. */
 export const SERIES_COLORS = [
-  "var(--lf-accent)", "var(--lf-fg-muted)", "var(--lf-fg-subtle)", "color-mix(in oklab, var(--lf-accent) 45%, transparent)",
+  "var(--chatcn-chart-1)", "var(--chatcn-chart-2)", "var(--chatcn-chart-3)",
+  "var(--chatcn-chart-4)", "var(--chatcn-chart-5)", "var(--chatcn-chart-6)",
 ] as const;
 export const seriesColor = (i: number) => SERIES_COLORS[i % SERIES_COLORS.length];
 
 /** Axis label props: 11px, subtle, tabular figures. */
-export const AXIS_TEXT = { fontSize: 11, fill: "var(--lf-fg-subtle)", style: { fontVariantNumeric: "tabular-nums" } } as const;
+export const AXIS_TEXT = { fontSize: 11, fill: "var(--chatcn-fg-subtle)", style: { fontVariantNumeric: "tabular-nums" } } as const;
+
+/** Data line weight, as in chatcn's Chart. */
+export const LINE_W = 1.75;
+
+/** Gridline props: a quiet dashed hairline, as in chatcn's Chart. */
+export const GRID_LINE = { stroke: "var(--chatcn-border)", strokeWidth: 1, strokeDasharray: "2 4", shapeRendering: "crispEdges" } as const;
+
+/** Crosshair props for the hovered x. */
+export const CROSSHAIR = { stroke: "var(--chatcn-border-strong)", strokeWidth: 1, shapeRendering: "crispEdges" } as const;
 
 /** Small legend: a dot and a label per series. */
 export function Legend({ items }: { items: { label: string; color: string }[] }) {
@@ -102,7 +115,7 @@ export function ChartTip({ x, width, children }: { x: number; width: number; chi
   return (
     <div
       role="status"
-      className="tabular pointer-events-none absolute top-0 z-10 min-w-[96px] animate-lf-fade rounded-lg bg-raised px-2.5 py-1.5 text-[11px] leading-[18px] text-fg shadow-pop"
+      className="tabular pointer-events-none absolute top-0 z-10 flex min-w-32 flex-col gap-1 rounded-chatcn-md bg-chatcn-card px-2.5 py-2 text-[12px] leading-4 text-chatcn-fg shadow-chatcn-md motion-safe:animate-[chatcn-tooltip-in_125ms_var(--chatcn-ease-out)] dark:shadow-chatcn-border"
       style={x > width / 2 ? { right: width - x + 10 } : { left: x + 10 }}
     >
       {children}
@@ -114,9 +127,9 @@ export function ChartTip({ x, width, children }: { x: number; width: number; chi
 export function TipRow({ color, label, value }: { color?: string; label?: ReactNode; value: ReactNode }) {
   return (
     <div className="flex items-center gap-1.5">
-      {color && <span aria-hidden className="size-1.5 shrink-0 rounded-full" style={{ background: color }} />}
-      {label != null && <span className="text-fg-muted">{label}</span>}
-      <span className="ml-auto pl-3 font-medium text-fg">{value}</span>
+      {color && <span aria-hidden className="h-0.5 w-2.5 shrink-0 rounded-full" style={{ background: color }} />}
+      {label != null && <span className="text-chatcn-fg-muted">{label}</span>}
+      <span className="ml-auto whitespace-nowrap pl-3 font-medium text-chatcn-fg">{value}</span>
     </div>
   );
 }

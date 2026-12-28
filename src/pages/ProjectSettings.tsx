@@ -1,6 +1,7 @@
 // Settings that apply only to the current project: basics, where runs go, agent defaults,
 // extra instructions for the agent, and removing the project from Labmoss.
 // App-wide settings (theme, model providers, Kaggle account) live in Settings.
+import { forgetPrompts } from "../lib/promptHistory";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
@@ -350,7 +351,7 @@ function ComputeSection({ form, set, kaggle, leave }: { form: Form; set: SetForm
             <Toggle checked={form.kaggleGpu} onChange={(v) => set({ kaggleGpu: v })} label="Use a Kaggle GPU" />
           </SettingRow>
           {form.kaggleGpu && (
-            <SettingRow label="GPU type" htmlFor="lf-accel" description="2 × T4 is Kaggle's standard GPU. L4 depends on your account." className="animate-lf-fade">
+            <SettingRow label="GPU type" htmlFor="lf-accel" description="2 × T4 is Kaggle's standard GPU. Kaggle gives L4 only for some competitions, so a run asking for it may never start." className="animate-lf-fade">
               <Select id="lf-accel" value={form.accelerator} onChange={(e) => set({ accelerator: e.target.value })} className="w-48">
                 {KAGGLE_ACCELERATORS.map((a) => <option key={a.id} value={a.id}>{a.label}</option>)}
               </Select>
@@ -470,6 +471,7 @@ function RemoveSection({ project }: { project: Project }) {
     setError(null);
     try {
       await api.deleteProject(project.id);
+      forgetPrompts({ projectId: project.id });
       try { localStorage.removeItem("lf.project"); } catch { /* ignore */ }
       useApp.setState({ chatId: null, runId: null, projectId: null });
       await useApp.getState().refreshProjects();

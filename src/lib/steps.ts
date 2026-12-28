@@ -85,8 +85,15 @@ function fileOf(p: ToolPart): string {
 
 /** One line for a finished group, e.g. "Ran 3 commands, edited train.py". */
 export function groupLabel(parts: Part[]): string {
-  const tools = parts.filter((p): p is ToolPart => p.type === "tool");
-  if (!tools.length) return "Thought about it";
+  const all = parts.filter((p): p is ToolPart => p.type === "tool");
+  if (!all.length) return "Thought about it";
+  // What was denied or failed did not happen, so it is not said as if it had.
+  const tools = all.filter((t) => t.status !== "denied" && !(t.status === "error" && isEdit(t.name)));
+  if (!tools.length) {
+    const f = unique(all.map(fileOf).filter(Boolean));
+    const what = f.length === 1 && all.every((t) => isEdit(t.name)) ? `edit ${f[0]}` : count(all.length, "step");
+    return all.every((t) => t.status === "denied") ? `Denied: ${what}` : `Not done: ${what}`;
+  }
   const groups = new Map<number, string[]>();
   let other = 0;
   for (const t of tools) {
@@ -105,16 +112,19 @@ export function groupLabel(parts: Part[]): string {
 
 export const failedSteps = (parts: Part[]) => parts.filter((p) => p.type === "tool" && p.status === "error").length;
 
+export const deniedSteps = (parts: Part[]) => parts.filter((p) => p.type === "tool" && p.status === "denied").length;
+
 /** The last lines of a running command's output. */
 export function outputTail(output: string | undefined, lines = 5): string[] {
   return (output ?? "").split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean).slice(-lines);
 }
 
-/** How long the turn's steps took, from the message start to the last finished step. */
+/** How long the turn worked, from the message start to the last finished step, without the time it waited for an answer. */
 export function workSpan(parts: Part[], startedAt: number): number | null {
   const ends = parts.flatMap((p) => (p.type === "tool" && p.endedAt ? [p.endedAt] : []));
   if (!ends.length) return null;
-  const ms = Math.max(...ends) - startedAt;
+  const waited = parts.reduce((n, p) => n + (p.type === "tool" ? p.waitedMs ?? 0 : 0), 0);
+  const ms = Math.max(...ends) - startedAt - waited;
   return ms > 0 ? ms : null;
 }
 

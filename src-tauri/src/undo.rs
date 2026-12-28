@@ -40,6 +40,12 @@ fn read_index(d: &Path) -> Vec<Entry> {
 /// What a file held before a change. None when it is too big to keep.
 pub struct Before(Option<Vec<u8>>);
 
+impl Before {
+    pub fn text(&self) -> &Option<Vec<u8>> {
+        &self.0
+    }
+}
+
 pub fn before(path: &Path) -> Option<Before> {
     match std::fs::metadata(path) {
         Ok(m) if m.len() > MAX_BYTES || !m.is_file() => None,

@@ -101,7 +101,7 @@ pub async fn ask_run(
     let model = own.as_ref().and(chat.as_ref()).and_then(|c| c.model.clone()).filter(|m| !m.trim().is_empty());
     let provider = own.or_else(|| llm::default_provider(&st)).ok_or("No model provider yet. Add one in Settings → LLM providers.")?;
     let model = model
-        .or_else(|| provider.default_model.clone())
+        .or_else(|| crate::model_check::default_of(&st, &provider))
         .filter(|m| !m.trim().is_empty())
         .ok_or_else(|| format!("{} has no default model. Pick one in Settings → LLM providers.", provider.name))?;
 

@@ -1,10 +1,9 @@
 // Chats: the open chat's transcript and composer. The chat's title and actions live in the top bar
 // (components/TopBar.tsx); model, permissions and tool approvals live in the composer.
+import { openModelPicker } from "../components/ModelPicker";
 import { Activity, BookOpen, Bug, Database, FileText, Rocket, SlidersHorizontal, Trophy, type LucideIcon } from "lucide-react";
-import { partColor, type Part } from "../lib/theme";
-import type { CSSProperties } from "react";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { TriangleAlert, ArrowDown, Pause, Plus } from "lucide-react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { TriangleAlert, Pause, Plus } from "lucide-react";
 import {
   api, errText, events, isBuiltinAgent, type AgentId, type Chat, type Checkpoint, type Message, type Provider,
 } from "../lib/api";
@@ -13,25 +12,31 @@ import { useApp } from "../lib/store";
 import { useChats, type SubAgentWork } from "../lib/chats";
 import { isBusy, useChatStatus } from "../lib/status";
 import { agentLabel } from "../lib/labels";
-import { Button, EmptyState, ErrorNote, IconButton, MissingProviderNotice, Notice, SectionHeader, Skeleton, cn, FOCUS_RING } from "../components/ui";
+import { Button, EmptyState, ErrorNote, MissingProviderNotice, Notice, Skeleton, cn, FOCUS_RING } from "../components/ui";
 import MessageView, { planItems } from "../components/MessageView";
-import { Dots } from "../components/StatusBadge";
 import Composer from "../components/Composer";
+import { useComposerBridge } from "../lib/composerBridge";
+import { Conversation, ConversationContent } from "@/components/ui/chatcn/conversation";
+import { ScrollToBottom } from "@/components/ui/chatcn/scroll-to-bottom";
+import { EmptyState as ChatEmptyState } from "@/components/ui/chatcn/empty-state";
+import { Suggestion, Suggestions } from "@/components/ui/chatcn/suggestions";
+import { ShimmerText } from "@/components/ui/chatcn/shimmer-text";
+import { useOpenChatFeed } from "../lib/openChatFeed";
 import type { ToolPart } from "../components/ApprovalBar";
 
-interface Example { title: string; prompt: string; icon: LucideIcon; part: Part }
+interface Example { title: string; prompt: string; icon: LucideIcon }
 const EXAMPLES: Example[] = [
-  { title: "Understand the code", icon: BookOpen, part: "home", prompt: "Read the code and explain the training loop, the data pipeline and where the metrics are computed." },
-  { title: "Run it in the background", icon: Rocket, part: "runs", prompt: "Launch train.py on Kaggle and tell me when it finishes, with the final metrics." },
-  { title: "Instrument and smoke-test", icon: Activity, part: "settings", prompt: "Add ::lf:: metric logging to train.py and run a short smoke test on this PC." },
-  { title: "Find what broke", icon: Bug, part: "skills", prompt: "Look at my last failed run, find the cause in the log and propose a fix." },
+  { title: "Understand the code", icon: BookOpen, prompt: "Read the code and explain the training loop, the data pipeline and where the metrics are computed." },
+  { title: "Run it in the background", icon: Rocket, prompt: "Launch train.py on Kaggle and tell me when it finishes, with the final metrics." },
+  { title: "Instrument and smoke-test", icon: Activity, prompt: "Add ::lf:: metric logging to train.py and run a short smoke test on this PC." },
+  { title: "Find what broke", icon: Bug, prompt: "Look at my last failed run, find the cause in the log and propose a fix." },
 ];
 
 const INTERN_EXAMPLES: Example[] = [
-  { title: "Fine-tune a model", icon: SlidersHorizontal, part: "research", prompt: "Fine-tune a small text classifier on the IMDB dataset from the Hub, smoke-test it, train it on Kaggle and push the checkpoint to my Hugging Face repo." },
-  { title: "Reproduce a paper", icon: FileText, part: "papers", prompt: "Find a recent paper on efficient image classification, pick one idea we can test on CIFAR-10 here, and run baseline vs. the idea." },
-  { title: "Pick the right dataset", icon: Database, part: "settings", prompt: "Find three Hub datasets for sentiment analysis, inspect their columns and sizes, and recommend one for this project." },
-  { title: "Beat my best result", icon: Trophy, part: "runs", prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
+  { title: "Fine-tune a model", icon: SlidersHorizontal, prompt: "Fine-tune a small text classifier on the IMDB dataset from the Hub, smoke-test it, train it on Kaggle and push the checkpoint to my Hugging Face repo." },
+  { title: "Reproduce a paper", icon: FileText, prompt: "Find a recent paper on efficient image classification, pick one idea we can test on CIFAR-10 here, and run baseline vs. the idea." },
+  { title: "Pick the right dataset", icon: Database, prompt: "Find three Hub datasets for sentiment analysis, inspect their columns and sizes, and recommend one for this project." },
+  { title: "Beat my best result", icon: Trophy, prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
 ];
 
 /** Last known message count per chat, so reopening a chat picks its layout before the transcript loads. */
@@ -40,8 +45,37 @@ const knownCounts = new Map<string, number>();
 /** Run ids named by a hidden notice message (for the "No new findings from run X" line). */
 function runIdsOf(m?: Message): string[] | undefined {
   if (!m?.hidden) return undefined;
+  // The same array for the same message, so memo(MessageView) holds while another message streams.
+  if (runIdCache.has(m)) return runIdCache.get(m);
   const ids = m.parts.flatMap((p) => (p.type === "notice" && p.runId ? [p.runId] : []));
-  return ids.length ? Array.from(new Set(ids)) : undefined;
+  const out = ids.length ? Array.from(new Set(ids)) : undefined;
+  runIdCache.set(m, out);
+  return out;
+}
+const runIdCache = new WeakMap<Message, string[] | undefined>();
+
+/**
+ * A live update of a message, keeping each part object that did not change. The backend sends the
+ * whole message each time; reusing unchanged parts keeps per-part caches (diffs, file reads, search
+ * groups) and memos from redoing their work on every streamed token.
+ */
+function reconcile(prev: Message, next: Message): Message {
+  if (prev.parts.length === 0) return next;
+  // Flat comparison: part fields are strings and numbers (a nested value is compared as JSON).
+  const same = (a: Record<string, unknown>, b: Record<string, unknown>) => {
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    return ka.every((k) => a[k] === b[k] || (typeof a[k] === "object" && a[k] !== null && JSON.stringify(a[k]) === JSON.stringify(b[k])));
+  };
+  const parts = next.parts.map((p, i) => {
+    const old = prev.parts[i];
+    if (!old || old.type !== p.type) return p;
+    // Text parts grow with every token: comparing them is the work being saved, so only tools
+    // (and other small parts) are compared.
+    if (p.type === "text" || p.type === "reasoning") return p;
+    return same(old as unknown as Record<string, unknown>, p as unknown as Record<string, unknown>) ? old : p;
+  });
+  return { ...next, parts };
 }
 
 // ---------- page ----------
@@ -65,7 +99,13 @@ export default function ChatPage() {
   const [providersLoading, setProvidersLoading] = useState(true);
   const [providersError, setProvidersError] = useState<string | null>(null);
   const [defaultProviderId, setDefaultProviderId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Message[] | null>(null);
+  // The transcript with the chat it belongs to: right after a switch the list is still the previous
+  // chat's, and nothing here may treat it as the new one's (it reads as not loaded yet).
+  const [loaded, setLoaded] = useState<{ chatId: string | null; list: Message[] | null }>({ chatId: null, list: null });
+  const messages = loaded.chatId === chatId ? loaded.list : null;
+  // The right panel's Sources tab reads the open chat's searches from here.
+  useEffect(() => { useOpenChatFeed.getState().publish(chatId ?? null, messages); }, [chatId, messages]);
+  useEffect(() => () => useOpenChatFeed.getState().publish(null, null), []);
   const [msgError, setMsgError] = useState<string | null>(null);
   const [turnError, setTurnError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -74,12 +114,9 @@ export default function ChatPage() {
   // Kept outside the page, so text typed here is still there after a look at a run or the settings.
   const [drafts, setDraftsState] = useState<Record<string, string>>(keptDrafts);
   const setDrafts = (f: (d: Record<string, string>) => Record<string, string>) => setDraftsState((d) => (keptDrafts = f(d)));
-  const [stuck, setStuck] = useState(true);
 
   const chatRef = useRef<string | null>(chatId);
   chatRef.current = chatId;
-  const scroller = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
 
   const chat = useMemo(() => chats?.find((c) => c.id === chatId) ?? null, [chats, chatId]);
   const status = useChatStatus(chatId);
@@ -128,18 +165,16 @@ export default function ChatPage() {
 
   // Load the transcript of the open chat.
   useEffect(() => {
-    setMessages(null);
+    setLoaded({ chatId, list: null });
     setMsgError(null);
     setTurnError(null);
     setActionError(null);
     setPlanNote(null);
-    stick.current = true;
-    setStuck(true);
     if (!chatId) return;
     let alive = true;
     api.getMessages(chatId)
-      .then((m) => { if (alive) setMessages(m); })
-      .catch((e) => { if (alive) { setMsgError(`Could not load messages: ${errText(e)}`); setMessages([]); } });
+      .then((m) => { if (alive) setLoaded({ chatId, list: m }); })
+      .catch((e) => { if (alive) { setMsgError(`Could not load messages: ${errText(e)}`); setLoaded({ chatId, list: [] }); } });
     return () => { alive = false; };
   }, [chatId]);
 
@@ -159,13 +194,13 @@ export default function ChatPage() {
   useEffect(() => {
     const unUpdate = events.onChatUpdate((m) => {
       if (m.chatId !== chatRef.current) return;
-      setMessages((prev) => {
-        const list = prev ?? [];
+      setLoaded((prev) => {
+        const list = (prev.chatId === m.chatId ? prev.list : null) ?? [];
         const i = list.findIndex((x) => x.id === m.id);
-        if (i < 0) return [...list, m].sort((a, b) => a.createdAt - b.createdAt);
+        if (i < 0) return { chatId: m.chatId, list: [...list, m].sort((a, b) => a.createdAt - b.createdAt) };
         const next = list.slice();
-        next[i] = m;
-        return next;
+        next[i] = reconcile(list[i], m);
+        return { chatId: m.chatId, list: next };
       });
     });
     const unDone = events.onChatDone((d) => {
@@ -175,43 +210,6 @@ export default function ChatPage() {
     });
     return () => { unUpdate.then((f) => f()); unDone.then((f) => f()); };
   }, [loadChats]);
-
-  // Auto-scroll to the bottom unless the user scrolled up: a new message glides into view, streamed
-  // text follows instantly (smooth scrolling while text streams would lag behind it).
-  const msgCount = messages?.length ?? 0;
-  const lastCount = useRef(0);
-  const gliding = useRef(false);
-  const glideTimer = useRef<number | undefined>(undefined);
-  const scrollToEnd = (smooth: boolean) => {
-    const el = scroller.current;
-    if (!el) return;
-    if (!smooth) { el.scrollTop = el.scrollHeight; return; }
-    gliding.current = true;
-    window.clearTimeout(glideTimer.current);
-    glideTimer.current = window.setTimeout(() => { gliding.current = false; }, 700);
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  };
-  useLayoutEffect(() => {
-    const grew = msgCount > lastCount.current && lastCount.current > 0;
-    lastCount.current = msgCount;
-    if (stick.current) scrollToEnd(grew);
-  }, [messages, isRunning, turnError, status?.state]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => window.clearTimeout(glideTimer.current), []);
-
-  const onScroll = () => {
-    const el = scroller.current;
-    if (!el) return;
-    const at = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-    // While gliding to the end the intermediate positions are not the user scrolling away.
-    if (gliding.current) { if (at) gliding.current = false; else return; }
-    stick.current = at;
-    if (at !== stuck) setStuck(at);
-  };
-  const jumpToBottom = () => {
-    stick.current = true;
-    setStuck(true);
-    scrollToEnd(true);
-  };
 
   const replaceChat = (c: Chat) => useChats.getState().upsert(c);
 
@@ -250,8 +248,6 @@ export default function ChatPage() {
     lastSent.current = text;
     setTurnError(null);
     setActionError(null);
-    stick.current = true;
-    setStuck(true);
     useChats.getState().setRunning(chatId, true);
     try {
       await api.sendMessage(chatId, text);
@@ -264,27 +260,38 @@ export default function ChatPage() {
     }
   };
 
-  // A failed send leaves its text in the box; once the retry goes through, clear it so it is not sent twice.
+  // A failed send leaves its text and files in the box; once the retry goes through, the composer
+  // clears them (only if the box still holds that message), so nothing is sent twice.
   const retry = async () => {
     const text = lastSent.current;
-    if (!text || isRunning) return;
-    const typed = draft.trim();
-    if (await send(text) && typed && text.startsWith(typed)) setDraft("");
+    if (!text || isRunning || !chatId) return;
+    const id = chatId;
+    if (await send(text)) useComposerBridge.getState().markSent(id, text);
   };
+  // The answer shows the error itself; the note under it then only has the ways out.
+  const lastParts = messages?.[messages.length - 1]?.parts ?? [];
+  const errorShown = !!turnError && lastParts.some((p) => p.type === "error" && (p.text.includes(turnError) || turnError.includes(p.text)));
+  const modelFailed = !!turnError && /not available on your|default model|no model selected|choose another model|model '[^']+' exists/i.test(turnError);
   const turnNote = turnError && (
     <Notice
-      tone="danger"
-      role="alert"
-      icon={<TriangleAlert />}
-      action={lastSent.current ? <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => void retry()}>Retry</Button> : undefined}
+      tone={errorShown ? "neutral" : "danger"}
+      role={errorShown ? undefined : "alert"}
+      icon={errorShown ? undefined : <TriangleAlert />}
+      action={
+        <span className="flex gap-2">
+          {modelFailed && chat && isBuiltinAgent(chat.agent) && <Button size="sm" variant="primary" disabled={isRunning} onClick={openModelPicker}>Choose another model</Button>}
+          {lastSent.current && <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => void retry()}>Retry</Button>}
+        </span>
+      }
     >
-      {turnError}
+      {errorShown ? (modelFailed ? "This chat needs a model that answers." : "The answer stopped with an error.") : turnError}
     </Notice>
   );
 
-  const stop = async () => {
-    if (!chatId) return;
-    try { await api.stopTurn(chatId); } catch (e) { setActionError(`Could not stop: ${errText(e)}`); }
+  /** Asks the backend to stop the turn; false when it could not (the composer lets Stop be pressed again). */
+  const stop = async (): Promise<boolean> => {
+    if (!chatId) return false;
+    try { await api.stopTurn(chatId); return true; } catch (e) { setActionError(`Could not stop: ${errText(e)}`); return false; }
   };
 
   const enabledProviders = providers.filter((p) => p.enabled);
@@ -313,7 +320,7 @@ export default function ChatPage() {
         if (p.name === "delegate") {
           let a: { agent?: string; task?: string } = {};
           try { a = JSON.parse(p.input || "{}"); } catch { /* partial input while streaming */ }
-          subAgents.push({ id: p.id, agent: a.agent || "sub-agent", task: a.task || "", running: p.status === "running" && isRunning,
+          subAgents.push({ id: p.id, agent: a.agent || "researcher", task: a.task || "", running: p.status === "running" && isRunning,
             failed: p.status === "error", output: p.output ?? "", startedAt: p.startedAt, endedAt: p.endedAt });
         }
       }
@@ -329,8 +336,7 @@ export default function ChatPage() {
     // Taken once: a click that stayed in the store would run the plan again each time this page opens.
     useChats.setState({ planAction: null });
     if (planAction.kind === "revise") {
-      setDraft("Revise the plan: ");
-      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
+      useComposerBridge.getState().insert(chat.id, "Revise the plan: ");
       return;
     }
     void (async () => {
@@ -365,8 +371,10 @@ export default function ChatPage() {
   );
   const showThinking = isRunning && !!messages && status?.state !== "waiting_run" && status?.state !== "waiting_approval"
     && (waitingFirstToken || !lastShowsProgress);
-  // Why nothing is arriving: reconnecting, or waiting for the request limit.
-  const waitNote = status?.state === "thinking" && status.message && !/^(Thinking|Reviewing new results)$/.test(status.message) ? status.message : null;
+  // What the agent is doing while nothing streams, in the backend's words ("Running run_shell", "2 sub-agents
+  // working", "Reconnecting", "train.py: no output for 5 min"), else plain "Thinking".
+  const waitLabel = (status?.state === "thinking" || status?.state === "running_tools") && status.message?.trim()
+    ? status.message.trim() : "Thinking";
   useEffect(() => { if (chatId && messages) knownCounts.set(chatId, messages.length); }, [chatId, messages]);
   const draft = (chatId && drafts[chatId]) || "";
   const setDraft = (s: string) => { if (chatId) setDrafts((d) => ({ ...d, [chatId]: s })); };
@@ -433,55 +441,58 @@ export default function ChatPage() {
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="relative min-h-0 flex-1">
-        <div
-          ref={scroller}
-          onScroll={onScroll}
-          onWheel={() => { gliding.current = false; }}
-          className={cn(
-            "lf-transcript absolute inset-0 overflow-y-auto [scrollbar-gutter:stable_both-edges]",
-            !empty && "[mask-image:linear-gradient(to_bottom,black_calc(100%-20px),transparent)]",
-          )}
+      {/* chatcn's stick-to-bottom: follows while at the bottom, lets go on the first scroll up, and
+          brings a newly sent question near the top. Keyed so a loaded transcript starts at its end. */}
+      <Conversation key={`${chat.id}:${messages ? "on" : "off"}`} anchor="[data-lf-turn=user]" className="min-h-0 flex-1">
+        <ConversationContent
+          label="Transcript"
+          viewportClassName="[scrollbar-gutter:stable_both-edges]"
+          className={cn("max-w-[760px] px-8 pt-8 sm:px-8", empty ? "min-h-full animate-lf-rise justify-end gap-3 pb-7" : "gap-6 pb-8")}
         >
           {empty ? (
-            <div key={chat.id} className="mx-auto flex min-h-full max-w-[760px] animate-lf-rise flex-col justify-end gap-3 px-8 pb-7 pt-8">
+            <>
               {notes}
-              <div className="px-1">
-                <h1 className="font-display text-[28px] font-medium leading-tight text-fg">
-                  {chat.agent === "mlintern" ? "What should ML Intern build?" : "What should we work on?"}
-                </h1>
-                {project?.path && (
-                  <p className="mt-1.5 truncate font-mono text-xs text-fg-subtle" title={project.path}>{project.path}</p>
-                )}
-              </div>
-            </div>
+              <ChatEmptyState
+                align="top"
+                title={<span className="font-display">{chat.agent === "mlintern" ? "What should ML Intern build?" : "What should we work on?"}</span>}
+                description={project?.path
+                  ? <span className="block truncate font-mono text-xs text-fg-subtle" title={project.path}>{project.path}</span>
+                  : undefined}
+                className="mx-0 max-w-none flex-none px-1 pb-0 pt-0 sm:px-1"
+              />
+            </>
           ) : (
-            <div className="mx-auto max-w-[760px] space-y-6 px-8 pb-8 pt-8">
+            <>
               {notes}
               {!messages && !msgError && <TranscriptSkeleton />}
               {messages?.map((m, i) => (
                 <Fragment key={m.id}>
-                <MessageView
-                  message={m}
-                  chatId={chat.id}
-                  live={isRunning && i === messages.length - 1}
-                  noticeRunIds={m.role === "assistant" ? runIdsOf(messages[i - 1]) : undefined}
-                  last={i === messages.length - 1}
-                />
-                {checkpoint?.upto === m.id && i < messages.length - 1 && (
-                  <button
-                    type="button"
-                    onClick={() => useApp.getState().openPage({ kind: "context" })}
-                    title="Read the summary the agent works from"
-                    className={cn("flex w-full items-center gap-3 rounded text-xs text-fg-subtle hover:text-fg", FOCUS_RING)}
-                  >
-                    <span aria-hidden className="h-px flex-1 bg-border" />Older messages are summarized for the agent<span aria-hidden className="h-px flex-1 bg-border" />
-                  </button>
-                )}
+                  {/* data-slot="message": chatcn's stick-to-bottom counts these for the jump pill's unread number. */}
+                  <div data-slot="message" data-lf-turn={m.role === "user" && !m.hidden ? "user" : undefined}>
+                    <MessageView
+                      message={m}
+                      chatId={chat.id}
+                      live={isRunning && i === messages.length - 1}
+                      noticeRunIds={m.role === "assistant" ? runIdsOf(messages[i - 1]) : undefined}
+                      last={i === messages.length - 1}
+                    />
+                  </div>
+                  {checkpoint?.upto === m.id && i < messages.length - 1 && (
+                    <button
+                      type="button"
+                      onClick={() => useApp.getState().openPage({ kind: "context" })}
+                      title="Read the summary the agent works from"
+                      className={cn("flex w-full items-center gap-3 rounded text-xs text-fg-subtle hover:text-fg", FOCUS_RING)}
+                    >
+                      <span aria-hidden className="h-px flex-1 bg-border" />Older messages are summarized for the agent<span aria-hidden className="h-px flex-1 bg-border" />
+                    </button>
+                  )}
                 </Fragment>
               ))}
               {showThinking && (
-                <div className="flex h-6 animate-lf-fade items-center gap-2 text-fg-subtle" role="status" aria-label={waitNote ?? "The agent is thinking"}><Dots />{waitNote && <span className="text-xs text-fg-muted">{waitNote}</span>}</div>
+                <div className="flex h-6 min-w-0 animate-lf-fade items-center text-[13px]" role="status" aria-live="polite">
+                  <ShimmerText className="max-w-full truncate font-normal">{waitLabel}</ShimmerText>
+                </div>
               )}
               {turnNote}
               {status?.state === "paused" && !isRunning && messages && (
@@ -496,20 +507,11 @@ export default function ChatPage() {
               )}
               {planNote && <Notice tone="neutral" role="status">{planNote}</Notice>}
               <ErrorNote error={actionError} />
-            </div>
+            </>
           )}
-        </div>
-        {!stuck && !empty && (
-          <IconButton
-            label="Jump to latest"
-            onClick={jumpToBottom}
-            className="absolute bottom-3 left-1/2 -translate-x-1/2 animate-lf-pop rounded-full bg-raised shadow-pop hover:bg-surface-2"
-          >
-            <ArrowDown />
-            {isRunning && <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-accent" aria-hidden />}
-          </IconButton>
-        )}
-      </div>
+        </ConversationContent>
+        {!empty && <ScrollToBottom when="away" />}
+      </Conversation>
 
       <div className={empty ? "flex min-h-0 flex-1 flex-col" : "shrink-0"}>
         <Composer
@@ -533,28 +535,21 @@ export default function ChatPage() {
         {empty && (
           <div className="mx-auto w-full max-w-[760px] animate-lf-fade px-8 pb-8">
             {(turnError || actionError) && <div className="mb-3 space-y-2">{turnNote}<ErrorNote error={actionError} /></div>}
-            <SectionHeader title="Suggestions" className="mb-1 px-1" />
-            <ul className="grid gap-2 sm:grid-cols-2">
+            {/* Starters go into the box (after anything typed), never straight to the agent. */}
+            <Suggestions variant="cards" label="Suggestions" className="px-1 [&>[role=group]]:-mx-1">
               {examples.map((ex) => (
-                <li key={ex.prompt}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDraft(ex.prompt);
-                      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>("[data-composer] textarea")?.focus());
-                    }}
-                    title={ex.prompt}
-                    className="lf-row group flex h-full w-full min-w-0 items-start gap-3 rounded-xl bg-surface p-3 text-left text-[13px] shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
-                  >
-                    <span aria-hidden className="lf-tile flex size-7 shrink-0 items-center justify-center rounded-lg" style={{ "--tile": partColor(ex.part) } as CSSProperties}><ex.icon className="size-3.5" /></span>
-                    <span className="min-w-0 flex-1">
-                    <span className="block font-medium text-fg">{ex.title}</span>
-                    <span className="mt-0.5 line-clamp-2 block text-xs leading-4 text-fg-muted">{ex.prompt}</span>
-                    </span>
-                  </button>
-                </li>
+                <Suggestion
+                  key={ex.prompt}
+                  icon={<ex.icon aria-hidden />}
+                  value={ex.prompt}
+                  title={ex.prompt}
+                  description={<span className="line-clamp-2">{ex.prompt}</span>}
+                  onSelect={(prompt) => useComposerBridge.getState().insert(chat.id, prompt)}
+                >
+                  {ex.title}
+                </Suggestion>
               ))}
-            </ul>
+            </Suggestions>
           </div>
         )}
       </div>

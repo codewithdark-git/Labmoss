@@ -257,7 +257,7 @@ function Guide({ open, mounted, onToggle }: { open: boolean; mounted: boolean; o
         aria-expanded={open}
         className={`lf-row flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left text-[13px] font-medium text-fg hover:bg-surface-2 ${FOCUS_RING}`}
       >
-        <ChevronRight className={cn("size-3.5 shrink-0 text-fg-muted transition-transform duration-200", open && "rotate-90")} aria-hidden />
+        <ChevronRight className={cn("size-3.5 shrink-0 text-fg-muted transition-transform duration-200 ease-out", open && "rotate-90")} aria-hidden />
         <span className="truncate">How to create a Google OAuth client</span>
         <span className="shrink-0 text-xs font-normal text-fg-subtle">About 5 minutes, free</span>
       </button>

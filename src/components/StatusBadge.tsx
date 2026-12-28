@@ -14,11 +14,6 @@ const META: Record<Busy, { label: string; tone: StatusTone }> = {
   error: { label: "Error", tone: "bad" },
 };
 
-/** The agent's "thinking" indicator: three dots that breathe in sequence. */
-export function Dots() {
-  return <span className="lf-dots" aria-hidden><span /><span /><span /></span>;
-}
-
 /**
  * `variant="pill"` (default): dot + word, for headers and the composer. Never pulses (headers stay still).
  * `variant="icon"`: the dot only (the word is the tooltip and accessible name), for dense list rows;

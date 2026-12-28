@@ -1,7 +1,7 @@
-// Launch a tracked run from a snapshot of the project folder.
+// Launch a tracked run: on this PC in the project folder, on Kaggle from a copy of it.
 // Defaults come from the project's settings (Runs on, Kaggle GPU on/off, accelerator).
 // Only the chosen compute is talked about: a local run shows nothing about Kaggle.
-import { runLabel } from "../lib/status";
+import { runLabel, useLive } from "../lib/status";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { SWEEP_MAX, expandSweep } from "../lib/sweep";
 import { TriangleAlert, CircleCheck, Cpu, Info, Zap } from "lucide-react";
@@ -35,7 +35,10 @@ export default function LaunchRunDialog({
   const [backend, setBackend] = useState<Backend>(initialBackend !== "local" ? initialBackend : again ?? initialBackend);
   const [command, setCommand] = useState(initial?.command ?? project.runCommand ?? "");
   // GPU choice is kept per place: Kaggle GPU spends weekly quota, a local GPU costs nothing.
-  const [gpuLocal, setGpuLocal] = useState(again === "local" ? initial!.gpu !== false : true);
+  const [gpuPicked, setGpuLocal] = useState<boolean | null>(again === "local" ? initial!.gpu !== false : null);
+  // The live readings know this PC's GPU at once; the full check below takes seconds.
+  const liveGpu = useLive((s) => (s.compute ? s.compute.gpus[0]?.name ?? "" : null));
+  const gpuLocal = gpuPicked ?? liveGpu !== "";
   const [gpuKaggle, setGpuKaggle] = useState(again === "kaggle" ? !!initial!.gpu : !!settings?.kaggleGpu);
   const [accelerator, setAccelerator] = useState(
     KAGGLE_ACCELERATORS.some((a) => a.id === settings?.kaggleAccelerator) ? settings!.kaggleAccelerator! : DEFAULT_ACCELERATOR,
@@ -47,9 +50,11 @@ export default function LaunchRunDialog({
   const [sys, setSys] = useState<SystemReport | null>(null);
   const [kaggle, setKaggle] = useState<KaggleStatus | null>(null);
   const [google, setGoogle] = useState<GoogleStatus | null>(null);
-  const [checking, setChecking] = useState(true);
+  const [checked, setChecked] = useState({ sys: false, kaggle: false, google: !GOOGLE_ENABLED });
 
   const isKaggle = backend === "kaggle";
+  // Only what this place needs is waited for.
+  const checking = !(isKaggle ? checked.kaggle : backend === "local" ? checked.sys : checked.google);
   const gpu = isKaggle ? gpuKaggle : gpuLocal;
   const setGpu = isKaggle ? setGpuKaggle : setGpuLocal;
   const kaggleGpuRun = isKaggle && gpu;
@@ -57,13 +62,11 @@ export default function LaunchRunDialog({
 
   useEffect(() => {
     let alive = true;
-    Promise.allSettled([api.systemCheck(), api.kaggleStatus(), GOOGLE_ENABLED ? api.googleStatus() : Promise.resolve(null)]).then(([s, k, g]) => {
-      if (!alive) return;
-      if (s.status === "fulfilled") setSys(s.value);
-      if (k.status === "fulfilled") setKaggle(k.value);
-      if (g.status === "fulfilled") setGoogle(g.value);
-      setChecking(false);
-    });
+    const read = <T,>(what: keyof typeof checked, p: Promise<T>, set: (v: T) => void) =>
+      p.then((v) => { if (alive) set(v); }).catch(() => { /* shown as unknown */ }).finally(() => { if (alive) setChecked((c) => ({ ...c, [what]: true })); });
+    void read("sys", api.systemCheck(), setSys);
+    void read("kaggle", api.kaggleStatus(), setKaggle);
+    if (GOOGLE_ENABLED) void read("google", api.googleStatus(), setGoogle);
     return () => { alive = false; };
   }, []);
 
@@ -94,7 +97,7 @@ export default function LaunchRunDialog({
 
   const gpuBlurb = isKaggle
     ? "Uses your weekly Kaggle GPU time"
-    : checking ? "Checking this PC" : cudaGpu ? cudaGpu.name : "No NVIDIA GPU found: uses the CPU";
+    : cudaGpu?.name || liveGpu || (checking && liveGpu == null ? "Checking this PC" : "No NVIDIA GPU found: uses the CPU");
   const cpuBlurb = isKaggle ? "Uses no GPU time" : "The run cannot see the GPU";
 
   const variants = useMemo(() => expandSweep(command.trim()), [command]);
