@@ -670,6 +670,10 @@ pub struct LaunchInput {
     /// The checkpoint the user confirmed, when it lies outside the run's own output folder.
     #[serde(default)]
     pub resume_ok: Option<String>,
+    /// The run goes on from one the agent started without asking: it does not get the account tokens either.
+    /// Never set from the UI.
+    #[serde(skip)]
+    pub no_tokens: bool,
     /// Return as soon as the run is listed; packing and sending go on by themselves (the New run dialog).
     #[serde(skip)]
     pub background: bool,
@@ -783,7 +787,7 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
     if let Some(l) = input.note.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
         handle["label"] = serde_json::Value::String(l.to_string());
     }
-    if crate::shell::unasked() {
+    if crate::shell::unasked() || input.no_tokens || withheld_tokens(&st, input.resume_from.as_deref()) {
         handle["noTokens"] = serde_json::Value::Bool(true);
     }
     // A continued run needs the data the first part had.
@@ -922,6 +926,11 @@ pub fn is_live(st: &SharedState, id: &str) -> bool {
     get_run(st, id).is_ok_and(|r| !r.is_terminal())
 }
 
+/// Whether run `id` was kept from the account tokens: a run continued from its checkpoint is kept from them too.
+fn withheld_tokens(st: &SharedState, id: Option<&str>) -> bool {
+    id.and_then(|id| get_run(st, id.trim()).ok()).is_some_and(|r| r.handle.get("noTokens").and_then(|v| v.as_bool()) == Some(true))
+}
+
 /// Launch a run's command again somewhere else: `to` "local" = this PC, else Kaggle (`accelerator` None = a Kaggle
 /// CPU). The old run is stopped first, so the two never spend quota together.
 pub async fn move_run(app: AppHandle, st: SharedState, id: &str, accelerator: Option<String>, to: Option<String>) -> Result<Run> {
@@ -973,6 +982,8 @@ pub async fn move_run(app: AppHandle, st: SharedState, id: &str, accelerator: Op
         // Still from the same checkpoint, when it was itself continued from one.
         resume_from,
         resume_ok,
+        // Moving is not looking at the code: a run the agent started without asking stays without the tokens.
+        no_tokens: run.handle.get("noTokens").and_then(|v| v.as_bool()) == Some(true),
         ..Default::default()
     })
     .await
@@ -1203,6 +1214,22 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_kept_from_the_tokens_passes_that_on() {
+        let st = crate::llm::tests::test_state();
+        st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p','.')", []).unwrap();
+        let run = |id: &str, handle: serde_json::Value| Run {
+            id: id.into(), project_id: "p".into(), chat_id: None, backend: "kaggle".into(), command: "c".into(), status: "cancelled".into(),
+            exit_code: None, external_url: None, handle, metrics: Default::default(), note: None, gpu: true, created_at: 1, started_at: None, ended_at: None,
+        };
+        insert_run(&st, &run("run_unasked", serde_json::json!({ "noTokens": true }))).unwrap();
+        insert_run(&st, &run("run_asked", serde_json::json!({}))).unwrap();
+        assert!(withheld_tokens(&st, Some("run_unasked")));
+        assert!(!withheld_tokens(&st, Some("run_asked")));
+        assert!(!withheld_tokens(&st, Some("run_gone")));
+        assert!(!withheld_tokens(&st, None));
+    }
 
     #[test]
     fn secrets_files_stay_on_this_pc() {
