@@ -3,8 +3,9 @@
 import type { CSSProperties } from "react";
 import { Activity, CircleCheck, CircleX, Zap } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { InlineSuggestion } from "@/components/ui/chatcn/inline-suggestion";
 import {
-  TriangleAlert, ArrowUp, Bell, CheckCircle2, ChevronDown, Folder, Loader2, Plus, RotateCcw, SquareTerminal, XCircle,
+  TriangleAlert, Bell, CheckCircle2, ChevronDown, Folder, Play, Plus, RotateCcw, SquareTerminal, XCircle,
 } from "lucide-react";
 import { api, errText, events, type Notice as AppNotice, type Provider, type Run, type RunUsage } from "../lib/api";
 import { useApp } from "../lib/store";
@@ -21,6 +22,9 @@ import { MenuItem, MenuLabel, MenuSeparator, Popover } from "../components/Permi
 import ProjectCard, { shortPath, type ProjectCardData } from "../components/ProjectCard";
 import GpuActivity, { KaggleQuotaBar, LiveGpuRuns, useQuotaRefresh } from "../components/GpuActivity";
 import { providerUsable } from "../components/setup/common";
+import { SendButton } from "../components/chat/SendButtons";
+import { useComposerBridge } from "../lib/composerBridge";
+import { completePrompt, recallPrompts, rememberPrompt } from "../lib/promptHistory";
 
 const HOME_PROJECT_KEY = "lf.home.project";
 /** Projects listed on home before "Show all". */
@@ -77,21 +81,16 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
   const [error, setError] = useState<string | null>(null);
   // A chat created for a message that then failed to send; reused on retry so no empty chats pile up.
   const pending = useRef<{ chatId: string; projectId: string } | null>(null);
-  const area = useRef<HTMLTextAreaElement>(null);
+  const focusBox = () => document.getElementById("lf-home-input")?.focus();
+  // Ghost completion from the user's own earlier prompts on this PC (lib/promptHistory.ts).
+  const [history] = useState(recallPrompts);
+  const ghost = useMemo(() => completePrompt(text, history), [text, history]);
 
   // Keep the choice valid when projects are added or removed.
   useEffect(() => {
     if (projectId && projects.some((p) => p.id === projectId)) return;
     setProjectId(projects[0]?.id ?? null);
   }, [projects, projectId]);
-
-  // Grow with the text up to a limit, then scroll.
-  useEffect(() => {
-    const el = area.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
-  }, [text]);
 
   const project = projects.find((p) => p.id === projectId) ?? null;
   const noProjects = projects.length === 0;
@@ -101,12 +100,13 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
     setProjectId(id);
     setMenu(false);
     try { localStorage.setItem(HOME_PROJECT_KEY, id); } catch { /* per-viewer convenience only */ }
-    area.current?.focus();
+    focusBox();
   };
 
-  const submit = async (e?: FormEvent) => {
+  /** `remember` false keeps text put in from elsewhere (the bridge) out of the prompt history. */
+  const submit = async (e?: FormEvent, override?: string, remember = true) => {
     e?.preventDefault();
-    const msg = text.trim();
+    const msg = (override ?? text).trim();
     if (!project || !msg || sending) return;
     const pid = project.id;
     setSending(true);
@@ -127,6 +127,7 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
         throw err;
       }
       pending.current = null;
+      if (remember) rememberPrompt(msg, { chatId, projectId: pid });
       setText("");
       setSending(false);
       try { localStorage.setItem(HOME_PROJECT_KEY, pid); } catch { /* ignore */ }
@@ -142,6 +143,19 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
     }
   };
 
+  // Text sent to the home prompt from elsewhere: after what is typed, then focus; `send` sends it.
+  const request = useComposerBridge((s) => s.request);
+  useEffect(() => {
+    if (!request || request.chatId !== null) return;
+    useComposerBridge.getState().take(request.id);
+    const next = text.trim() ? `${text.replace(/\s+$/, "")}\n\n${request.text}` : request.text;
+    setText(next);
+    requestAnimationFrame(focusBox);
+    // Sent at once only into an empty box: what the user typed is never sent along unasked.
+    if (request.send && !text.trim()) void submit(undefined, next, false);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request]);
+
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -153,16 +167,17 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
     <div className="space-y-3">
       <form
         onSubmit={submit}
-        onMouseDown={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); area.current?.focus(); } }}
-        className="rounded-[20px] bg-raised px-4 pb-3 pt-3.5 shadow-composer transition-shadow duration-150 focus-within:shadow-[0_0_0_1px_var(--lf-border-strong),var(--shadow-composer)]"
+        onMouseDown={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); focusBox(); } }}
+        className="rounded-[20px] bg-raised px-0.5 pb-3 pt-0.5 shadow-composer transition-shadow duration-150 focus-within:shadow-[0_0_0_1px_var(--lf-border-strong),var(--shadow-composer)]"
       >
         <label htmlFor="lf-home-input" className="sr-only">Message</label>
-        <textarea
+        {/* Tab takes the grey completion, Esc hides it. The field's padding is the mirror's, so the ghost lines up. */}
+        <InlineSuggestion
           id="lf-home-input"
-          ref={area}
           rows={2}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onValueChange={setText}
+          suggestion={ghost}
           onKeyDown={onKey}
           autoFocus={!noProjects}
           disabled={sending || noProjects}
@@ -171,9 +186,9 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
             noProjects ? "Add a project to start a chat"
               : project ? `Ask about ${project.name}, or describe an experiment` : "Ask a question or describe an experiment"
           }
-          className="block max-h-[240px] min-h-12 w-full resize-none bg-transparent text-[15px] leading-6 text-fg placeholder:text-fg-subtle focus:outline-none disabled:opacity-60"
+          containerClassName="max-h-[240px] overflow-y-auto"
         />
-        <div className="mt-2 flex items-center gap-2">
+        <div className="flex items-center gap-2 px-3.5">
           {/* With no projects the single "Add project" lives in the Projects section below. */}
           {noProjects ? null : (
             <Popover
@@ -217,18 +232,7 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
             shortcut={canSend ? "Enter" : undefined}
             align="end"
           >
-            <button
-              type="submit"
-              disabled={!canSend || sending}
-              aria-busy={sending || undefined}
-              aria-label="Send"
-              className={cn(
-                `inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,transform] duration-150 ${FOCUS_RING} focus-visible:ring-offset-2 focus-visible:ring-offset-raised`,
-                canSend ? "lf-primary active:scale-95" : "cursor-default bg-surface-3 text-fg-subtle",
-              )}
-            >
-              {sending ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <ArrowUp className="size-4" aria-hidden />}
-            </button>
+            <SendButton type="submit" disabled={!canSend && !sending} busy={sending} />
           </Tooltip>
         </div>
       </form>
@@ -251,6 +255,7 @@ function NoticeIcon({ n }: { n: AppNotice }) {
   const tone = noticeSummary(n).tone;
   if (n.kind === "attention") return <TriangleAlert className="size-3.5 text-warn" />;
   if (n.kind === "recovered") return <RotateCcw className="size-3.5 text-good" />;
+  if (n.kind === "started") return <Play className="size-3.5 text-good" />;
   if (n.kind === "shell_done") return <SquareTerminal className="size-3.5 text-fg-subtle" />;
   if (n.kind === "terminal") return tone === "bad" ? <XCircle className="size-3.5 text-danger" /> : <CheckCircle2 className={cn("size-3.5", tone === "good" ? "text-good" : "text-fg-subtle")} />;
   return <Bell className="size-3.5 text-fg-subtle" />;
@@ -315,7 +320,7 @@ function WeekStrip({ runs, active, now, gpuSeconds }: { runs: Run[] | null; acti
   const items = [
     { label: "Running now", value: String(active), color: "var(--lf-accent)", icon: Activity },
     { label: "Finished this week", value: String(n("succeeded")), color: "var(--lf-good)", icon: CircleCheck },
-    { label: "Failed this week", value: String(n("failed", "lost")), color: "var(--lf-danger)", icon: CircleX },
+    { label: "Failed this week", value: String(n("failed", "lost", "diverged")), color: "var(--lf-danger)", icon: CircleX },
     { label: "Kaggle GPU this week", value: formatHours(gpuSeconds), color: "var(--lf-accent-2)", icon: Zap },
   ];
   return (
@@ -620,7 +625,7 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
                 title="No projects yet"
                 action={<Button variant="primary" onClick={onNewProject}><Plus className="size-3.5" aria-hidden /> Add project</Button>}
               >
-                A project is a folder with your code. The agent works in it, and each run starts from a copy.
+                A project is a folder with your code. The agent and runs on this PC work in it; Kaggle runs get a copy.
               </EmptyState>
             )}
             {runsError && <div className="mt-2"><ErrorNote error={runsError} /></div>}

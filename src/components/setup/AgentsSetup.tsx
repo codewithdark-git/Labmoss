@@ -129,7 +129,7 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
   const [toggling, setToggling] = useState(false);
   // "Full access" is picked but not yet confirmed: the Select keeps the previous mode until then.
   const [askFull, setAskFull] = useState(false);
-  const permRef = useRef<HTMLSelectElement>(null);
+  const permRef = useRef<HTMLButtonElement>(null);
   const disclosure = useDisclosure();
   const projectId = useApp((s) => s.projectId);
   const projectName = useApp((s) => s.projects.find((p) => p.id === s.projectId)?.name);
@@ -231,7 +231,7 @@ function AgentCard({ agent: a, providers, onSaved }: { agent: AgentInfo; provide
           aria-controls={panelId}
           className={`flex min-w-0 flex-1 items-center gap-2 rounded-md text-left ${FOCUS_RING}`}
         >
-          <ChevronRight className={cn("size-3.5 shrink-0 text-fg-subtle transition-transform duration-200", disclosure.open && "rotate-90")} aria-hidden />
+          <ChevronRight className={cn("size-3.5 shrink-0 text-fg-subtle transition-transform duration-200 ease-out", disclosure.open && "rotate-90")} aria-hidden />
           <span className="min-w-0 flex-1">
             <span className="block truncate text-[13px] font-medium leading-5 text-fg" title={a.name}>{a.name}</span>
             <span className="block truncate font-mono text-[11px] leading-4 text-fg-subtle" title={a.installed ? a.path ?? undefined : a.installHint}>

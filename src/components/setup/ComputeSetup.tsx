@@ -389,7 +389,7 @@ function KaggleSection({ onChange, titled }: { onChange?: () => void; titled?: b
                   aria-expanded={pasteBox.open}
                   className={`inline-flex h-7 items-center gap-1 rounded-md text-xs text-fg-muted transition-colors duration-150 hover:text-fg ${FOCUS_RING}`}
                 >
-                  <ChevronRight className={cn("size-3.5 transition-transform duration-200", pasteBox.open && "rotate-90")} aria-hidden />
+                  <ChevronRight className={cn("size-3.5 transition-transform duration-200 ease-out", pasteBox.open && "rotate-90")} aria-hidden />
                   Paste kaggle.json instead
                 </button>
                 <Collapse open={pasteBox.open} mounted={pasteBox.mounted}>

@@ -227,7 +227,7 @@ mod tests {
             output: output.map(str::to_string),
             status: status.into(),
             started_at: Some(1),
-            ended_at: None,
+            ended_at: None, waited_ms: None,
         };
         let mut parts = vec![tool("done", Some("ok")), tool("running", Some("epoch 1")), tool("pending_approval", None)];
         assert!(close_open_steps(&mut parts));

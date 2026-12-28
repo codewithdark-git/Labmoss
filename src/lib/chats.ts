@@ -1,4 +1,5 @@
 // The open project's chats, shared by the sidebar (list) and the chat page (transcript).
+import { forgetPrompts } from "./promptHistory";
 import { create } from "zustand";
 import { api, errText, type AgentId, type Chat } from "./api";
 import { useApp } from "./store";
@@ -78,6 +79,7 @@ export const useChats = create<ChatStore>((set, get) => ({
   remove: async (id) => {
     if (get().running.has(id)) await api.stopTurn(id).catch(() => { /* ignore */ });
     await api.deleteChat(id);
+    forgetPrompts({ chatId: id });
     set((s) => ({ chats: (s.chats ?? []).filter((c) => c.id !== id) }));
     if (useApp.getState().chatId === id) useApp.setState({ chatId: null });
   },

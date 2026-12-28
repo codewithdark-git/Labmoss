@@ -225,6 +225,7 @@ impl TurnSink {
             status: "running".into(),
             started_at: Some(crate::db::now_ms()),
             ended_at: None,
+            waited_ms: None,
         });
         self.flush(true);
     }
@@ -233,13 +234,18 @@ impl TurnSink {
     pub fn tool_update(&mut self, id: &str, status: &str, output: Option<&str>) {
         let mut forced = true;
         for p in self.msg.parts.iter_mut() {
-            if let Part::Tool { id: pid, status: pst, output: pout, started_at, ended_at, .. } = p {
+            if let Part::Tool { id: pid, status: pst, output: pout, started_at, ended_at, waited_ms, .. } = p {
                 if pid == id {
                     let now = crate::db::now_ms();
+                    if pst == "pending_approval" && status != "pending_approval" {
+                        *waited_ms = started_at.map(|s| (now - s).max(0));
+                    }
                     match status {
                         // Approval wait is not work time: the clock starts when the call runs.
                         "running" if pst == "pending_approval" => *started_at = Some(now),
-                        "done" | "error" | "denied" => *ended_at = Some(now),
+                        // Nothing ran: no time was spent on it.
+                        "denied" => (*started_at, *ended_at) = (Some(now), Some(now)),
+                        "done" | "error" => *ended_at = Some(now),
                         _ => {}
                     }
                     // More output of a running step is progress, like text.

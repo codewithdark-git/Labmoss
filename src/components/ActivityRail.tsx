@@ -1,7 +1,7 @@
 // The Overview panel. Project first (environment, improvement, context, changes), then the work under
 // way: the agent and its sub-agents, runs, downloads and other chats, then the compute in use.
 // The dashboard already shows the quota and notices, so they are left out there.
-import { kaggleTiming, shortDuration } from "../lib/kaggleTiming";
+import { isStopping, kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useMemo, useRef, useState } from "react";
 import { ChevronRight, FlaskConical, GraduationCap, Square } from "lucide-react";
 import StatusBadge from "./StatusBadge";
@@ -19,17 +19,19 @@ import { LeadDot, LINE, ROW, Section } from "./PanelRow";
 import { KaggleQuotaBar, useQuotaRefresh } from "./GpuActivity";
 import { ResourcesPanel } from "../pages/Runs";
 import { BACKEND_LABEL } from "../lib/labels";
-import { Button, ErrorNote, IconButton, InlineConfirm, Meter, RelTime, Skeleton, Sparkline, formatClock, formatMb, useNow, cn, type StatusTone, REVEAL } from "./ui";
+import { Button, ErrorNote, IconButton, InlineConfirm, Meter, RelTime, Skeleton, Sparkline, formatMb, useNow, cn, REVEAL } from "./ui";
 import PlanChecklist from "./PlanChecklist";
 import { TransferRow, useTransfers } from "./Transfers";
 import { formatPct } from "./ResourceChart";
-
-const RUN_TONE: Record<RunStatus, StatusTone> = {
-  submitting: "neutral", queued: "neutral", running: "live", waiting_user: "warn",
-  succeeded: "good", failed: "bad", cancelled: "neutral", lost: "bad",
-};
+import { BackgroundRunRow, type BackgroundRunStatus } from "@/components/ui/chatcn/background-run";
 
 // ---------- active runs ----------
+
+/** A Labmoss run status in chatcn's run vocabulary. */
+const BG_STATUS: Record<RunStatus, BackgroundRunStatus> = {
+  submitting: "queued", queued: "queued", running: "running", waiting_user: "needs-input",
+  succeeded: "done", diverged: "failed", failed: "failed", cancelled: "cancelled", lost: "failed",
+};
 
 /** One line of live numbers for a run, using only the compute it runs on. */
 function LiveMeter({ run }: { run: Run }) {
@@ -72,27 +74,34 @@ function RunRow({ run, now }: { run: Run; now: number }) {
   if (asking) {
     return (
       <li className="px-2 py-1.5">
-        <InlineConfirm question={`Stop ${runName(run)}?`} consequence="Its results so far are kept." verb="Stop" busy={busy} onConfirm={() => void stop()} onCancel={() => setAsking(false)} returnFocus={() => stopBtn.current} />
+        <InlineConfirm question={`Stop ${runName(run)}?`} consequence={isStopping(run) ? "It is saving its files. Ending it now loses them." : "Its results so far are kept."} verb={isStopping(run) ? "End now" : "Stop"} busy={busy} onConfirm={() => void stop()} onCancel={() => setAsking(false)} returnFocus={() => stopBtn.current} />
         <ErrorNote error={error} />
       </li>
     );
   }
+  // chatcn's run row: glyph, name, elapsed time, the latest status line and where it runs (mono).
+  // The progress bar and live usage sit under its lines; Stop covers the time on hover and focus.
+  const step = [`${status}${queued}`, progress?.reason].filter(Boolean).join(" · ");
   return (
-    <li className="group relative">
-      <IconButton ref={stopBtn} size="sm" label="Stop this run" tipAlign="end" className={cn("absolute right-1 top-1 z-[1] bg-surface-2", REVEAL)} onClick={() => { setError(null); setAsking(true); }}><Square /></IconButton>
-      <button type="button" onClick={() => openRunAnywhere(run)} className={ROW} title={`${status}: ${run.command}`}>
-        <LeadDot tone={RUN_TONE[run.status] ?? "neutral"} pulse={run.status === "running"} />
-        <span className="min-w-0 flex-1">
-          <span className={LINE}>
-            <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{runName(run)}</span>
-            <span className="tabular shrink-0 text-[11px] text-fg-subtle transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" title="Elapsed"><span className="sr-only">Elapsed </span>{formatClock(now - started)}</span>
-          </span>
-          <span className={cn("block truncate text-xs", run.status === "waiting_user" ? "text-warn" : "text-fg-subtle")}>{status}{queued} · {where}{flaky}</span>
-          {progress?.reason && <span className="block truncate text-[11px] text-fg-subtle" title={progress.reason}>{progress.reason}</span>}
-          <RunProgressLine p={progress} className="pt-1" />
+    <li className="group relative" title={`${status}: ${run.command}`}>
+      <IconButton ref={stopBtn} size="sm" label="Stop this run" tipAlign="end" className={cn("absolute right-1.5 top-2 z-[1] bg-surface-2", REVEAL)} onClick={() => { setError(null); setAsking(true); }}><Square /></IconButton>
+      <BackgroundRunRow
+        run={{ id: run.id, title: runName(run), status: BG_STATUS[run.status] ?? "running", step, context: `${where}${flaky}`, startedAt: started }}
+        onClick={() => openRunAnywhere(run)}
+        className={cn(
+          "chatcn-text-13 py-2 [&_[data-slot=background-run-row-chevron]]:hidden",
+          "[&_[data-slot=background-run-row-time]]:transition-opacity [&_[data-slot=background-run-row-time]]:duration-150",
+          "group-hover:[&_[data-slot=background-run-row-time]]:opacity-0 group-focus-within:[&_[data-slot=background-run-row-time]]:opacity-0",
+        )}
+      />
+      {/* Beside the row button, not in it: a button's contents are not read as a progress bar.
+          Indented to the row's text column (padding + unread slot + glyph + gaps = 3.125rem). */}
+      {(progress || run.status === "running") && (
+        <div className="-mt-1.5 space-y-1 pb-2 pe-2.5 ps-[3.125rem]">
+          <RunProgressLine p={progress} />
           {run.status === "running" && <LiveMeter run={run} />}
-        </span>
-      </button>
+        </div>
+      )}
     </li>
   );
 }

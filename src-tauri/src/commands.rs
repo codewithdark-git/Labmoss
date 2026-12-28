@@ -43,12 +43,18 @@ pub struct ProjectInput {
     pub default_backend: Option<String>,
     /// Omitted = keep the existing project's settings.
     pub settings: Option<db::ProjectSettings>,
+    /// The user said yes to making a folder that is not there.
+    #[serde(default)]
+    pub create_folder: bool,
 }
 
 #[tauri::command]
 pub fn list_projects(state: State<'_, SharedState>) -> CmdResult<Vec<Project>> {
     db::list_projects(&state).map_err(err)
 }
+
+/// Starts the error that asks whether to make the folder (ProjectDialog.tsx).
+const NO_FOLDER: &str = "This folder does not exist";
 
 #[tauri::command]
 pub fn save_project(state: State<'_, SharedState>, input: ProjectInput) -> CmdResult<Project> {
@@ -58,6 +64,13 @@ pub fn save_project(state: State<'_, SharedState>, input: ProjectInput) -> CmdRe
     let path = std::path::PathBuf::from(input.path.trim());
     if !path.is_absolute() {
         return Err("Choose an absolute folder path".into());
+    }
+    if path.is_file() {
+        return Err("That is a file. Choose the folder it is in.".into());
+    }
+    // A typing mistake must not leave an empty folder behind that looks like the project.
+    if !path.is_dir() && input.id.is_none() && !input.create_folder {
+        return Err(format!("{NO_FOLDER}: {}", path.display()));
     }
     std::fs::create_dir_all(&path).map_err(|e| format!("Cannot create folder: {e}"))?;
     let existing = input.id.as_deref().and_then(|id| db::get_project(&state, id).ok());
@@ -118,9 +131,12 @@ fn normalize_project_settings(mut s: db::ProjectSettings) -> db::ProjectSettings
     s
 }
 
+/// Its live runs are ended first: deleting the project deletes them, and a Kaggle run nobody tracks keeps a GPU session.
 #[tauri::command]
-pub fn delete_project(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
-    db::delete_project(&state, &id).map_err(err)
+pub async fn delete_project(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<()> {
+    let st = state.inner().clone();
+    compute::end_project_runs(&app, &st, &id).await.map_err(|e| format!("{e:#}"))?;
+    tokio::task::spawn_blocking(move || db::delete_project(&st, &id)).await.map_err(err)?.map_err(err)
 }
 
 // ---------- chats ----------
@@ -348,8 +364,19 @@ pub struct LogChunk {
 }
 
 #[tauri::command]
-pub async fn launch_run(app: AppHandle, state: State<'_, SharedState>, input: LaunchInput) -> CmdResult<Run> {
+pub async fn launch_run(app: AppHandle, state: State<'_, SharedState>, mut input: LaunchInput) -> CmdResult<Run> {
+    input.background = true;
     compute::launch_run(app, state.inner().clone(), input).await.map_err(|e| format!("{e:#}"))
+}
+
+/// Ask the backend about a run now instead of at the next check.
+#[tauri::command]
+pub fn check_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<bool> {
+    let run = compute::get_run(&state, &id).map_err(err)?;
+    if run.is_terminal() {
+        return Ok(compute::kaggle::fetch_again(app, state.inner().clone(), run));
+    }
+    Ok(compute::kaggle::check_now(&id))
 }
 
 #[tauri::command]
@@ -382,8 +409,9 @@ pub async fn get_run_metrics(state: State<'_, SharedState>, id: String, from: Op
 }
 
 #[tauri::command]
-pub async fn move_run(app: AppHandle, state: State<'_, SharedState>, id: String, accelerator: Option<String>) -> CmdResult<Run> {
-    compute::move_run(app, state.inner().clone(), &id, accelerator).await.map_err(|e| format!("{e:#}"))
+/// `to`: "local" moves the run to this PC; left out or "kaggle", to `accelerator` on Kaggle (none = a CPU).
+pub async fn move_run(app: AppHandle, state: State<'_, SharedState>, id: String, accelerator: Option<String>, to: Option<String>) -> CmdResult<Run> {
+    compute::move_run(app, state.inner().clone(), &id, accelerator, to).await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -392,17 +420,16 @@ pub async fn cancel_run(app: AppHandle, state: State<'_, SharedState>, id: Strin
 }
 
 /// Async: ending a run builds its notice (log tails, run list) off the UI thread.
+/// A live run is ended where it runs first (on Kaggle it would keep a GPU session).
 #[tauri::command]
 pub async fn abandon_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<Run> {
-    let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || compute::abandon_run(&app, &st, &id)).await.map_err(err)?.map_err(err)
+    compute::abandon_live_run(app, state.inner().clone(), &id).await.map_err(|e| format!("{e:#}"))
 }
 
-/// Async: removing the run's folder is file work that must not block the UI thread.
+/// Async: a live run is stopped first, and removing the run's folder is file work that must not block the UI thread.
 #[tauri::command]
-pub async fn delete_run(state: State<'_, SharedState>, id: String) -> CmdResult<()> {
-    let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || compute::delete_run(&st, &id)).await.map_err(err)?.map_err(err)
+pub async fn delete_run(app: AppHandle, state: State<'_, SharedState>, id: String) -> CmdResult<()> {
+    compute::delete_live_run(app, state.inner().clone(), &id).await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

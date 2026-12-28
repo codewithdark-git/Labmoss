@@ -64,7 +64,7 @@ export function TransferRow({ t, className }: { t: Transfer; className?: string 
         aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct == null ? undefined : Math.round(pct)}
       >
         {pct != null || !active
-          ? <div className={cn("h-full rounded-full transition-[width] duration-500", t.state === "stopped" ? "bg-fg-subtle" : "bg-accent")} style={{ width: `${pct ?? 100}%` }} />
+          ? <div className={cn("h-full rounded-full transition-[width] duration-500 ease-linear", t.state === "stopped" ? "bg-fg-subtle" : "bg-accent")} style={{ width: `${pct ?? 100}%` }} />
           : <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />}
       </div>
       <div className="tabular flex justify-between gap-3 text-[11px] leading-4 text-fg-subtle">

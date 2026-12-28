@@ -337,7 +337,9 @@ fn http_error_message(status: reqwest::StatusCode, body: &str) -> String {
                 .or_else(|| e.as_str().map(|s| s.to_string()))
         })
         .unwrap_or_else(|| body.to_string());
-    let detail = short(&detail, 300);
+    // NVIDIA names the account in "Not found for account '...'": not for screenshots and bug reports.
+    static ACCOUNT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)\baccount\s*[:=]?\s*['"]?[A-Za-z0-9_\-]{16,}['"]?"#).unwrap());
+    let detail = short(&ACCOUNT.replace_all(&detail, "your account"), 300);
     let reason = status.canonical_reason().unwrap_or("");
     if detail.is_empty() {
         format!("HTTP {} {}", status.as_u16(), reason)
@@ -998,10 +1000,11 @@ async fn stream_chat_effort(
             let mut msg = format!("{} returned {}", provider.name, http_error_message(status, &text));
             match status.as_u16() {
                 401 | 403 => msg.push_str(". Check the API key in Settings → LLM providers."),
+                404 | 410 if lower.contains("model") || lower.contains("function") => {
+                    crate::model_check::learned(st, &provider.id, model, Some("Not available on your account"));
+                    msg = format!("{model} is not available on your {} account. Choose another model for this chat.", provider.name);
+                }
                 404 => {
-                    if lower.contains("model") || lower.contains("function") {
-                        crate::model_check::learned(st, &provider.id, model, Some("Not available on your account"));
-                    }
                     msg.push_str(&format!(". Check the base URL and that the model '{model}' exists."))
                 }
                 _ => {}

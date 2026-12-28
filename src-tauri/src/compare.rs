@@ -46,6 +46,12 @@ fn settings(command: &str) -> BTreeMap<String, String> {
         let dashed = bare.len() < w[i].len();
         if let Some((k, v)) = bare.split_once('=').filter(|(k, _)| is_name(k)) {
             out.insert(k.to_string(), v.to_string());
+        } else if w[i] == "-c" && i > 0 && w[i - 1].to_lowercase().contains("python") && i + 1 < w.len() {
+            // `python -c "code"`: the code is one thing, not a setting named c.
+            let code: String = w[i + 1].split_whitespace().collect::<Vec<_>>().join(" ");
+            out.insert(format!("#{free:03}"), if code.chars().count() > 60 { code.chars().take(59).chain(['…']).collect() } else { code });
+            free += 1;
+            i += 1;
         } else if dashed && is_name(bare) {
             match w.get(i + 1).filter(|n| !(n.starts_with('-') && n[1..].trim_start_matches('-').chars().next().is_some_and(|c| c.is_ascii_alphabetic()))) {
                 Some(next) => {
@@ -207,6 +213,7 @@ mod tests {
         );
         assert_eq!(diffs(&["python a.py", "python b.py"]), ["a.py", "b.py"]);
         assert_eq!(diffs(&["python a.py --x 1", "python a.py --x 1"]), ["", ""]);
+        assert_eq!(diffs(&["python -c \"print(1)\"", "python -c \"print(2)\""]), ["print(1)", "print(2)"]);
         // A negative number is a value, not the next flag.
         assert_eq!(diffs(&["t --shift -1", "t --shift 2"]), ["shift=-1", "shift=2"]);
         assert_eq!(diffs(&["t --name \"a b\"", "t --name c"]), ["name=a b", "name=c"]);

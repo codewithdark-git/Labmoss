@@ -1,6 +1,7 @@
-// "Undo changes" under an answer: puts the files the agent changed in it back as they were.
+// "Undo" on an answer's changed files: puts the files the agent changed in it back as they were.
 import { useState } from "react";
 import { Undo2 } from "lucide-react";
+import { Button as ChatcnButton } from "@/components/ui/chatcn/button";
 import { api, errText, type UndoFile } from "../lib/api";
 import { Modal } from "./dialog";
 import { Button, ErrorNote } from "./ui";
@@ -23,9 +24,9 @@ export default function UndoEdits({ chatId, messageId }: { chatId: string; messa
   const row = (f: UndoFile) => <li key={f.path} className="truncate font-mono text-xs text-fg" title={f.path}>{f.path}{f.created && <span className="font-sans text-fg-subtle"> · new, will be deleted</span>}</li>;
   return (
     <>
-      <button type="button" className="inline-flex items-center gap-1 rounded px-1 text-xs text-fg-subtle hover:text-fg focus-visible:outline-2" onClick={() => void open()}>
-        <Undo2 aria-hidden className="size-3.5" /> Undo file changes
-      </button>
+      <ChatcnButton size="sm" aria-label="Undo the file changes of this answer" onClick={() => void open()}>
+        <Undo2 aria-hidden /> Undo
+      </ChatcnButton>
       {files && (
         <Modal
           title="Undo the file changes of this answer?"

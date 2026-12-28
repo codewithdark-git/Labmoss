@@ -6,13 +6,17 @@
 #   <out>/heartbeat    unix time, rewritten every 20s while running
 #   <out>/exit.json    {"exit_code", "ended_at", "cancelled"} written atomically at the end
 #   <out>/cancel.request  if it appears, the runner kills the command (cooperative cancel)
+# Kaggle only: `stop_ref` names a private dataset. As soon as it exists, the command is stopped and the
+# notebook ends by itself, so Kaggle keeps its files (replacing the notebook would throw them away).
+# `limit_s` does the same shortly before Kaggle's own time limit. `resume` is the checkpoint of an earlier
+# run, attached under /kaggle/input; the command gets it as LF_RESUME_FROM with LF_START_STEP.
 #   <out>/resources.jsonl one resource sample per line (GPU via nvidia-smi every 5 s,
 #                      else CPU/RAM), keys as Labmoss's ResourceSample (camelCase)
 # Metric lines look like:  ::lf:: {"step": 10, "loss": 1.23}
 # Every ~15 s the latest resource samples are printed to stdout (not run.log) as
 #   ::lf-res:: [{"t": ..., "source": "kaggle", "gpuIndex": 0, ...}]
 # so Labmoss can show live usage from the streamed notebook log.
-import json, os, shutil, signal, subprocess, sys, threading, time, zipfile
+import json, os, re, shutil, signal, subprocess, sys, threading, time, zipfile
 
 _LF_SAMPLE_EVERY = 5.0
 # Ticks (about 5 s each) to wait for a first nvidia-smi answer before deciding the run is CPU-only.
@@ -233,7 +237,46 @@ def _lf_source():
     return None
 
 
-def lf_run(snapshot, out, command, run_id, workdir=None):
+def _lf_find_input(rel, root="/kaggle/input"):
+    """Where Kaggle mounted a file or folder of an attached notebook's output."""
+    want = os.sep + rel.replace("/", os.sep)
+    for base, dirs, files in os.walk(root):
+        for n in files + dirs:
+            p = os.path.join(base, n)
+            if p.endswith(want):
+                return p
+    return None
+
+
+def _lf_asked_to_stop(stop_ref):
+    """True once the dataset exists. Kaggle signs its own `kaggle` command in for the notebook's owner."""
+    try:
+        r = subprocess.run(["kaggle", "datasets", "status", stop_ref], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _lf_end(proc):
+    """Ask the command to end, then make it."""
+    def send(sig):
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+    send(signal.SIGTERM)
+    try:
+        proc.wait(timeout=20)
+    except Exception:
+        send(getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def lf_run(snapshot, out, command, run_id, workdir=None, stop_ref=None, limit_s=None, resume=None, stop_every=30):
+    began = time.time()
     os.makedirs(out, exist_ok=True)
     started = os.path.join(out, "started")
     if os.path.exists(started) and os.path.exists(os.path.join(out, "exit.json")):
@@ -257,12 +300,26 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
         log.write(text)
         _lf_stdout(text)
 
+    if resume:
+        found = _lf_find_input(resume["file"])
+        if not found:
+            both("[labmoss] the checkpoint %s is not under /kaggle/input, so nothing was started\n" % resume["file"])
+            log.close()
+            _atomic_write(os.path.join(out, "exit.json"), json.dumps({"exit_code": 1, "ended_at": time.time(), "cancelled": False}))
+            return 1
+        env.update({"LF_RESUME_FROM": found, "LF_START_STEP": str(resume["step"])})
+        both("[labmoss] continuing from step %s: %s\n" % (resume["step"], found))
+
+    # Labmoss needs the session id to stop the run; Kaggle tells it only here, in the container's name.
+    session = re.search(r"-(\d{6,})-", os.environ.get("KAGGLE_CONTAINER_NAME", ""))
+    if session:
+        both("[labmoss] Kaggle session %s\n" % session.group(1))
     both("[labmoss] run %s starting: %s\n" % (run_id, command))
     try:
         import torch  # noqa
         both("[labmoss] torch %s cuda=%s %s\n" % (
             torch.__version__, torch.cuda.is_available(),
-            torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""))
+            ", ".join(torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())) if torch.cuda.is_available() else ""))
     except Exception:
         pass
     log.flush()
@@ -279,7 +336,22 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
                             preexec_fn=os.setsid if hasattr(os, "setsid") else None)
     if sampler is not None:
         sampler.start(proc.pid)
-    state = {"cancelled": False, "done": False}
+    state = {"cancelled": False, "done": False, "limit": False}
+
+    def stop(why):
+        state["cancelled"] = True
+        both("\n%s\n" % why)
+        _lf_end(proc)
+
+    def ear():
+        while not state["done"] and not state["cancelled"]:
+            if _lf_asked_to_stop(stop_ref) and not state["done"] and not state["cancelled"]:
+                stop("[labmoss] stopped from Labmoss; keeping the files saved so far")
+                return
+            for _ in range(int(stop_every)):
+                if state["done"]:
+                    return
+                time.sleep(1)
 
     def side():
         while not state["done"]:
@@ -288,12 +360,10 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
             except Exception:
                 pass
             if os.path.exists(os.path.join(out, "cancel.request")) and not state["cancelled"]:
-                state["cancelled"] = True
-                log.write("\n[labmoss] cancel requested; stopping\n")
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except Exception:
-                    proc.terminate()
+                stop("[labmoss] cancel requested; stopping")
+            if limit_s and time.time() - began > limit_s and not state["cancelled"]:
+                state["limit"] = True
+                stop("[labmoss] the time limit of the notebook is close; stopping so its files are kept")
             for _ in range(20):
                 if state["done"]:
                     break
@@ -301,6 +371,8 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
 
     t = threading.Thread(target=side, daemon=True)
     t.start()
+    if stop_ref:
+        threading.Thread(target=ear, daemon=True).start()
     try:
         for line in proc.stdout:
             _lf_stdout(line)
@@ -318,7 +390,7 @@ def lf_run(snapshot, out, command, run_id, workdir=None):
     os.fsync(log.fileno())
     log.close()
     _atomic_write(os.path.join(out, "exit.json"),
-                  json.dumps({"exit_code": code, "ended_at": time.time(), "cancelled": state["cancelled"]}))
+                  json.dumps({"exit_code": code, "ended_at": time.time(), "cancelled": state["cancelled"], "limit": state["limit"]}))
     return code
 
 

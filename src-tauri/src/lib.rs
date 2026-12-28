@@ -3,6 +3,7 @@ pub mod agents;
 pub mod auth_google;
 pub mod chats;
 pub mod checkpoint;
+pub mod code_history;
 pub mod commands;
 pub mod context_map;
 pub mod context_use;
@@ -18,6 +19,7 @@ pub mod health;
 pub mod hf;
 pub mod lifecycle;
 mod kaggle_auth;
+mod nav_guard;
 pub mod lit;
 pub mod memory;
 pub mod llm;
@@ -61,6 +63,8 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        // The window shows only the app; web links open in the system browser (nav_guard.rs).
+        .plugin(nav_guard::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
@@ -91,6 +95,14 @@ pub fn run() {
             );
             lifecycle::recover(&st);
             compute::resume_all(app.handle(), &st);
+            {
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = agents::research::audit(&st) {
+                        eprintln!("[research] could not check older experiments: {e:#}");
+                    }
+                });
+            }
             outbox::spawn(app.handle().clone(), st.clone());
             compute::telemetry::spawn_sampler(app.handle().clone(), st.clone());
             Ok(())
@@ -145,6 +157,7 @@ pub fn run() {
             compute::resources::get_run_resources,
             compute::resources::compute_overview,
             commands::launch_run,
+            commands::check_run,
             commands::list_runs,
             commands::get_run,
             commands::get_run_log,

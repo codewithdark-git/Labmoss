@@ -55,6 +55,12 @@ function settings(command: string): Map<string, string> {
   const w = words(command);
   let free = 0;
   for (let i = 0; i < w.length; i++) {
+    // `python -c "code"`: the code is one thing, not a setting named c.
+    if (w[i] === "-c" && i > 0 && /python/i.test(w[i - 1]) && i + 1 < w.length) {
+      const code = w[++i].replace(/\s+/g, " ").trim();
+      out.set(`#${free++}`, code.length > 60 ? `${code.slice(0, 59)}…` : code);
+      continue;
+    }
     const eq = /^(?:--?)?([A-Za-z_][\w.-]*)=(.*)$/.exec(w[i]);
     if (eq) { out.set(eq[1], eq[2]); continue; }
     const flag = /^--?([A-Za-z_][\w.-]*)$/.exec(w[i]);

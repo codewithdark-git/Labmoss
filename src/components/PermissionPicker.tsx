@@ -1,6 +1,7 @@
 // Permission picker for the composer toolbar (Plan / Manual / Auto / YOLO), plus the small Popover
 // primitive the composer, model picker and chat header menus share.
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { Popover as RadixPopover } from "radix-ui";
 import { TriangleAlert, Check, ChevronDown, ClipboardList, Shield, ShieldCheck, Zap } from "lucide-react";
 import { api, errText, PERMISSION_INFO, type PermissionMode } from "../lib/api";
 import { Button, Tooltip, cn, FOCUS_RING } from "./ui";
@@ -8,8 +9,10 @@ import { Button, Tooltip, cn, FOCUS_RING } from "./ui";
 // ---------- popover ----------
 
 /**
- * A button that opens a floating panel. Closes on outside click and Escape (Escape is swallowed in
- * the capture phase so the approval bar and composer never see it while a menu is open).
+ * A button that opens a floating panel (Radix Popover): placed above or below the trigger and kept on
+ * screen, drawn in a portal so no scroll area cuts it off. Closes on an outside press and Escape (Escape
+ * is swallowed in the capture phase so the approval bar and composer never see it while a menu is open).
+ * Arrow keys move between the menu items; the panel fades and scales in from the trigger (160 ms).
  */
 export function Popover({
   open, onOpenChange, trigger, triggerClass, triggerTitle, triggerLabel, disabled,
@@ -29,39 +32,12 @@ export function Popover({
   /** Receives the trigger button, e.g. to return focus to it after a confirm the menu opened. */
   triggerRef?: { current: HTMLButtonElement | null };
 }) {
-  const wrap = useRef<HTMLDivElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
-  // Keep the panel inside whatever would cut it off (a scroll area, the window).
-  useLayoutEffect(() => {
-    const el = panel.current;
-    if (!open || !el) return;
-    const fit = () => {
-      el.style.translate = "";
-      let left = 0, right = window.innerWidth;
-      for (let p = el.parentElement; p; p = p.parentElement) {
-        if (getComputedStyle(p).overflowX === "visible") continue;
-        const r = p.getBoundingClientRect();
-        left = Math.max(left, r.left); right = Math.min(right, r.right);
-      }
-      // offsetWidth, not the box on screen: the opening animation scales that.
-      const x = el.offsetParent!.getBoundingClientRect().left + el.offsetLeft;
-      const over = Math.max(0, x + el.offsetWidth - (right - 8));
-      const shift = Math.max(-over, left + 8 - x);
-      if (Math.abs(shift) >= 1 && (over > 0 || x < left + 8)) el.style.translate = `${shift}px`;
-    };
-    fit();
-    window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
-  }, [open]);
   const closeRef = useRef(onOpenChange);
   closeRef.current = onOpenChange;
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (wrap.current && !wrap.current.contains(e.target as Node)) closeRef.current(false);
-    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
@@ -69,52 +45,66 @@ export function Popover({
       closeRef.current(false);
       btn.current?.focus();
     };
-    document.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey, true);
-    };
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [open]);
 
   useEffect(() => { if (disabled && open) onOpenChange(false); }, [disabled, open, onOpenChange]);
 
+  /** Up / Down / Home / End between the menu rows. */
+  const onPanelKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([disabled])'));
+    if (!items.length) return;
+    e.preventDefault();
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
+      : e.key === "ArrowDown" ? (at + 1) % items.length : (at - 1 + items.length) % items.length;
+    items[next].focus();
+  };
+
   return (
-    <div ref={wrap} className={cn("relative inline-flex min-w-0", full && "flex w-full", className)}>
-      <button
-        ref={(el) => { btn.current = el; if (triggerRef) triggerRef.current = el; }}
-        type="button"
-        disabled={disabled}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-label={triggerLabel}
-        title={triggerTitle}
-        onClick={() => onOpenChange(!open)}
-        className={cn(
-          `inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-xs transition-[background-color,color] duration-150 ${FOCUS_RING} disabled:pointer-events-none disabled:opacity-45`,
-          open ? "bg-surface-2 text-fg" : "text-fg-muted hover:bg-surface-2 hover:text-fg",
-          triggerSize === "icon" && "w-7 justify-center px-0",
-          full && "w-full",
-          triggerClass,
-        )}
-      >
-        {trigger}
-      </button>
-      {open && (
-        <div
-          ref={panel}
-          role="menu"
-          className={cn(
-            "animate-lf-pop absolute z-40 rounded-xl bg-raised p-1 shadow-pop",
-            side === "top" ? "bottom-full mb-2" : "top-full mt-2",
-            align === "start" ? "left-0" : "right-0",
-            side === "top" ? (align === "start" ? "origin-bottom-left" : "origin-bottom-right") : (align === "start" ? "origin-top-left" : "origin-top-right"),
-            panelClass ?? "w-72",
-          )}
-        >
-          {children}
-        </div>
-      )}
+    <div className={cn("relative inline-flex min-w-0", full && "flex w-full", className)}>
+      <RadixPopover.Root open={open} onOpenChange={onOpenChange}>
+        <RadixPopover.Trigger asChild>
+          <button
+            ref={(el) => { btn.current = el; if (triggerRef) triggerRef.current = el; }}
+            type="button"
+            disabled={disabled}
+            aria-haspopup="menu"
+            aria-label={triggerLabel}
+            title={triggerTitle}
+            className={cn(
+              `inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-xs transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.97] ${FOCUS_RING} disabled:pointer-events-none disabled:opacity-45`,
+              open ? "bg-surface-2 text-fg" : "text-fg-muted hover:bg-surface-2 hover:text-fg",
+              triggerSize === "icon" && "w-7 justify-center px-0",
+              full && "w-full",
+              triggerClass,
+            )}
+          >
+            {trigger}
+          </button>
+        </RadixPopover.Trigger>
+        <RadixPopover.Portal>
+          <RadixPopover.Content
+            role="menu"
+            side={side}
+            align={align}
+            sideOffset={8}
+            collisionPadding={8}
+            onEscapeKeyDown={(e) => e.preventDefault()}
+            onKeyDown={onPanelKey}
+            className={cn(
+              "z-50 max-h-(--radix-popover-content-available-height) overflow-y-auto rounded-xl bg-raised p-1 shadow-pop outline-none",
+              "origin-(--radix-popover-content-transform-origin) duration-150 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-[0.97] data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-[0.97]",
+              "data-[side=bottom]:slide-in-from-top-1 data-[side=top]:slide-in-from-bottom-1",
+              panelClass ?? "w-72",
+            )}
+          >
+            {children}
+          </RadixPopover.Content>
+        </RadixPopover.Portal>
+      </RadixPopover.Root>
     </div>
   );
 }

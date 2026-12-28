@@ -1140,7 +1140,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         match def.kind {
             Kind::OpenCode | Kind::Codex => {
                 if model.is_none() {
-                    model = p.default_model.clone().filter(|m| !m.is_empty());
+                    model = crate::model_check::default_of(&ctx.state, &p);
                 }
                 if model.is_none() {
                     fail!(
@@ -1153,7 +1153,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             }
             Kind::Pi if pi_provider(&routed).is_some() => {
                 if model.is_none() {
-                    model = p.default_model.clone().filter(|m| !m.is_empty());
+                    model = crate::model_check::default_of(&ctx.state, &p);
                 }
                 provider = Some(routed);
             }
@@ -1301,7 +1301,7 @@ pub async fn run_task(
         None => None,
         Some(id) => {
             let p = crate::llm::get_provider(st, id).map_err(|e| e.to_string())?;
-            model = model.or_else(|| p.default_model.clone().filter(|m| !m.is_empty()));
+            model = model.or_else(|| crate::model_check::default_of(st, &p));
             let r = RoutedProvider { name: p.name.clone(), preset: p.preset.clone(), base_url: p.base_url.clone(), key: crate::llm::provider_key(&p.id).filter(|k| !k.is_empty()) };
             let ok = match def.kind {
                 Kind::Pi => pi_provider(&r).is_some(),

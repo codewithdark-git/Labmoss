@@ -20,7 +20,7 @@ irm https://raw.githubusercontent.com/codewithdark-git/Labmoss/main/install.ps1 
 
 ## Why Labmoss
 
-- **Your projects stay folders on your disk.** Every run starts from a snapshot of the folder, so your files are never changed behind your back.
+- **Your projects stay folders on your disk.** Runs on this PC work in that folder, like in a terminal, so what your script writes ends up there. Kaggle runs get a copy of it. AutoResearch works in that folder too, without copying it: it keeps a checkpoint of each file it edits and can put it back.
 - **Free compute.** Run on this PC, or on Kaggle's free GPUs (about 30 GPU hours a week) with your own Kaggle account.
 - **Runs report back.** Launch a long experiment and leave the chat. When it ends, the agent writes up what happened, with the numbers. When it fails, it explains why in plain words and what it will try next.
 - **Nothing runs behind your back.** Closing the app ends its work on this PC (it asks first), and opening it again never starts anything by itself.
@@ -101,7 +101,7 @@ Six colour themes, each light and dark:
 ### Runs
 - Live log, metric charts (print `::lf:: {"step": 1, "loss": 0.9}` from your script) and a status timeline.
 - **Resources in the side panel:** CPU and memory of the run's own process on this PC, or per-GPU utilization, memory, power and temperature on Kaggle (sampled with `nvidia-smi` every 5 s).
-- Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue. They are sent one at a time, and after 30 minutes in the queue Labmoss offers another accelerator or a CPU.
+- Kaggle runs pick the accelerator (2 × T4, L4), stream their log while they run, and record how long they waited in Kaggle's queue. Up to two GPU runs queue at once, and after 10 minutes in the queue Labmoss offers another accelerator or a CPU.
 - **Sweeps:** write values in braces (`python train.py --lr {1e-3,3e-4}`) to start one run per combination.
 - **Compare runs:** what each command changed, results with the best marked, and every metric as one chart with a line per run. The agent has the same comparison as a tool.
 - **Run again with changes** from a run's menu.

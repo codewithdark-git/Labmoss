@@ -1,8 +1,9 @@
-// Right panel with three tabs opened from the top bar: Files (project tree + viewer),
-// Terminal (a shell in the project folder) and Overview (environment, context, changes, tasks).
+// Right panel with tabs opened from the top bar: Files (project tree + viewer), Terminal (a shell in
+// the project folder), Overview (environment, context, changes, tasks), Ask about a run, and Sources
+// (the open chat's searches).
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowLeft, ChevronRight, Code2, ExternalLink, File, FileCode2, FileImage, FileText, Folder, FolderOpen,
+  ArrowLeft, ChevronRight, Code2, ExternalLink, File, FileCode2, FileImage, FileText, Folder, FolderOpen, Globe,
   LayoutList, RefreshCw, Search, SquareTerminal, X,
 } from "lucide-react";
 import hljs from "highlight.js/lib/common";
@@ -21,6 +22,7 @@ import { MessageCircleQuestion } from "lucide-react";
 import { TasksBody } from "./ActivityRail";
 import { PageBody, pageTitle } from "./OverviewPages";
 import RunAsk from "./RunAsk";
+import SourcesPanel, { SourcesAutoShow } from "./SourcesPanel";
 import {
   Button, Collapse, EmptyState, ErrorNote, IconButton, Input, Notice, Skeleton, cn, formatMb, useDisclosure, FOCUS_RING,
 } from "./ui";
@@ -31,6 +33,7 @@ export const PANEL_TABS: { id: PanelTab; label: string; icon: typeof Folder; nee
   { id: "terminal", label: "Terminal", icon: SquareTerminal, needsProject: true, shortcut: ["Ctrl", "`"] },
   { id: "tasks", label: "Overview", icon: LayoutList, needsProject: false, shortcut: ["Ctrl", "."] },
   { id: "ask", label: "Ask about a run", icon: MessageCircleQuestion, needsProject: false, shortcut: ["Ctrl", "Shift", "A"] },
+  { id: "sources", label: "Sources", icon: Globe, needsProject: false, shortcut: ["Ctrl", "Shift", "S"] },
 ];
 
 /** "Ctrl+Shift+E" as an aria-keyshortcuts value ("Control+Shift+E"). */
@@ -446,7 +449,7 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
             aria-pressed={showChanges}
             onClick={() => setShowChanges((v) => !v)}
             title={showChanges ? "Show the file" : "Show what changed since you opened it"}
-            className={cn("tabular h-7 shrink-0 rounded-lg px-2 font-mono text-[11px] hover:bg-surface-2", showChanges && "bg-surface-2", FOCUS_RING)}
+            className={cn("tabular h-7 shrink-0 rounded-lg px-2 font-mono text-[11px] transition-[background-color,transform] duration-[160ms] ease-out hover:bg-surface-2 active:scale-[0.97]", showChanges && "bg-surface-2", FOCUS_RING)}
           >
             <span className="text-good">+{counts.add}</span> <span className="text-danger">−{counts.del}</span>
           </button>
@@ -651,10 +654,12 @@ export default function RightPanel() {
   const needsProject = !!tab?.needsProject && !project;
   return (
     <aside
-      className={cn("relative mb-2 mr-2 mt-px shrink-0 animate-lf-slide-in", tab ? "flex" : "hidden")}
+      className={cn("relative mb-2 mr-2 mt-px shrink-0", tab ? "flex" : "hidden")}
       style={{ width }}
       aria-label={tab?.label ?? "Panel"}
     >
+      {/* Searches that start in the open chat bring up Sources (or mark its tab). */}
+      <SourcesAutoShow />
       <div
         role="separator"
         aria-orientation="vertical"
@@ -723,6 +728,7 @@ export default function RightPanel() {
         )}
         {tab?.id === "tasks" && (page && project ? <PageBody key={JSON.stringify(page) + project.id} page={page} project={project} /> : <TasksBody />)}
         {tab?.id === "ask" && <RunAsk />}
+        {tab?.id === "sources" && <SourcesPanel />}
       </div>
     </aside>
   );

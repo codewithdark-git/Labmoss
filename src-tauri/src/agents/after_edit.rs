@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn open_plan_items_come_from_the_latest_plan() {
         let plan = |s: &str, status: &str| Part::Tool {
-            id: "1".into(), name: "update_plan".into(), input: s.into(), output: None, status: status.into(), started_at: None, ended_at: None,
+            id: "1".into(), name: "update_plan".into(), input: s.into(), output: None, status: status.into(), started_at: None, ended_at: None, waited_ms: None,
         };
         let a = r#"{"items":[{"content":"a","status":"in_progress"},{"content":"b","status":"pending"}]}"#;
         let b = r#"{"items":[{"content":"a","status":"completed"},{"content":"b"}]}"#;

@@ -236,11 +236,46 @@ function Preview({ part, project }: { part: ToolPart; project: Project | null })
 
 const ARM_MS = 400;
 
+/** The composer's rich editor (chatcn, contenteditable). */
+const RICH_BOX = "[data-slot=rich-prompt-input-editor]";
+
 function isTypingTarget(t: EventTarget | null) {
   if (!(t instanceof HTMLElement)) return false;
+  // The composer's editor counts as typed-in once it has text or a chip; any other editable always does.
+  const rich = t.closest(RICH_BOX);
+  if (rich) return (rich.textContent ?? "").trim().length > 0;
   if (t.isContentEditable) return true;
   if (t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement) return t.value.trim().length > 0;
   return false;
+}
+
+/**
+ * Popups that close on Esc themselves: menus, dialogs, popovers, selects, the @ and / menus. A
+ * tooltip is not one: Radix tooltips call preventDefault on Esc, and one showing over Stop must not
+ * eat Esc-to-stop (or Esc-to-deny).
+ */
+const ESC_POPUPS = "[role=menu], [role=dialog], [role=alertdialog], [data-slot=mention-menu], [data-radix-popper-content-wrapper]";
+const isTooltip = (el: Element) => el.matches("[data-slot=tooltip-content]") || !!el.querySelector("[role=tooltip], [data-slot=tooltip-content]");
+function popupOpen(target: EventTarget | null) {
+  const t = target instanceof Element ? target : null;
+  if (t?.closest("[role=listbox], [role=menu], [role=dialog], [role=alertdialog], [data-slot=mention-menu]")) return true;
+  return Array.from(document.querySelectorAll(ESC_POPUPS)).some((el) => !isTooltip(el));
+}
+const tooltipOpen = () => Array.from(document.querySelectorAll("[data-radix-popper-content-wrapper]")).some(isTooltip);
+
+// What was open when Esc went down, seen before anything handles it (a popup that closes on Esc may
+// be gone from the page by the time a bubbling listener runs).
+let escSeen: { ev: Event; popup: boolean; tooltip: boolean } | null = null;
+if (typeof window !== "undefined") {
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") escSeen = { ev: e, popup: popupOpen(e.target), tooltip: tooltipOpen() };
+  }, true);
+}
+
+/** True when this Esc belongs to an open popup (or something other than a tooltip already used it). */
+export function escapeTaken(e: Event): boolean {
+  const seen = escSeen?.ev === e ? escSeen : { popup: popupOpen(e.target), tooltip: tooltipOpen() };
+  return seen.popup || (e.defaultPrevented && !seen.tooltip);
 }
 
 export default function ApprovalBar({
@@ -287,15 +322,19 @@ function ApprovalItem({
   useEffect(() => {
     mountedAt.current = performance.now();
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.isComposing) return;
+      if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.isComposing) return;
       if (e.key !== "Enter" && e.key !== "Escape") return;
+      const t = e.target as HTMLElement | null;
+      const composer = root.current?.closest("[data-composer]");
+      // The message box of this composer: a textarea, or the rich editor, which takes every Enter
+      // itself (an empty one sends nothing), so an Enter there still counts when nothing is typed.
+      const box = !!t && !!composer?.contains(t) && (t instanceof HTMLTextAreaElement || !!t.closest(RICH_BOX));
+      if (e.key === "Escape" ? escapeTaken(e) : e.defaultPrevented && !(box && !!t?.closest(RICH_BOX) && !isTypingTarget(t))) return;
       if (e.repeat || performance.now() - mountedAt.current < ARM_MS) return;
       if (document.querySelector("[role=dialog], [role=menu]")) return;
-      const t = e.target as HTMLElement | null;
       if (e.key === "Enter") {
         // Enter approves only from the bar itself or the (empty) message box of this composer.
-        const composer = root.current?.closest("[data-composer]");
-        if (!t || !(root.current?.contains(t) || (composer?.contains(t) && t instanceof HTMLTextAreaElement))) return;
+        if (!t || !(root.current?.contains(t) || box)) return;
         if (isTypingTarget(t)) return;
         if (t.closest("button")) return; // a focused button handles Enter itself
         e.preventDefault();
@@ -304,7 +343,6 @@ function ApprovalItem({
         if (t && t.closest("select")) return;
         // Escape denies only from the bar, the message box, or when nothing has the focus: Escape in a
         // search field or a panel must not refuse the agent's request.
-        const composer = root.current?.closest("[data-composer]");
         const free = !t || t === document.body || root.current?.contains(t) || composer?.contains(t);
         if (!free) return;
         e.preventDefault();

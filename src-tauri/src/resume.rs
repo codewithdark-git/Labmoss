@@ -138,6 +138,10 @@ pub fn find(st: &SharedState, run: &Run) -> Option<Checkpoint> {
         let window = (run.started_at?, run.ended_at.unwrap_or_else(db::now_ms) + 60_000);
         found = scan(Path::new(&project.path), Some(window));
     }
+    // The files that did arrive can be older than the last one there.
+    if let Some(c) = on_kaggle(run, &out).filter(|_| run.backend == "kaggle") {
+        return Some(c);
+    }
     match pick(found, metrics.as_deref()) {
         Some((path, step)) => Some(Checkpoint { run_id: run.id.clone(), own: path.starts_with(&out), path, step }),
         // Stopped again before it saved anything: the checkpoint it started from still counts.
@@ -147,8 +151,39 @@ pub fn find(st: &SharedState, run: &Run) -> Option<Checkpoint> {
                 let own = out.parent().is_some_and(|runs| path.starts_with(runs));
                 Checkpoint { run_id: run.id.clone(), path, step: Some(step), own }
             })
-            .filter(|c| c.path.exists()),
+            .filter(|c| c.path.exists() || run.backend == "kaggle"),
     }
+}
+
+/// A checkpoint whose download failed, but which is still among the run's files on Kaggle.
+fn on_kaggle(run: &Run, out: &Path) -> Option<Checkpoint> {
+    let names = run.handle.get("filesOnKaggle")?.as_array()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for n in names.iter().filter_map(|n| n.as_str()).filter_map(|n| n.strip_prefix("lf_out/")) {
+        let p = Path::new(n);
+        // A folder like checkpoint-1000 is one checkpoint.
+        let folder = p.ancestors().skip(1).find(|a| a.file_name().is_some_and(|x| STEP_DIR.is_match(&x.to_string_lossy())));
+        let name = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+        let ext = p.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if folder.is_none() && (!EXT.contains(&ext.as_str()) || NOT_A_CHECKPOINT.iter().any(|x| name.starts_with(x))) {
+            continue;
+        }
+        let c = folder.unwrap_or(p);
+        if let Some(step) = named_step(c).filter(|s| best.as_ref().is_none_or(|b| *s > b.0)) {
+            best = Some((step, out.join(c)));
+        }
+    }
+    best.map(|(step, path)| Checkpoint { run_id: run.id.clone(), path, step: Some(step), own: true })
+}
+
+/// Where Kaggle finds the checkpoint again: the notebook that saved it, and the file in its output.
+fn kaggle_source(st: &SharedState, c: &Checkpoint) -> Option<(String, String)> {
+    // Stopped twice in a row: the file can belong to an earlier run than the one resumed.
+    let id = c.path.components().map(|x| x.as_os_str().to_string_lossy().into_owned()).find(|x| x.starts_with("run_")).unwrap_or(c.run_id.clone());
+    let owner = compute::get_run(st, &id).ok()?;
+    let rel = c.path.strip_prefix(crate::hf::outputs_dir(st, &owner)).ok()?.to_string_lossy().replace('\\', "/");
+    let (user, slug) = (owner.handle.get("user")?.as_str()?, owner.handle.get("slug")?.as_str()?);
+    Some((format!("{user}/{slug}"), format!("lf_out/{rel}")))
 }
 
 /// Whether the project's code (or the command) reads the resume contract.
@@ -181,8 +216,8 @@ pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &st
     if !run.is_terminal() {
         anyhow::bail!("run {from} is still running; stop it before resuming from it");
     }
-    if backend != "local" || run.backend != "local" {
-        anyhow::bail!("resuming works for runs on this PC only; the checkpoint is not sent to Kaggle");
+    if backend == "kaggle" && run.backend != "kaggle" {
+        anyhow::bail!("the checkpoint of run {from} is on this PC, and it is not sent to Kaggle: resume it with backend local");
     }
     let c = find(st, &run).ok_or_else(|| anyhow::anyhow!("run {from} left no checkpoint, so there is nothing to resume from"))?;
     if !c.own && ok.map(Path::new) != Some(c.path.as_path()) {
@@ -193,6 +228,13 @@ pub fn prepare(st: &SharedState, project: &db::Project, from: &str, backend: &st
     };
     if !supports(Path::new(&project.path), command) {
         anyhow::bail!("not started: this script would load the checkpoint but count its steps from 0 again. {HOW}");
+    }
+    if backend == "kaggle" {
+        let (kernel, file) = kaggle_source(st, &c).ok_or_else(|| anyhow::anyhow!("the notebook that saved {} is not known any more", c.path.display()))?;
+        return Ok(serde_json::json!({ "from": from, "path": c.path, "step": step, "kernel": kernel, "file": file }));
+    }
+    if !c.path.exists() {
+        anyhow::bail!("the checkpoint of run {from} is on Kaggle, but its download failed: resume it with backend kaggle");
     }
     Ok(serde_json::json!({ "from": from, "path": c.path, "step": step }))
 }
@@ -232,11 +274,11 @@ pub fn script(command: &str) -> Option<String> {
 }
 
 /// A launch that would throw away a stopped run's progress, explained for the agent.
-pub fn forgotten(st: &SharedState, project_id: &str, command: &str) -> Option<String> {
+pub fn forgotten(st: &SharedState, project_id: &str, command: &str, backend: &str) -> Option<String> {
     let name = script(command)?;
     let runs = compute::list_runs(st, Some(project_id)).ok()?;
     let last = runs.iter().find(|r| r.is_terminal() && script(&r.command).as_deref() == Some(&name))?;
-    if last.backend != "local" || last.status == "succeeded" {
+    if last.backend != backend || matches!(last.status.as_str(), "succeeded" | "diverged") {
         return None;
     }
     let c = find(st, last)?;
@@ -284,7 +326,7 @@ pub async fn run_checkpoint(state: State<'_, SharedState>, id: String) -> Result
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         let run = compute::get_run(&st, &id).map_err(|e| format!("{e:#}"))?;
-        let stopped = run.backend == "local" && run.is_terminal() && run.status != "succeeded";
+        let stopped = matches!(run.backend.as_str(), "local" | "kaggle") && run.is_terminal() && !matches!(run.status.as_str(), "succeeded" | "diverged");
         Ok(if stopped { find(&st, &run).filter(|c| c.step.is_some_and(|s| s > 0)) } else { None })
     })
     .await
@@ -314,6 +356,17 @@ mod tests {
         assert_eq!(confirmed(), None);
         CONFIRMED.scope(Some("x/a.pt".into()), async { assert_eq!(confirmed().as_deref(), Some("x/a.pt")) }).await;
         assert_eq!(confirmed(), None);
+    }
+
+    #[test]
+    fn a_checkpoint_still_on_kaggle_is_found_by_its_name() {
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run_t", "projectId": "p", "backend": "kaggle", "command": "python t.py", "status": "cancelled", "metrics": {}, "gpu": true, "createdAt": 0,
+            "handle": {"filesOnKaggle": ["lf_out/run.log", "lf_out/step_500.pt", "lf_out/checkpoint-1000/model.safetensors", "lf_out/checkpoint-1000/optimizer.pt", "other/step_9000.pt"]}
+        }))
+        .unwrap();
+        let c = on_kaggle(&run, Path::new("out")).unwrap();
+        assert_eq!((c.path, c.step), (Path::new("out").join("checkpoint-1000"), Some(1000)));
     }
 
     #[test]

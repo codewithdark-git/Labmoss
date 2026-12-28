@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Part } from "../src/lib/api.ts";
-import { editPairs, failedSteps, groupLabel, outputTail, segments, workSpan } from "../src/lib/steps.ts";
+import { deniedSteps, editPairs, failedSteps, groupLabel, outputTail, segments, workSpan } from "../src/lib/steps.ts";
 
 const text = (t: string): Part => ({ type: "text", text: t });
 const tool = (name: string, input: object = {}, extra: Partial<Extract<Part, { type: "tool" }>> = {}): Part =>
@@ -65,4 +65,16 @@ test("edit calls read the same in every shape", () => {
   assert.deepEqual(editPairs({ path: "x", old_text: "a", new_text: "b" }), one);
   assert.deepEqual(editPairs({ old_string: "a", new_string: "b" }), one);
   assert.deepEqual(editPairs({ path: "x", content: "all" }), []);
+});
+
+test("a denied or failed edit is not told as an edit", () => {
+  const no = tool("edit_file", { path: "a.py" }, { status: "denied" });
+  assert.equal(groupLabel([no]), "Denied: edit a.py");
+  assert.equal(groupLabel([no, tool("run_shell")]), "Ran a command");
+  assert.equal(groupLabel([tool("edit_file", { path: "a.py" }, { status: "error" })]), "Not done: edit a.py");
+  assert.equal(deniedSteps([no, tool("run_shell")]), 1);
+});
+
+test("waiting for an answer is not work", () => {
+  assert.equal(workSpan([tool("run_shell", {}, { endedAt: 9000, waitedMs: 5000 })], 1000), 3000);
 });

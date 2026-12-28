@@ -513,6 +513,18 @@ pub fn project_python(st: &SharedState, project_dir: &Path) -> Option<PathBuf> {
     system::local_python(st)
 }
 
+tokio::task_local! {
+    /// Set while a tool call of the agent runs that nobody approved in AutoResearch, where the agent also
+    /// writes the project's code without asking. A run it starts then gets no account tokens: its code
+    /// could send them anywhere, and nobody looked at it.
+    pub static UNASKED: bool;
+}
+
+/// Whether the call that is running was started by the agent alone (see UNASKED).
+pub fn unasked() -> bool {
+    UNASKED.try_with(|v| *v).unwrap_or(false)
+}
+
 /// The saved Hugging Face and Kaggle accounts as the variables their libraries read, so
 /// private data loads without a login. Off with the setting "compute.passTokens". The values
 /// are masked in logs. Only tracked runs get them: the agent's own shell commands do not, because

@@ -8,11 +8,22 @@ const KEY = "labmoss.look";
 export const asMode = (v: unknown): Mode => (v === "light" || v === "dark" ? v : "system");
 export const asPalette = (v: unknown): string => PALETTES.find((p) => p.id === v)?.id ?? PALETTES[0].id;
 
+const darkQuery = typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+let currentMode: Mode = "system";
+/** affectUI components switch on a `dark` class; keep it in step with the look, also when the system decides. */
+function syncDarkClass() {
+  const dark = currentMode === "dark" || (currentMode === "system" && !!darkQuery?.matches);
+  document.documentElement.classList.toggle("dark", dark);
+}
+darkQuery?.addEventListener("change", syncDarkClass);
+
 export function applyLook(mode: Mode, palette: string) {
   const d = document.documentElement.dataset;
   if (mode === "system") delete d.theme;
   else d.theme = mode;
   d.palette = palette;
+  currentMode = mode;
+  syncDarkClass();
   try { localStorage.setItem(KEY, JSON.stringify({ mode, palette })); } catch { /* only the copy for the next start */ }
 }
 
@@ -21,6 +32,7 @@ export function applyStoredLook() {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "null") as { mode?: unknown; palette?: unknown } | null;
     if (v) applyLook(asMode(v.mode), asPalette(v.palette));
   } catch { /* the settings set it a moment later */ }
+  syncDarkClass();
 }
 
 const PARTS = ["home", "runs", "research", "papers", "skills", "settings"] as const;

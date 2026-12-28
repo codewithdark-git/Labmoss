@@ -4,7 +4,7 @@ import { api, type Project, type Run } from "./api";
 /** "dashboard" is the app home. "chat" | "runs" | "research" | "project-settings" are inside the open project;
  * "literature" and "skills" are global on the home screen and per-project while a project is open. */
 export type View = "onboarding" | "dashboard" | "chat" | "runs" | "research" | "project-settings" | "literature" | "skills" | "settings";
-export type PanelTab = "files" | "terminal" | "tasks" | "ask";
+export type PanelTab = "files" | "terminal" | "tasks" | "ask" | "sources";
 export type SettingsTab = "general" | "google" | "compute" | "providers" | "agents" | "huggingface";
 
 /** A page opened from the Overview panel; null is the overview itself. */
@@ -61,7 +61,7 @@ export const useApp = create<AppStore>((set, get) => ({
   chatId: null,
   runId: null,
   railRun: null,
-  panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" || v === "ask" ? v : null; } catch { return null; } })(),
+  panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" || v === "ask" || v === "sources" ? v : null; } catch { return null; } })(),
   panelWidth: (() => { try { return Math.min(900, Math.max(280, Number(localStorage.getItem("lf.panel.width")) || 380)); } catch { return 380; } })(),
   filePath: null, fileSpot: null,
   pendingDraft: null,

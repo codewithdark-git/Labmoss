@@ -5,9 +5,14 @@ description: Run training on Kaggle notebooks efficiently: accelerator choice, d
 
 # Kaggle GPU runs
 
-- Accelerators: `NvidiaTeslaT4` = 2x T4 (16 GB each), `NvidiaL4` = L4 24 GB. GPU time comes out of the
+- Accelerators: `NvidiaTeslaT4` = 2x T4 (16 GB each), the GPU every account gets. `NvidiaL4` (L4 24 GB)
+  is given only to some competitions: a run asking for it may never start. GPU time comes out of the
   user's weekly quota (about 30 h), so request a GPU only for real training; data checks and smoke tests
   run on CPU.
+- Kaggle's free GPUs are oversubscribed (Kaggle staff, Dec 2026: demand doubled): a GPU run often waits an
+  hour or more in Kaggle's queue, with no place shown, while a CPU run starts within seconds. Quota is not
+  used while it waits. Kaggle runs at most two GPU runs (queued or running) of an account at once; Labmoss
+  holds a third until one ends. Run small jobs on a Kaggle CPU or this PC instead of waiting for a GPU.
 - A single-process PyTorch script uses only one of the two T4s. Use `accelerate launch` or
   `torch.nn.DataParallel` only when the run is long enough to benefit; otherwise expect ~50% GPU use
   on the 2x T4 machine.

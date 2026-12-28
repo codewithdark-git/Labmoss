@@ -1,63 +1,40 @@
 // Renders one chat message: user bubble, notice card (hidden notice deliveries), or assistant
-// parts in the order they happened: a group of steps behind one line, what the agent said, the
-// next group. NOTHING_NEW replies collapse to one line.
-import { memo, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import {
-  BookOpen, Bookmark, Brain, Check, ChevronRight, Copy, Database,
-  FilePen, FileSearch, FileText, FlaskConical, FolderTree, Globe, History, Lightbulb, ListChecks, Search,
-  SquareTerminal, Target, UploadCloud, Users, Wrench,
-} from "lucide-react";
-import type { Message, Part, ToolStatus } from "../lib/api";
-import { useApp, type FileSpot } from "../lib/store";
+// parts in the order they happened, drawn with chatcn: a trace of steps behind one line, what the
+// agent said, the next trace. Research sub-agents are research progress cards, update_plan is a
+// chatcn Plan, render_ui is generative UI. A finished turn ends with the files it changed and its
+// actions. NOTHING_NEW replies collapse to one line.
+import { memo, useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { Check, ChevronRight, Copy } from "lucide-react";
+import type { Message, Part } from "../lib/api";
+import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
 import { AttachmentChip, splitAttachments } from "./Composer";
 import { MentionChip } from "./SlashMenu";
 import { splitMentions } from "../lib/mentions";
 import { isNothingNew } from "../lib/notify";
-import { editPairs, failedSteps, groupLabel, isEdit, isRead, isShell, outputTail, segments, workSpan, type ToolPart } from "../lib/steps";
-import { Dots } from "./StatusBadge";
-import { backendLabel } from "../lib/labels";
+import { segments, workSpan, type Segment, type ToolPart } from "../lib/steps";
+import { Plan, type PlanStep } from "@/components/ui/chatcn/plan";
+import { MessageActionCopy, MessageActions } from "@/components/ui/chatcn/message-actions";
 import {
-  Button, Collapse, Dot, ErrorNote, IconButton, SectionHeader, Status, Tooltip, cn, formatClock, formatTime, useDisclosure, useNow, type StatusTone,
+  Button, Collapse, Dot, ErrorNote, IconButton, SectionHeader, cn, formatClock, formatTime, useDisclosure, type StatusTone,
 } from "./ui";
 import FailureDetails from "./FailureDetails";
 import { RunCard } from "./RunProgress";
-import UndoEdits from "./UndoEdits";
-import PlanChecklist, { type PlanItem } from "./PlanChecklist";
-import { EXPERIMENT_STATUS } from "../lib/labels";
+import { type PlanItem } from "./PlanChecklist";
 import { normalizePermission } from "./PermissionPicker";
+import { Markdown, safeOpen } from "./chat/SafeMarkdown";
+import { StepGroup } from "./chat/StepTrace";
+import { ResearchAgentCard } from "./chat/AgentWork";
+import { GenUIPart } from "./chat/GenUIPart";
+import { TurnFiles } from "./chat/TurnFiles";
+import { AnswerSelection } from "./chat/AnswerSelection";
+import { isResearchDelegate, parseInput } from "./chat/toolView";
+
+export { Markdown };
 
 type NoticePart = Extract<Part, { type: "notice" }>;
 
-function safeOpen(href?: string) {
-  if (!href) return;
-  if (!/^(https?:|mailto:)/i.test(href)) return;
-  openUrl(href).catch(() => { /* opener errors are non-fatal */ });
-}
 
-const mdComponents: ComponentProps<typeof ReactMarkdown>["components"] = {
-  a: ({ href, children, node: _node, ...rest }) => (
-    <a
-      {...rest}
-      href={href}
-      title={href}
-      onClick={(e) => { e.preventDefault(); safeOpen(href); }}
-    >
-      {children}
-    </a>
-  ),
-  // A picture from the web would load by itself, which tells its server the text was read. It shows as a link.
-  img: ({ src, alt }) => {
-    const url = typeof src === "string" ? src : "";
-    const label = alt?.trim() || url;
-    if (!/^https?:/i.test(url)) return <span className="text-fg-subtle">{label}</span>;
-    return <a href={url} title={url} onClick={(e) => { e.preventDefault(); safeOpen(url); }}>{label}</a>;
-  },
-  pre: ({ node: _node, ...rest }) => <CodeBlock {...rest} />,
-};
 
 /** Copies text to the clipboard; the icon turns into a tick for a moment. */
 export function CopyButton({ text, label = "Copy", tipSide, className }: {
@@ -83,35 +60,6 @@ export function CopyButton({ text, label = "Copy", tipSide, className }: {
   );
 }
 
-/** A fenced code block with a copy button that shows on hover or focus. */
-function CodeBlock(props: ComponentProps<"pre">) {
-  const ref = useRef<HTMLPreElement>(null);
-  return (
-    <div data-code className="group/code relative">
-      <pre ref={ref} {...props} />
-      <div className="absolute right-1.5 top-1.5 opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/code:opacity-100">
-        <CopyButton label="Copy code" tipSide="bottom" text={() => ref.current?.textContent ?? ""} className="bg-chrome" />
-      </div>
-    </div>
-  );
-}
-
-/**
- * Transcript markdown. The reading tune (type-scale headings, quiet inline code, borderless code
- * blocks) lives in `.prose-lf` in index.css, inside `@layer components`, so utilities here win without "!".
- */
-const PROSE = "prose-lf text-fg";
-
-/** Smaller, muted prose for narration between steps and sub-agent answers (13px). */
-const PROSE_SMALL = "[&_.prose-lf]:text-[13px]";
-
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
-  return (
-    <div className={PROSE}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponents}>{text}</ReactMarkdown>
-    </div>
-  );
-});
 
 // ---------- disclosure ----------
 
@@ -136,307 +84,6 @@ export function DisclosureButton({ open, onClick, children, className }: {
       {children}
       <Chevron open={open} />
     </button>
-  );
-}
-
-const ROW = "lf-row group flex h-7 w-full min-w-0 items-center gap-2 rounded-lg px-1.5 text-left text-[13px] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45";
-const BLOCK = "overflow-auto whitespace-pre-wrap break-words rounded-lg bg-chrome px-3 py-2.5 font-mono text-xs leading-relaxed";
-
-// ---------- tool cards ----------
-
-function toolIcon(name: string) {
-  const n = name.toLowerCase();
-  if (n === "update_plan") return ListChecks;
-  if (n === "delegate") return Users;
-  if (n === "use_skill") return BookOpen;
-  if (/dataset/.test(n)) return Database;
-  if (n === "hf_search") return Search;
-  if (n === "hub_push") return UploadCloud;
-  if (n === "set_research_goal") return Target;
-  if (n === "record_experiment" || n === "research_state") return FlaskConical;
-  if (n === "add_lesson" || n === "remember" || n === "forget") return Lightbulb;
-  if (n === "restore_code") return History;
-  if (/shell|bash|exec|command|terminal|powershell/.test(n)) return SquareTerminal;
-  if (/write|edit|patch|apply|create|multiedit/.test(n)) return FilePen;
-  if (/read|view|cat|open/.test(n)) return FileText;
-  if (/list|ls|tree|glob/.test(n)) return FolderTree;
-  if (/grep|find|search_files/.test(n)) return FileSearch;
-  if (n === "save_paper") return Bookmark;
-  if (/paper|arxiv|literature/.test(n)) return Search;
-  if (/web|fetch|url|http|browse/.test(n)) return Globe;
-  if (/run|launch|status|experiment/.test(n)) return FlaskConical;
-  if (/todo|task|plan/.test(n)) return ListChecks;
-  return Wrench;
-}
-
-/** Plain-language title of a tool call: [verb, detail]. Detail is shown in a quieter style. */
-function describeTool(name: string, input: string, running: boolean): [string, string] {
-  const v = parseInput(input);
-  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
-  const str = (k: string) => (typeof o[k] === "string" ? (o[k] as string) : "");
-  const ing = (now: string, past: string) => (running ? now : past);
-  switch (name) {
-    case "list_files": return [ing("Listing files", "Listed files"), str("path") || "project root"];
-    case "read_file": return [ing("Reading", "Read"), str("path")];
-    case "write_file": return [ing("Writing", "Wrote"), str("path")];
-    case "edit_file": return [ing("Editing", "Edited"), str("path")];
-    case "run_shell": return [ing("Running", "Ran"), oneLine(str("command"), 80)];
-    case "search_papers": return [ing("Searching papers", "Searched papers"), str("query")];
-    case "fetch_url": return [ing("Reading page", "Read page"), str("url")];
-    case "get_paper": return [ing("Getting paper", "Got paper"), oneLine(str("paper"), 90)];
-    case "save_paper": return [ing("Saving paper", "Saved paper"), oneLine(str("title"), 90)];
-    case "stop_run": return [ing("Stopping run", "Stopped run"), str("run_id")];
-    case "launch_run": {
-      const b = str("backend");
-      const where = backendLabel(b, true);
-      return [ing("Launching a run", "Launched a run") + (where ? ` on ${where}` : ""), str("note") || str("command")];
-    }
-    case "run_status": return ["Checked run", str("run_id") || "latest runs"];
-    case "compare_runs": return [ing("Comparing runs", "Compared runs"), Array.isArray(o.run_ids) ? `${o.run_ids.length} runs` : "latest finished runs"];
-    case "wait_for_run": return ["Waiting for run", str("run_id")];
-    case "update_plan": return ["Updated the plan", ""];
-    case "delegate": return [`${(str("agent") || "sub-agent").replace(/^./, (c) => c.toUpperCase())} sub-agent`, oneLine(str("task"), 90)];
-    case "use_skill": return [ing("Loading skill", "Loaded skill"), str("name") + (str("file") ? ` / ${str("file")}` : "")];
-    case "hf_search": return [ing(`Searching Hub ${str("kind") || ""}`, `Searched Hub ${str("kind") || ""}`).trim(), str("query")];
-    case "find_dataset": return [ing("Searching datasets", "Searched datasets"), str("query")];
-    case "get_dataset": return [ing("Downloading dataset", "Downloaded dataset"), str("dataset")];
-    case "inspect_dataset":
-    case "hf_dataset_info": return [ing("Inspecting dataset", "Inspected dataset"), str("dataset")];
-    case "hub_push": return [ing("Pushing to Hugging Face", "Pushed to Hugging Face"), str("run_id")];
-    case "set_research_goal": return ["Set the research goal", `${o.direction === "min" ? "minimize" : "maximize"} ${str("metric")}`];
-    case "record_experiment": return ["Recorded experiment", oneLine(str("hypothesis"), 90)];
-    case "research_state": return ["Reviewed research memory", ""];
-    case "add_lesson": return ["Saved a lesson", oneLine(str("text"), 90)];
-    case "remember": return [ing("Remembering", "Remembered"), oneLine(str("text"), 90)];
-    case "forget": return [ing("Forgetting", "Forgot a memory"), ""];
-    case "restore_code": return [ing("Restoring code from", "Restored code from"), str("run_id")];
-    default: return [name, summarize(input)];
-  }
-}
-
-/** Duration of a tool call: stored timestamps first, else what this window observed. */
-function toolElapsed(part: ToolPart, now: number): number | null {
-  if (part.startedAt) {
-    if (part.endedAt) return part.endedAt - part.startedAt;
-    return part.status === "running" ? now - part.startedAt : null;
-  }
-  const start = toolStarts.get(part.id);
-  const end = toolEnds.get(part.id);
-  return start ? (part.status === "running" ? now - start : end ? end - start : null) : null;
-}
-
-function parseInput(input: string): unknown {
-  try { return JSON.parse(input); } catch { return input; }
-}
-
-function oneLine(s: string, max = 90) {
-  const t = s.replace(/\s+/g, " ").trim();
-  return t.length > max ? t.slice(0, max - 1) + "…" : t;
-}
-
-/** Short human summary of a tool call's input. */
-function summarize(input: string): string {
-  const v = parseInput(input);
-  if (typeof v === "string") return oneLine(v);
-  if (!v || typeof v !== "object") return "";
-  const o = v as Record<string, unknown>;
-  for (const k of ["command", "cmd", "path", "file_path", "filePath", "query", "pattern", "url", "run_id", "description", "prompt"]) {
-    const x = o[k];
-    if (typeof x === "string" && x.trim()) return oneLine(x);
-    if (Array.isArray(x) && x.length && typeof x[0] === "string") return oneLine(x.join(" "));
-  }
-  if (o.backend || o.note) return oneLine([o.backend, o.note].filter(Boolean).join(" · "));
-  if (Array.isArray(o.changes)) return `${o.changes.length} file change${o.changes.length === 1 ? "" : "s"}`;
-  const first = Object.entries(o).find(([, x]) => typeof x === "string" && (x as string).trim());
-  return first ? oneLine(`${first[0]}: ${first[1]}`) : "";
-}
-
-function prettyInput(input: string): string {
-  const v = parseInput(input);
-  if (typeof v === "string") return v;
-  try { return JSON.stringify(v, null, 2); } catch { return input; }
-}
-
-/** Trailing status word of a step row; done steps show nothing. */
-const STATUS_WORD: Partial<Record<ToolStatus, { label: string; cls: string }>> = {
-  error: { label: "Failed", cls: "text-danger" },
-  denied: { label: "Denied", cls: "text-fg-subtle" },
-};
-
-
-// Client-side timing for tool calls (the stored part has no timestamps): first seen running, first seen finished.
-const toolStarts = new Map<string, number>();
-const toolEnds = new Map<string, number>();
-function trackTiming(part: ToolPart) {
-  if (!part.id) return;
-  if (part.status === "running" && !toolStarts.has(part.id)) toolStarts.set(part.id, Date.now());
-  if (part.status !== "running" && part.status !== "pending_approval" && toolStarts.has(part.id) && !toolEnds.has(part.id)) {
-    toolEnds.set(part.id, Date.now());
-  }
-}
-
-// ---------- step rows ----------
-
-type DiffLine = { sign: "+" | "-"; text: string };
-interface StepInfo {
-  kind: "shell" | "edit" | "read" | "other";
-  detail?: string; path?: string; at?: FileSpot; command?: string; output?: string; exit?: number;
-  added?: number; removed?: number; diff?: DiffLine[];
-}
-
-const linesOf = (t: string) => (t ? t.replace(/\n$/, "").split("\n") : []);
-
-/** What a compact step row shows: commands with their exit code, edits with +/− counts, reads with a range. */
-function stepInfo(part: ToolPart): StepInfo {
-  const v = parseInput(part.input);
-  const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
-  const str = (...ks: string[]) => { for (const k of ks) if (typeof o[k] === "string" && (o[k] as string)) return o[k] as string; return ""; };
-  const num = (k: string) => (typeof o[k] === "number" ? (o[k] as number) : undefined);
-  const n = part.name;
-  if (isShell(n)) {
-    const out = part.output ?? "";
-    const m = /\n?\[exit code (-?\d+)\]\s*$/.exec(out);
-    return { kind: "shell", command: str("command", "cmd"), output: m ? out.slice(0, m.index) : out, exit: m ? Number(m[1]) : undefined };
-  }
-  if (isEdit(n)) {
-    const path = str("path", "file_path", "filePath");
-    const pairs = editPairs(o);
-    if (!pairs.length) pairs.push({ old: "", new: str("content") });
-    const diff: DiffLine[] = pairs.flatMap((p) => [
-      ...linesOf(p.old).map((t) => ({ sign: "-" as const, text: t })),
-      ...linesOf(p.new).map((t) => ({ sign: "+" as const, text: t })),
-    ]);
-    const added = diff.filter((l) => l.sign === "+").length;
-    return { kind: "edit", path, detail: path, added, removed: diff.length - added, diff };
-  }
-  if (isRead(n)) {
-    const path = str("path", "file_path", "filePath");
-    const off = num("offset"), lim = num("limit");
-    const range = off || lim ? ` · lines ${off ?? 1}–${lim ? (off ?? 1) + lim - 1 : "end"}` : "";
-    // Only project-relative paths can open in the Files panel.
-    const rel = path && !/^([a-z]:|[\\/])/i.test(path) ? path : undefined;
-    const pages = str("pages") || (num("pages") ? String(num("pages")) : "");
-    const page = parseInt(pages, 10);
-    const at: FileSpot | undefined = page > 0 ? { page } : off || lim ? { from: off ?? 1, to: lim ? (off ?? 1) + lim - 1 : undefined } : undefined;
-    return { kind: "read", path: rel, at, detail: path + (pages ? ` · page ${pages}` : range) };
-  }
-  return { kind: "other" };
-}
-
-function DiffView({ lines }: { lines: DiffLine[] }) {
-  const shown = lines.slice(0, 400);
-  if (!shown.length) return <div className="text-xs text-fg-subtle">No changes in this step.</div>;
-  return (
-    <pre className="max-h-80 overflow-auto rounded-lg bg-chrome py-2 font-mono text-xs leading-[18px]">
-      {shown.map((l, i) => (
-        <div key={i} className={cn("whitespace-pre-wrap break-words px-3", l.sign === "+" ? "bg-good/10 text-fg" : "bg-danger/10 text-fg-muted")}>
-          <span className={cn("select-none pr-2", l.sign === "+" ? "text-good" : "text-danger")}>{l.sign}</span>{l.text}
-        </div>
-      ))}
-      {lines.length > shown.length && <div className="px-3 pt-1 text-fg-subtle">{lines.length - shown.length} more lines</div>}
-    </pre>
-  );
-}
-
-function ToolCard({ part, live = false }: { part: ToolPart; chatId: string; live?: boolean }) {
-  // Only a running turn can wait for approval; a card left pending by an interrupted turn never ran.
-  const stale = part.status === "pending_approval" && !live;
-  const pending = part.status === "pending_approval" && live;
-  const running = part.status === "running";
-  const d = useDisclosure();
-  const Icon = toolIcon(part.name);
-  trackTiming(part);
-  const now = useNow(running);
-  const elapsed = toolElapsed(part, now);
-  const [verb, detail] = describeTool(part.name, part.input, running || pending);
-  const verdictWord = part.name === "record_experiment" && part.output ? /as (KEEP|DISCARD|CRASH|BASELINE)/.exec(part.output)?.[1] : undefined;
-  // record_experiment verdicts, worded and toned like the Research page.
-  const verdict = verdictWord ? EXPERIMENT_STATUS[verdictWord.toLowerCase() as keyof typeof EXPERIMENT_STATUS] : undefined;
-  const step = stepInfo(part);
-  if (part.name === "delegate") return <SubAgentCard part={part} live={live} elapsed={elapsed} />;
-  const opensFile = step.kind === "read" && !!step.path;
-  const toggle = () => {
-    // A read opens the file in the right panel; everything else expands in place.
-    if (opensFile && !running) useApp.getState().openFile(step.path!, step.at);
-    else d.toggle();
-  };
-  const word = STATUS_WORD[part.status];
-  const shownDetail = step.detail ?? detail;
-  // A running command shows its last lines without being opened.
-  const tail = running ? outputTail(part.output) : [];
-
-  return (
-    <div className={cn("rounded-lg", pending && "bg-warn/10")}>
-      <Tooltip content={opensFile ? "Open in the Files panel" : undefined} align="start" className="flex w-full min-w-0">
-      <button
-        type="button"
-        onClick={toggle}
-        aria-expanded={opensFile ? undefined : d.open}
-        className={ROW}
-      >
-        <Icon className={cn("size-3.5 shrink-0", pending ? "text-warn" : part.status === "error" ? "text-danger" : "text-fg-subtle")} />
-        <span className={cn("shrink-0", running ? "text-fg" : "text-fg-muted")}>{verb}</span>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs text-fg-subtle" title={shownDetail}>{shownDetail}</span>
-        {step.added != null && (
-          <span className="tabular shrink-0 font-mono text-[11px]">
-            <span className="text-good">+{step.added}</span> <span className="text-danger">−{step.removed ?? 0}</span>
-          </span>
-        )}
-        {verdict && <Status tone={verdict.tone} className="shrink-0">{verdict.label}</Status>}
-        {elapsed != null && elapsed >= 1000 && (
-          <span className="tabular shrink-0 text-[11px] text-fg-subtle" title={running ? "Running for" : "Took"}>{formatClock(elapsed)}</span>
-        )}
-        {running ? (
-          <span className="shrink-0 text-accent" role="status" aria-label="Running"><Dots /></span>
-        ) : pending ? (
-          <span className="shrink-0 text-[11px] text-warn">Waiting for approval</span>
-        ) : stale ? (
-          <span className="shrink-0 text-[11px] text-fg-subtle" title="The turn ended before this was approved">Not run</span>
-        ) : step.exit != null && part.status !== "denied" ? (
-          <span className={cn("tabular shrink-0 font-mono text-[11px]", step.exit === 0 ? "text-fg-subtle" : "text-danger")}>exit {step.exit}</span>
-        ) : word ? (
-          <span className={cn("shrink-0 text-[11px]", word.cls)}>{word.label}</span>
-        ) : null}
-        {!opensFile && (
-          <Chevron open={d.open} className={cn("text-fg-subtle transition-[opacity,transform]", d.open ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100")} />
-        )}
-      </button>
-      </Tooltip>
-      {running && !d.open && tail.length > 0 && (
-        <div className="pb-1 pl-7 pr-1.5 font-mono text-xs leading-5 text-fg-subtle" aria-label="Latest output">
-          {tail.map((l, i) => <div key={i} className="truncate" title={l}>{l}</div>)}
-        </div>
-      )}
-      <Collapse open={d.open} mounted={d.mounted} className="pb-1 pl-7 pr-1.5 pt-1">
-        {step.kind === "shell" && (
-          <pre className={cn(BLOCK, "max-h-80 text-fg")}>
-            <span className="select-none text-fg-subtle">$ </span>{step.command}
-            {"\n"}
-            <span className={part.status === "error" ? "text-danger" : "text-fg-muted"}>{step.output || (running ? "" : "(no output)")}</span>
-          </pre>
-        )}
-        {step.kind === "edit" && (
-          <>
-            <DiffView lines={step.diff ?? []} />
-            {part.status === "error" && part.output && <div className="mt-1.5 font-mono text-xs text-danger">{part.output}</div>}
-          </>
-        )}
-        {(step.kind === "other" || (step.kind === "read" && !step.path)) && (
-          <div className="space-y-2.5">
-            <div>
-              <div className="mb-1 text-xs font-medium text-fg-subtle">Input <span className="font-mono font-normal">{part.name}</span></div>
-              <pre className={cn(BLOCK, "max-h-64 text-fg")}>{prettyInput(part.input) || "(empty)"}</pre>
-            </div>
-            {part.output != null && part.output !== "" && (
-              <div>
-                <div className="mb-1 text-xs font-medium text-fg-subtle">Output</div>
-                <pre className={cn(BLOCK, "max-h-80", part.status === "error" ? "text-danger" : "text-fg")}>{part.output}</pre>
-              </div>
-            )}
-          </div>
-        )}
-      </Collapse>
-    </div>
   );
 }
 
@@ -530,114 +177,12 @@ function PlanProposalCard({ part, chatId, latest }: { part: ToolPart; chatId: st
   );
 }
 
-/** A delegate call: the sub-agent's task, its live step log and its answer. */
-function SubAgentCard({ part, live, elapsed }: { part: ToolPart; live: boolean; elapsed: number | null }) {
-  const running = part.status === "running" && live;
-  const d = useDisclosure();
-  const v = parseInput(part.input);
-  const o = (v && typeof v === "object" ? v : {}) as { agent?: string; task?: string };
-  const agent = (o.agent || "sub-agent").replace(/^./, (c) => c.toUpperCase());
-  const log = running ? part.output ?? "" : "";
-  const steps = log.split("\n").filter(Boolean);
-  return (
-    <div>
-      <button type="button" onClick={d.toggle} aria-expanded={d.open} className={ROW}>
-        <Users className={cn("size-3.5 shrink-0", part.status === "error" ? "text-danger" : "text-fg-subtle")} />
-        <span className={cn("shrink-0", running ? "text-fg" : "text-fg-muted")}>{agent} sub-agent</span>
-        <span className="min-w-0 flex-1 truncate text-xs text-fg-subtle" title={o.task}>{o.task}</span>
-        {elapsed != null && elapsed >= 1000 && <span className="tabular shrink-0 text-[11px] text-fg-subtle">{formatClock(elapsed)}</span>}
-        {running && <span className="shrink-0 text-accent" role="status" aria-label="Running"><Dots /></span>}
-        {part.status === "error" && <span className="shrink-0 text-[11px] text-danger">Failed</span>}
-        <Chevron open={d.open} className={cn("text-fg-subtle transition-[opacity,transform]", d.open ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100")} />
-      </button>
-      {running && steps.length > 0 && (
-        <div className="space-y-0.5 pb-1 pl-7 pr-1.5 pt-0.5 font-mono text-xs leading-5 text-fg-subtle">
-          {steps.slice(-4).map((l, i) => <div key={i} className="truncate" title={l}>{l}</div>)}
-        </div>
-      )}
-      <Collapse open={d.open} mounted={d.mounted} className="pb-1 pl-7 pr-1.5 pt-1">
-        {!running && part.output ? (
-          part.status === "error"
-            ? <div className="whitespace-pre-wrap text-[13px] text-danger">{part.output}</div>
-            : <div className={PROSE_SMALL}><Markdown text={part.output} /></div>
-        ) : (
-          <div className="text-xs text-fg-subtle">{running ? "The answer appears here when the sub-agent finishes." : "No answer."}</div>
-        )}
-      </Collapse>
-    </div>
-  );
-}
-
-/**
- * Steps with no text between them. Finished steps fold behind one line ("Ran 3 commands, edited
- * train.py"); what is running or waiting stays in view below it. A lone step needs no line.
- */
-function StepGroup({ parts, chatId, live, current }: {
-  parts: Part[]; chatId: string; live: boolean;
-  /** The group the running turn is working on. */
-  current: boolean;
-}) {
-  const busy = (p: Part) => live && (p.type === "tool"
-    ? p.status === "running" || p.status === "pending_approval"
-    : p.type === "reasoning" && current && p === parts[parts.length - 1]);
-  const done = parts.filter((p) => !busy(p));
-  const active = parts.filter(busy);
-  const errors = failedSteps(done);
-  const d = useDisclosure();
-  const { setOpen } = d;
-  // A failure opens the group while the agent is on it, and the group closes when the agent moves on.
-  const alert = live && current && errors > 0;
-  const wasAlert = useRef(false);
-  useEffect(() => {
-    if (alert !== wasAlert.current) setOpen(alert);
-    wasAlert.current = alert;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [alert]);
-  const row = (p: Part, i: number, now: boolean) =>
-    p.type === "tool" ? <ToolCard key={p.id || i} part={p} chatId={chatId} live={now} />
-      : p.type === "reasoning" ? <Reasoning key={`r${i}`} text={p.text} live={busy(p)} /> : null;
-
-  return (
-    <div>
-      {done.length === 1 ? row(done[0], 0, live) : done.length > 1 && (
-        <>
-          <DisclosureButton open={d.open} onClick={d.toggle}>
-            <span className="truncate">{groupLabel(done)}</span>
-            {errors > 0 && <span className="shrink-0 text-danger">· {errors} failed</span>}
-          </DisclosureButton>
-          <Collapse open={d.open} mounted={d.mounted} className="space-y-0.5 pt-1">{done.map((p, i) => row(p, i, live))}</Collapse>
-        </>
-      )}
-      {active.map((p, i) => row(p, done.length + i, true))}
-    </div>
-  );
-}
-
-function Reasoning({ text, live }: { text: string; live: boolean }) {
-  const d = useDisclosure();
-  if (!text.trim()) return null;
-  return (
-    <div>
-      <button type="button" onClick={d.toggle} aria-expanded={d.open} className={ROW}>
-        <Brain className="size-3.5 shrink-0 text-fg-subtle" />
-        <span className={live ? "text-fg" : "text-fg-muted"}>{live ? "Thinking" : "Thought process"}</span>
-        {live && <span className="text-accent"><Dots /></span>}
-        <span className="flex-1" />
-        <Chevron open={d.open} className={cn("text-fg-subtle transition-[opacity,transform]", d.open ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100")} />
-      </button>
-      <Collapse open={d.open} mounted={d.mounted} className="pb-1 pl-7 pr-1.5 pt-0.5">
-        <div className="max-h-80 overflow-y-auto whitespace-pre-wrap text-[13px] leading-relaxed text-fg-subtle">{text}</div>
-      </Collapse>
-    </div>
-  );
-}
-
 // ---------- notices ----------
 
 function noticeTone(n: NoticePart): StatusTone {
   const t = n.title.toLowerCase();
   if (n.kind === "attention") return "warn";
-  if (n.kind === "recovered") return "good";
+  if (n.kind === "recovered" || n.kind === "started") return "good";
   if (n.kind === "shell_done") return "neutral";
   if (/fail|lost|error/.test(t)) return "bad";
   if (/cancel/.test(t)) return "neutral";
@@ -707,24 +252,93 @@ function NothingNew({ message, runIds, children }: { message: Message; runIds?: 
 
 // ---------- message ----------
 
+type Block =
+  | Segment
+  /** A research sub-agent: a research progress card that never folds away. */
+  | { type: "agent"; key: string; part: ToolPart }
+  /** A render_ui call: generative UI in the answer. */
+  | { type: "genui"; key: string; part: ToolPart };
+
+/** Research sub-agents and render_ui calls leave their step group and stand on their own. */
+function blocksOf(list: Segment[]): Block[] {
+  const out: Block[] = [];
+  for (const s of list) {
+    if (s.type !== "group") { out.push(s); continue; }
+    let cur: Part[] = [];
+    let n = 0;
+    const flush = () => {
+      if (cur.length) out.push({ type: "group", key: n ? `${s.key}/${n}` : s.key, parts: cur });
+      cur = [];
+      n++;
+    };
+    for (const p of s.parts) {
+      const genui = p.type === "tool" && p.name === "render_ui" && p.status !== "error" && p.status !== "denied";
+      if (p.type === "tool" && (genui || isResearchDelegate(p))) {
+        flush();
+        out.push({ type: genui ? "genui" : "agent", key: p.id || `${s.key}/${n}p`, part: p });
+      } else cur.push(p);
+    }
+    flush();
+  }
+  return out;
+}
+
+/** update_plan as a chatcn Plan: the step in progress highlighted, foldable once the turn is over. */
+function PlanCard({ items, live, latest }: { items: PlanItem[]; live: boolean; latest: boolean }) {
+  const steps: PlanStep[] = items.map((it, i) => ({
+    id: String(i),
+    title: it.content,
+    status: it.status === "completed" ? "done" : it.status === "in_progress" ? "in-progress" : "pending",
+  }));
+  const current = items.findIndex((it) => it.status === "in_progress");
+  return (
+    <Plan
+      title="Plan"
+      steps={steps}
+      state={items.every((it) => it.status === "completed") ? "done" : "running"}
+      currentStepId={current >= 0 ? String(current) : undefined}
+      collapsible={!live}
+      defaultOpen={live || latest}
+    />
+  );
+}
+
+/** Links in tool results and answers open in the system browser, never in the app window. */
+function openLinksOutside(e: MouseEvent<HTMLDivElement>) {
+  const a = (e.target as HTMLElement).closest?.("a[href]") as HTMLAnchorElement | null;
+  if (!a || !e.currentTarget.contains(a)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  safeOpen(a.getAttribute("href") ?? undefined);
+}
+
 function AssistantParts({ message, chatId, live, last }: { message: Message; chatId: string; live: boolean; last?: boolean }) {
   // The plan is one card where it first appeared, with its latest items.
   const plans = message.parts.filter((p): p is ToolPart => p.type === "tool" && p.name === "update_plan" && p.status !== "error");
   const plan = plans.length ? planItems(plans[plans.length - 1]) : [];
-  const list = segments(message.parts);
+  const list = blocksOf(segments(message.parts));
   const end = list[list.length - 1];
   const answer = end?.type === "text" ? end.text : "";
+  const lastGroup = list.map((b) => b.type).lastIndexOf("group");
   const span = live ? null : workSpan(message.parts, message.createdAt);
   // Only the built-in agent's own edits are kept for undoing.
   const undoable = message.parts.some((p) => p.type === "tool" && p.status === "done" && (p.name === "edit_file" || p.name === "write_file"))
     && !message.parts.some((p) => p.type === "text" && p.text.includes("_The user undid the file changes of this answer"));
+  // Parts have no ids of their own (reasoning); the message and the position are stable.
+  const keyOf = (p: Part) => `${message.id}:${message.parts.indexOf(p)}`;
   return (
-    <div className="group/answer min-w-0 space-y-3">
+    <AnswerSelection chatId={chatId} disabled={live} className="group/answer group/message min-w-0 space-y-3" onClickCapture={openLinksOutside}>
       {list.map((s, i) => {
         switch (s.type) {
-          case "text": return <Markdown key={s.key} text={s.text} />;
-          case "plan": return plan.length ? <PlanChecklist key={s.key} items={plan} container="card" /> : null;
-          case "group": return <StepGroup key={s.key} parts={s.parts} chatId={chatId} live={live} current={i === list.length - 1} />;
+          case "text": return (
+            // Only the text that ends the turn is read out: narration that a tool step follows is
+            // not last when its streaming stops, so it stays quiet.
+            <Markdown key={s.key} text={s.text} streaming={live && i === list.length - 1} announce={i === list.length - 1} />
+          );
+          case "plan": return plan.length ? <PlanCard key={s.key} items={plan} live={live} latest={!!last} /> : null;
+          case "group": return <StepGroup key={s.key} parts={s.parts} live={live} current={live && i === lastGroup && i === list.length - 1} keyOf={keyOf} />;
+          case "agent": return <ResearchAgentCard key={s.key} part={s.part} live={live} />;
+          case "genui": return <GenUIPart key={s.key} part={s.part} chatId={chatId} live={live} />;
           case "run": return <RunCard key={s.key} runId={s.runId} />;
           case "block":
             if (s.part.type === "error") return <ErrorNote key={s.key} error={s.part.text} />;
@@ -733,18 +347,19 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
             return s.part.type === "tool" ? <PlanProposalCard key={s.key} part={s.part} chatId={chatId} latest={!!last && !live} /> : null;
         }
       })}
-      {!live && (answer || span != null || undoable) && (
-        <div className="-ml-1 !mt-1.5 flex h-6 items-center gap-1.5 text-xs text-fg-subtle">
-          {span != null && span >= 1000 && <span className="tabular pl-1">Worked for {formatClock(span)}</span>}
+      {!live && <TurnFiles message={message} chatId={chatId} undoable={undoable} />}
+      {!live && (answer || (span != null && span >= 1000)) && (
+        <div className="!mt-1.5 flex min-h-7 items-center gap-1.5 text-xs text-fg-subtle">
+          {span != null && span >= 1000 && <span className="tabular pl-0.5">Worked for {formatClock(span)}</span>}
+          {/* The answer's actions: shown while the answer is hovered or one of them has focus. */}
           {answer && (
-            <span className="opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/answer:opacity-100">
-              <CopyButton label="Copy answer" text={() => answer} className="text-fg-subtle" />
-            </span>
+            <MessageActions visible={false} className="ms-0">
+              <MessageActionCopy value={answer} label="Copy answer" />
+            </MessageActions>
           )}
-          {undoable && <UndoEdits chatId={chatId} messageId={message.id} />}
         </div>
       )}
-    </div>
+    </AnswerSelection>
   );
 }
 

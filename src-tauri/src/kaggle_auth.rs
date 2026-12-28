@@ -72,6 +72,8 @@ pub async fn kaggle_clear(state: State<'_, SharedState>) -> CmdResult<KaggleStat
 pub fn credentials(st: &SharedState) -> Option<(String, String)> {
     let user = username(st)?;
     let key = secrets::get(KEY_SECRET).filter(|k| !k.trim().is_empty())?;
+    // Whatever then prints it (a CLI error, a run's log) shows *** instead.
+    secrets::hide(&key);
     Some((user, key.trim().to_string()))
 }
 
@@ -156,7 +158,7 @@ async fn verify(st: &SharedState, user: &str, key: &str) -> Result<Option<String
         return Err("Kaggle says this is not a valid API token. Copy the whole token (it starts with KGAT_) from kaggle.com/settings → API.".into());
     }
     if !code.is_success() {
-        let body: String = text.chars().take(300).collect();
+        let body: String = secrets::mask(&text).chars().take(300).collect();
         return Err(format!("Kaggle returned HTTP {code} while verifying the credentials. Try again later. {body}"));
     }
     if is_access_token(key) {

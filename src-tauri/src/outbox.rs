@@ -252,6 +252,7 @@ pub fn notice_title(n: &Notice) -> String {
                         Some(c) => format!("Run {rid} failed (exit {c})"),
                         None => format!("Run {rid} failed"),
                     },
+                    "diverged" => format!("Run {rid} diverged: the loss became NaN"),
                     "lost" => format!("Run {rid} lost"),
                     other => format!("Run {rid} {other}"),
                 }
@@ -277,6 +278,7 @@ pub fn notice_title(n: &Notice) -> String {
             }
         }
         "recovered" => format!("Run {rid} reachable again"),
+        "started" => format!("Run {rid} started"),
         other => format!("Notice: {other}"),
     }
 }
