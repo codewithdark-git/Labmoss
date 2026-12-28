@@ -1,5 +1,6 @@
 "use client"
 
+import { webUrl } from "@/lib/safeUrl"
 import { Collapsible } from "@base-ui/react/collapsible"
 import * as React from "react"
 import { ChevronDownIcon } from "@/lib/chatcn-icons"
@@ -188,9 +189,10 @@ function SourceRow({ source, index }: { source: Source; index: number }) {
   return (
     <li id={source.id ? `source-${source.id}` : undefined} className="min-w-0">
       <a
-        href={source.url}
+        // Labmoss: source URLs come from tools; only web addresses become links.
+        href={webUrl(source.url)}
         target="_blank"
-        rel="noreferrer"
+        rel="noopener noreferrer"
         className={cn(
           "chatcn-focus rounded-chatcn-md group/source grid grid-cols-[1.25rem_1fr] gap-x-2 px-1.5 py-2",
           "hover:bg-chatcn-fill-hover ease-chatcn-standard transition-colors duration-150",

@@ -1,4 +1,5 @@
 import { Collapsible } from "@base-ui/react/collapsible"
+import { webUrl } from "@/lib/safeUrl"
 import * as React from "react"
 import { ShimmerText } from "@/components/ui/chatcn/shimmer-text"
 import { StreamingCaret } from "@/components/ui/chatcn/streaming-caret"
@@ -153,9 +154,9 @@ function DefaultSources({ parts }: { parts: ChatcnSourcePart[] }) {
         part.type === "source-url" ? (
           <a
             key={part.sourceId}
-            href={part.url}
+            href={webUrl(part.url)}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
             title={part.url}
             className={cn(
               "chatcn-focus chatcn-text-12 text-chatcn-fg-muted bg-chatcn-fill hover:bg-chatcn-fill-hover hover:text-chatcn-fg",

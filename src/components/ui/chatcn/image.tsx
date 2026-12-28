@@ -1,5 +1,6 @@
 "use client"
 
+import { webUrl } from "@/lib/safeUrl"
 import * as React from "react"
 import { Button, buttonVariants } from "@/components/ui/chatcn/button"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/chatcn/dialog"
@@ -176,7 +177,8 @@ function ImageLightbox({
           {download ? (
             <Tooltip content="Download image">
               <a
-                href={current.src}
+                // Labmoss: only web or embedded pictures are offered for download.
+                href={/^data:image\//i.test(current.src) ? current.src : webUrl(current.src)}
                 download={current.filename ?? filenameFrom(current.src)}
                 aria-label="Download image"
                 className={cn(

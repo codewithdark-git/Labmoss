@@ -1,4 +1,5 @@
 import * as React from "react"
+import { webUrl } from "@/lib/safeUrl"
 import { Button } from "@/components/ui/chatcn/button"
 import { getSourceDomain, type Source, SourceTile } from "@/components/ui/chatcn/sources"
 import { ToolCall } from "@/components/ui/chatcn/tool-call"
@@ -54,9 +55,10 @@ function ToolWebSearch({
           {shown.map((result) => (
             <li key={result.id ?? result.url} className="min-w-0">
               <a
-                href={result.url}
+                // Labmoss: result URLs come from the tool; only web addresses become links.
+                href={webUrl(result.url)}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className={cn(
                   "chatcn-focus rounded-chatcn-md flex min-w-0 gap-2.5 px-1.5 py-1.5",
                   "hover:bg-chatcn-fill-hover ease-chatcn-standard transition-colors duration-150",

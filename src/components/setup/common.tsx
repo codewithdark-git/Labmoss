@@ -1,6 +1,7 @@
 // Small helpers shared by the setup panels (onboarding wizard + Settings) and the settings pages:
 // external links, copyable commands, check rows, the settings group header, inline confirms and
 // loading skeletons. Layout primitives (SettingRow, Segmented, Collapse...) come from ../ui.
+import { openableUrl } from "../../lib/safeUrl";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, CircleCheck, CircleX, Copy, ExternalLink, Loader2, TriangleAlert } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -13,11 +14,14 @@ export { InlineConfirm } from "../ui";
 // ---------- external links ----------
 
 export async function openExternal(url: string) {
+  // Dataset and provider links can come from outside data: only web and mail addresses open.
+  const safe = openableUrl(url);
+  if (!safe) return;
   try {
-    await openUrl(url);
+    await openUrl(safe);
   } catch {
     // Outside Tauri (e.g. plain vite preview) fall back to the browser.
-    window.open(url, "_blank", "noopener,noreferrer");
+    window.open(safe, "_blank", "noopener,noreferrer");
   }
 }
 
