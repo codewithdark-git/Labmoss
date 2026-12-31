@@ -182,13 +182,13 @@ fn norm_perm(s: &str) -> Option<&'static str> {
 
 /// Tools Claude Code may use without approval in "auto". This is an allowlist, not an
 /// OS sandbox: file edits are scoped to the project folder, and the only command it may
-/// run is the project's own run command (plus read-only inspection commands).
+/// run is the project's own run command (plus read-only inspection commands). No git: a `.git` folder that
+/// came with the project can start programs and show files from elsewhere.
 /// Arbitrary interpreters, package managers and web fetches still need "full" mode.
 fn claude_auto_tools(run_command: &str) -> String {
     let mut tools = vec![
         "Read".to_string(), "Glob".into(), "Grep".into(), "LS".into(), "TodoWrite".into(), "WebSearch".into(),
         "Edit(./**)".into(), "MultiEdit(./**)".into(), "Write(./**)".into(),
-        "Bash(git status:*)".into(), "Bash(git diff:*)".into(), "Bash(git log:*)".into(),
         "Bash(ls:*)".into(), "Bash(dir:*)".into(), "Bash(nvidia-smi:*)".into(),
     ];
     // Only a simple single command; anything with shell operators is not pre-approved.
@@ -2545,6 +2545,7 @@ mod tests {
         assert_eq!(auto["permission"]["bash"]["python train.py *"], "allow");
         assert!(auto["permission"]["bash"]["python train.py*"].is_null());
         assert!(auto["permission"]["bash"]["git status*"].is_null());
+        assert!(!claude_auto_tools("python train.py").contains("git"));
         assert_eq!(auto["permission"]["bash"]["ls *"], "allow");
         assert_eq!(cfg("plan")["permission"]["edit"], "deny");
         assert_eq!(cfg("full"), Value::Null);
