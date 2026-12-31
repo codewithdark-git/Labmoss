@@ -1017,10 +1017,14 @@ pub async fn set_env(cmd: &mut tokio::process::Command, st: &SharedState, projec
     let py = tokio::task::spawn_blocking(move || project_python(&s, &dir)).await.ok().flatten();
     if let Some(home) = py.as_deref().and_then(Path::parent) {
         // python.exe of a venv sits in Scripts itself; a normal install keeps pip.exe in Scripts.
-        let mut dirs = vec![home.to_path_buf(), home.join("Scripts")];
+        let mut dirs = vec![home.to_path_buf()];
+        // Never a second Scripts inside an environment: only a planted one has it.
+        if !home.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Scripts")) {
+            dirs.push(home.join("Scripts"));
+        }
         if home.parent().is_some_and(|v| v.join("pyvenv.cfg").is_file()) {
             cmd.env("VIRTUAL_ENV", home.parent().unwrap_or(home));
-            dirs.pop();
+            dirs.truncate(1);
         }
         dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         if let Ok(path) = std::env::join_paths(dirs) {

@@ -2132,7 +2132,7 @@ pub(crate) fn holds_program(dir: &Path, prog: &str) -> bool {
 /// A file of the project that Windows would start instead of the program `prog`.
 pub(crate) fn shadowed(root: &Path, prog: &str) -> bool {
     // An environment in the project counts too: its python.exe may have come with the project. `py` starts it as well.
-    let in_env = |p: &str| [".venv", "venv", "env"].iter().any(|v| ["Scripts", "bin"].iter().any(|b| holds_program(&root.join(v).join(b), p)));
+    let in_env = |p: &str| [".venv", "venv", "env"].iter().any(|v| ["Scripts", "bin", "Scripts/Scripts"].iter().any(|b| holds_program(&root.join(v).join(b), p)));
     holds_program(root, prog) || in_env(prog) || (prog.starts_with("py") && in_env("python"))
 }
 
@@ -2155,16 +2155,51 @@ pub(crate) fn plain_git(root: &Path) -> bool {
 }
 
 /// Whether the index names no repository inside this one. For each of those, git starts another git in its
-/// folder, which obeys the settings found there. The entries have mode 160000; the same bytes elsewhere in the
-/// index only mean that somebody is asked.
+/// folder, which obeys the settings found there.
 fn no_inner_repositories(git: &Path) -> bool {
     // A split index keeps entries in a second file.
     let split = std::fs::read_dir(git).map_or(true, |rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("sharedindex")));
     !split
         && match std::fs::read(git.join("index")) {
-            Ok(index) => !index.windows(4).any(|w| w == [0, 0, 0xE0, 0]),
+            Ok(index) => only_files_in_index(&index).unwrap_or(false),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
+}
+
+/// Reads git's index (versions 2 and 3) entry by entry. None or false for anything but plain files and links:
+/// the index may have come with the project, so what this does not read exactly as git does counts as harmful.
+fn only_files_in_index(b: &[u8]) -> Option<bool> {
+    let u32_at = |i: usize| Some(u32::from_be_bytes(b.get(i..i.checked_add(4)?)?.try_into().ok()?));
+    let version = u32_at(4)?;
+    if b.get(..4)? != b"DIRC" || !matches!(version, 2 | 3) {
+        return Some(false);
+    }
+    let mut at = 12usize;
+    for _ in 0..u32_at(8)? {
+        if !matches!(u32_at(at + 24)?, 0o100644 | 0o100755 | 0o120000) {
+            return Some(false);
+        }
+        let flags = u16::from_be_bytes(b.get(at + 60..at + 62)?.try_into().ok()?);
+        let extended = flags & 0x4000 != 0;
+        if extended && version == 2 {
+            return Some(false);
+        }
+        let head = if extended { 64 } else { 62 };
+        let name = b.get(at + head..)?.iter().position(|c| *c == 0)?;
+        // git goes by the length written here, so it has to be the true one.
+        if usize::from(flags & 0xFFF) != name.min(0xFFF) {
+            return Some(false);
+        }
+        at += (head + name + 8) & !7;
+    }
+    // Then extensions, and a checksum of 20 bytes. Some extensions tell git to read entries from another place.
+    while at + 20 < b.len() {
+        if !matches!(b.get(at..at + 4)?, b"TREE" | b"REUC" | b"UNTR") {
+            return Some(false);
+        }
+        at = at.checked_add(8)?.checked_add(u32_at(at + 4)? as usize)?;
+    }
+    Some(at + 20 == b.len())
 }
 
 fn harmless_git_config(text: &str) -> bool {
@@ -5847,6 +5882,27 @@ mod launch_rule_tests {
         std::fs::create_dir_all(d.join("inner")).unwrap();
         assert!(git(&d.join("inner"), &["init", "-q"]) && git(&d.join("inner"), &["commit", "-q", "--allow-empty", "-m", "x"]) && git(&d, &["add", "inner"]));
         assert!(!looks_only("git status", None, &fs) && !looks_only("git diff", None, &fs));
+        // Nor an index that git reads in another way than this does.
+        let index = |mode: u32, len: u16, more: &[u8]| {
+            let mut b = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+            b.extend([0; 24]);
+            b.extend(mode.to_be_bytes());
+            b.extend([0; 32]);
+            b.extend(len.to_be_bytes());
+            b.extend(b"a.txt\0\0\0\0\0");
+            b.extend(more);
+            b.extend([0; 20]);
+            only_files_in_index(&b) == Some(true)
+        };
+        assert!(index(0o100644, 5, b"") && index(0o100755, 5, b"TREE\0\0\0\x01x"));
+        assert!(!index(0o160000, 5, b"") && !index(0xE001, 5, b"") && !index(0x1_E000, 5, b"") && !index(0o100644, 4, b"") && !index(0o100644, 5, b"link\0\0\0\0") && !index(0o100644, 5, b"IEOT\0\0\0\0"));
+        assert!(only_files_in_index(b"DIRC") != Some(true) && only_files_in_index(b"DIRC\0\0\0\x04\0\0\0\0") != Some(true));
+        // Nor a program in an environment that came with the project.
+        std::fs::remove_file(d.join(".git/index")).unwrap();
+        assert!(looks_only("git status", None, &fs));
+        std::fs::create_dir_all(d.join(".venv/Scripts/Scripts")).unwrap();
+        std::fs::write(d.join(".venv/Scripts/Scripts/git.exe"), "").unwrap();
+        assert!(!looks_only("git status", None, &fs));
         // Nor a Python that came with the project.
         std::fs::create_dir_all(d.join(".venv/Scripts")).unwrap();
         std::fs::write(d.join(".venv/Scripts/python.exe"), "").unwrap();
