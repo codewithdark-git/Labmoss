@@ -3,13 +3,13 @@
 import { webUrl } from "../lib/safeUrl";
 import { useState } from "react";
 import {
-  Brain, CircleCheck, FileDiff, FolderOpen, GitBranch, HardDrive, Layers, Cloud, NotebookPen, Package, TrendingUp,
+  Brain, CircleCheck, FileDiff, FolderOpen, GitBranch, HardDrive, Layers, Cloud, NotebookPen, Package,
 } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, errText, isBuiltinAgent, type GitInfo, type Project } from "../lib/api";
 import { BACKEND_LABEL } from "../lib/labels";
-import { fmtMetric, isTerminalRun, useLive } from "../lib/status";
-import { useGit, useMemory, useProjectRuns, useResearch } from "../lib/projectState";
+import { isTerminalRun, useLive } from "../lib/status";
+import { useGit, useMemory, useProjectRuns } from "../lib/projectState";
 import { useApp } from "../lib/store";
 import { ContextBar, formatTokens, useContextUse } from "./ContextPanel";
 import { Counts, Row, Section } from "./PanelRow";
@@ -24,7 +24,7 @@ function Environment({ project, git }: { project: Project; git: GitInfo | null }
   const words = project.settings?.instructions?.trim();
   const sync = git ? [git.ahead ? `${git.ahead} to push` : null, git.behind ? `${git.behind} to pull` : null].filter(Boolean).join(" · ") : "";
   return (
-    <Section title="Environment">
+    <Section title="Setup">
       <Row
         icon={project.defaultBackend === "local" ? <HardDrive /> : <Cloud />}
         label={BACKEND_LABEL[project.defaultBackend]}
@@ -52,28 +52,6 @@ function Environment({ project, git }: { project: Project; git: GitInfo | null }
         onClick={() => openPage({ kind: "memory" })}
         chevron
       />
-    </Section>
-  );
-}
-
-/** The best result against the goal, and what Labmoss tells the agent to do next. */
-function Improvement({ project }: { project: Project }) {
-  const r = useResearch(project.id).value;
-  const best = r?.experiments.find((e) => e.id === r.bestId);
-  if (!r?.goal || !r.strategy) return null;
-  const s = r.strategy;
-  const tested = r.experiments.filter((e) => e.status !== "baseline").length;
-  return (
-    <Section title="Improvement">
-      <Row
-        icon={<TrendingUp />}
-        label={best?.metric != null ? `${r.goal.metric} ${fmtMetric(best.metric)}` : r.goal.metric}
-        detail={best?.metric != null ? (s.gain ? `${s.gain > 0 ? "better" : "worse"} by ${fmtMetric(Math.abs(s.gain))}` : "the starting point") : "no result yet"}
-        right={tested ? `${tested} tried` : undefined}
-        onClick={() => useApp.getState().setView("research")}
-        chevron
-      />
-      <p className="px-2 pt-0.5 text-xs leading-relaxed text-fg-muted">{s.advice}</p>
     </Section>
   );
 }
@@ -179,17 +157,16 @@ function Changes({ project, git, error, reload }: { project: Project; git: GitIn
   );
 }
 
-/** Top of the panel while a project is open. */
+/** Below the work: what changed on disk, what the agent has in view, and the setup. */
 export function ProjectSections({ project }: { project: Project }) {
   const git = useGit(project.id);
   const chatId = useApp((s) => (s.view === "chat" ? s.chatId : null));
   const chat = useLive((s) => (chatId ? s.chats[chatId] : undefined));
   return (
     <>
-      <Environment project={project} git={git.value} />
-      <Improvement project={project} />
-      {chat && isBuiltinAgent(chat.agent) && <Context key={chat.id} chatId={chat.id} />}
       <Changes project={project} git={git.value} error={git.error} reload={git.reload} />
+      {chat && isBuiltinAgent(chat.agent) && <Context key={chat.id} chatId={chat.id} />}
+      <Environment project={project} git={git.value} />
     </>
   );
 }

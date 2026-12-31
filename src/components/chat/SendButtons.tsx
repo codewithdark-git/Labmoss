@@ -7,7 +7,7 @@ import type { ButtonHTMLAttributes } from "react";
 import { cn, FOCUS_RING } from "../ui";
 
 const BASE = cn(
-  "inline-flex size-8 shrink-0 items-center justify-center transition-[background-color,color,opacity,transform] duration-150 ease-out",
+  "inline-flex size-7 shrink-0 items-center justify-center transition-[background-color,color,opacity,transform] duration-150 ease-out",
   "motion-reduce:transition-none",
   FOCUS_RING,
   "focus-visible:ring-offset-2 focus-visible:ring-offset-raised",
@@ -36,7 +36,7 @@ export function SendButton({ busy, disabled, className, onClick, "aria-label": l
         className,
       )}
     >
-      {busy ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <ArrowUp className="size-4" aria-hidden />}
+      {busy ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : <ArrowUp className="size-3.5" aria-hidden />}
     </button>
   );
 }
@@ -52,7 +52,7 @@ export function QueueButton({ busy, className, onClick, ...rest }: Props) {
       onClick={(e) => { if (!busy) onClick?.(e); }}
       className={cn(BASE, "rounded-full bg-surface-3 text-fg hover:bg-surface-2", !busy && PRESS, className)}
     >
-      {busy ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <ArrowUp className="size-4" aria-hidden />}
+      {busy ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : <ArrowUp className="size-3.5" aria-hidden />}
     </button>
   );
 }
@@ -68,7 +68,7 @@ export function StopButton({ busy, quiet, className, onClick, ...rest }: Props &
       aria-busy={busy || undefined}
       onClick={(e) => { if (!busy) onClick?.(e); }}
       className={cn(
-        BASE, "rounded-lg",
+        BASE, "rounded-md",
         quiet ? "bg-surface-3 text-fg-muted hover:bg-surface-2 hover:text-fg" : "bg-fg text-bg hover:bg-fg/85",
         !busy && PRESS,
         busy && "opacity-70",

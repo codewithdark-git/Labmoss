@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { ChevronRight, FileText, RefreshCw } from "lucide-react";
 import { api, errText, events, type Checkpoint, type ContextMap, type ContextUse, type Project } from "../lib/api";
 import { useApp, type PanelPage } from "../lib/store";
-import { useChatStatus, isBusy } from "../lib/status";
+import { useChatStatus, isWorking } from "../lib/status";
 import { Markdown } from "./MessageView";
 import { Row } from "./PanelRow";
 import { Button, Collapse, ErrorNote, IconButton, Skeleton, cn, useDisclosure, FOCUS_RING } from "./ui";
@@ -49,7 +49,7 @@ function Usage({ u }: { u: ContextUse }) {
   return (
     <div>
       <div className="flex items-baseline gap-2 pb-2">
-        <span className="font-display text-xl font-medium text-fg">{Math.round((u.used / Math.max(1, u.window)) * 100)}%</span>
+        <span className="font-display text-page font-medium text-fg">{Math.round((u.used / Math.max(1, u.window)) * 100)}%</span>
         <span className="tabular text-xs text-fg-muted">{u.exact ? "" : "about "}{formatTokens(u.used)} of {formatTokens(u.window)} tokens</span>
       </div>
       <ContextBar u={u} />
@@ -99,7 +99,7 @@ function Earlier({ chatId }: { chatId: string }) {
   const [c, setC] = useState<Checkpoint | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const working = isBusy(useChatStatus(chatId)?.state);
+  const working = isWorking(useChatStatus(chatId));
   const d = useDisclosure();
   const load = useCallback(() => { api.chatCheckpoint(chatId).then(setC, () => { /* shown at the next summary */ }); }, [chatId]);
   useEffect(() => {
@@ -129,7 +129,7 @@ function Earlier({ chatId }: { chatId: string }) {
         </Button>
       </div>
       <ErrorNote error={error} />
-      {c && <Collapse open={d.open} mounted={d.mounted}><div className="mt-1 rounded-lg bg-surface-2 px-3 py-2 text-[13px]"><Markdown text={c.text} /></div></Collapse>}
+      {c && <Collapse open={d.open} mounted={d.mounted}><div className="mt-1 rounded-lg bg-surface-2 px-3 py-2 text-ui"><Markdown text={c.text} /></div></Collapse>}
     </section>
   );
 }
@@ -170,7 +170,7 @@ function CodeBase({ projectId }: { projectId: string }) {
           </p>
           <Button size="sm" variant="ghost" className="mt-1" aria-expanded={d.open} onClick={d.toggle}>{d.open ? "Hide it" : "See exactly what it is told"}</Button>
           <Collapse open={d.open} mounted={d.mounted}>
-            <pre className="mt-1 max-h-96 overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2 px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted">{map.text.trim()}</pre>
+            <pre className="mt-1 max-h-96 overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2 px-3 py-2 font-mono text-micro leading-relaxed text-fg-muted">{map.text.trim()}</pre>
           </Collapse>
         </>
       )}

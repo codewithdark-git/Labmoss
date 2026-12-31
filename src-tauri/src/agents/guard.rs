@@ -42,7 +42,7 @@ impl LoopGuard {
     pub fn note(&mut self, tool: &str, args: &str, result: &str) -> Option<String> {
         let failed = result.starts_with("Error") || refused(result);
         // Something changed: what was read before may now read differently.
-        if !failed && matches!(tool, "write_file" | "edit_file" | "run_shell" | "launch_run" | "restore_code") {
+        if !failed && matches!(tool, "write_file" | "edit_file" | "run_shell" | "launch_run" | "continue_run" | "restore_code") {
             self.seen.clear();
             self.fails = (String::new(), 0);
             return None;

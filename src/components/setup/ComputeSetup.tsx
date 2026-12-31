@@ -169,7 +169,7 @@ export function QuotaMeter({ quota, compact, className }: { quota: KaggleQuota; 
   }
   return (
     <div className={cn("space-y-2", className)}>
-      <div className="flex flex-wrap items-baseline gap-x-2 text-[13px]">
+      <div className="flex flex-wrap items-baseline gap-x-2 text-ui">
         <span>{summary}</span>
         <span className="tabular text-xs text-fg-subtle">
           {hours(info.usedH!)} used{reset ? `, ${reset}` : ""}

@@ -53,7 +53,7 @@ export function TransferRow({ t, className }: { t: Transfer; className?: string 
   const status = t.state === "done" ? "Done" : t.state === "stopped" ? "Did not finish" : t.note;
   return (
     <div className={cn("space-y-1", className)}>
-      <div className="flex h-5 items-center gap-2 text-[13px] text-fg">
+      <div className="flex h-5 items-center gap-2 text-ui text-fg">
         <Icon aria-hidden className="size-3.5 shrink-0 text-fg-subtle" />
         <span className="min-w-0 flex-1 truncate" title={t.what}>{t.what}</span>
         <span className="shrink-0 text-xs text-fg-subtle">{t.kind === "download" ? "from" : "to"} {t.place}</span>
@@ -67,7 +67,7 @@ export function TransferRow({ t, className }: { t: Transfer; className?: string 
           ? <div className={cn("h-full rounded-full transition-[width] duration-500 ease-linear", t.state === "stopped" ? "bg-fg-subtle" : "bg-accent")} style={{ width: `${pct ?? 100}%` }} />
           : <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />}
       </div>
-      <div className="tabular flex justify-between gap-3 text-[11px] leading-4 text-fg-subtle">
+      <div className="tabular flex justify-between gap-3 text-micro leading-4 text-fg-subtle">
         <span>
           {formatBytes(t.done)}{t.total ? ` of ${formatBytes(t.total)}` : ""}{pct != null ? ` · ${Math.floor(pct)}%` : ""}
           {active && t.speed ? ` · ${formatBytes(t.speed)}/s` : ""}

@@ -167,7 +167,13 @@ pub(crate) fn outputs_dir(st: &SharedState, run: &Run) -> PathBuf {
 const OWN_FILES: &[&str] = &[
     "run.log", "metrics.jsonl", "snapshot.zip", "started", "exit.json", "heartbeat", "cancel.request", "resources.jsonl",
     "live.json", "kaggle", "remote", "hf", "pid", "resources.json",
+    // Of a run in its own process: they name folders of this PC.
+    "host.json", "output.jsonl", "output.offset", "output.batch", "kill.request", "command.ps1", "command.py", "command.sh", "lf_check.py",
 ];
+
+fn is_own_file(name: &str) -> bool {
+    OWN_FILES.contains(&name.strip_suffix(".tmp").unwrap_or(name))
+}
 
 fn human_size(b: u64) -> String {
     match b {
@@ -234,7 +240,7 @@ fn stage(st: &SharedState, run: &Run, project: &Project, with_outputs: bool) -> 
             let dest = stage.join("outputs");
             for e in std::fs::read_dir(&out)?.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if OWN_FILES.contains(&name.as_str()) {
+                if is_own_file(&name) {
                     continue;
                 }
                 copy_tree(&e.path(), &dest.join(&name))?;
@@ -561,6 +567,14 @@ fn compact(v: &Value, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_labmoss_writes_is_not_pushed() {
+        for f in ["host.json", "output.jsonl", "command.ps1", "exit.json", "heartbeat.tmp", "run.log"] {
+            assert!(is_own_file(f), "{f}");
+        }
+        assert!(!is_own_file("step_100.pt") && !is_own_file("results.json"));
+    }
 
     #[test]
     fn slug_and_repo_ids() {

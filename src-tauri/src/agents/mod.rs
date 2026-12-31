@@ -2,6 +2,7 @@
 //! adapters for local agent CLIs (Claude Code, Codex, Pi, OpenCode).
 pub mod after_edit;
 pub mod builtin;
+pub mod continue_run;
 pub mod edit;
 pub mod external;
 pub mod guard;
@@ -9,6 +10,7 @@ pub mod library;
 pub mod research;
 pub mod skills;
 pub mod sub;
+pub mod untold;
 
 /// Agents that run inside Labmoss (OpenAI-compatible providers). Since v0.6 both ids are one unified
 /// agent, shown as "Labmoss"; "mlintern" stays for older chats and always gets the ML workflow.

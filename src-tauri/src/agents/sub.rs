@@ -109,7 +109,10 @@ pub(crate) async fn run(
         }
         _ => model.to_string(),
     };
-    let (provider, model) = (own.as_ref().unwrap_or(provider), model.as_str());
+    let provider = own.as_ref().unwrap_or(provider);
+    let mut model = model;
+    let mut tried: Vec<String> = Vec::new();
+    let mut asked_again = false;
     let max_steps = sub_max_steps(effort);
     let schemas: Vec<Value> =
         tool_schemas().into_iter().filter(|t| def.tools.iter().any(|n| t["function"]["name"] == n.as_str())).collect();
@@ -150,23 +153,44 @@ pub(crate) async fn run(
         let tail: Vec<&str> = notes.iter().rev().take(3).rev().map(String::as_str).collect();
         Ok(cap(&format!("The sub-agent did not finish ({why}). Its steps:\n{log}\nIts last results, unchecked:\n{}", tail.join("\n---\n")), ANSWER_CAP))
     };
-    for step in 0..=max_steps {
+    // One more round than steps, for an answer that has to be asked for again.
+    for step in 0..=max_steps + 1 {
         if cancel.is_cancelled() {
             return Err("Cancelled".into());
         }
-        let tool_slice: &[Value] = if step < max_steps && !closing { &schemas } else { &[] };
+        let tool_slice: &[Value] = if step < max_steps && !closing && !asked_again { &schemas } else { &[] };
         if step == max_steps {
             messages.push(json!({"role": "user", "content": "Step limit reached. Write your final answer now from what you found."}));
         }
-        let c = match llm::stream_chat_guarded_effort(st, provider, model, &messages, tool_slice, Some(effort), cancel, |_| {}).await {
+        let c = match llm::stream_chat_guarded_effort(st, provider, &model, &messages, tool_slice, Some(effort), cancel, |_| {}).await {
             Ok(c) => c,
             Err(_) if cancel.is_cancelled() => return Err("Cancelled".into()),
+            Err(e) if tried.is_empty() && e.is::<llm::ModelDown>() => {
+                tried.push(model.clone());
+                match e.downcast_ref::<llm::ModelDown>().and_then(|d| crate::model_check::replace(st, provider, &model, &tried, d)) {
+                    Some(swap) => {
+                        log.push_str(&format!("{}\n", swap.title()));
+                        report.log(call_id, &log);
+                        model = swap.to;
+                        continue;
+                    }
+                    None => return partial(format!("{e:#}"), &log, &notes),
+                }
+            }
             Err(e) => return partial(format!("{e:#}"), &log, &notes),
         };
         if c.tool_calls.is_empty() || tool_slice.is_empty() {
             let answer = c.content.trim();
             if answer.is_empty() {
-                return partial("it returned an empty answer".into(), &log, &notes);
+                // Once more, with the reason said. The last round has no tools, so it must be an answer.
+                if !asked_again {
+                    asked_again = true;
+                    messages.push(json!({"role": "user", "content": EMPTY_AGAIN}));
+                    log.push_str("The answer was empty; asked again\n");
+                    report.log(call_id, &log);
+                    continue;
+                }
+                return partial(empty_why(&model, c.finish_reason.as_deref(), !c.reasoning.trim().is_empty()), &log, &notes);
             }
             return Ok(cap(answer, ANSWER_CAP));
         }
@@ -244,6 +268,21 @@ pub(crate) async fn run(
     partial("it used all its steps".into(), &log, &notes)
 }
 
+const EMPTY_AGAIN: &str =
+    "Your answer was empty. Write your final answer now, in plain text, from what you found. If you found nothing, say what you looked for and where. No tools can be called now.";
+
+/// Why there is no answer, for the main agent and the user.
+fn empty_why(model: &str, finish: Option<&str>, thought: bool) -> String {
+    let why = match finish {
+        Some("length") if thought => "it used its whole output limit for thinking",
+        Some("length") => "it reached its output limit before the answer",
+        Some("content_filter") => "the provider's content filter held it back",
+        _ if thought => "it only thought and never wrote an answer",
+        _ => "the model sent no text",
+    };
+    format!("{model} returned an empty answer twice: {why}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +292,11 @@ mod tests {
         let steps: Vec<usize> = ["low", "medium", "high", "xhigh", "ultra"].iter().map(|e| sub_max_steps(e)).collect();
         assert_eq!(steps, [8, 14, 20, 28, 40]);
         assert_eq!(sub_max_steps(""), 14);
+    }
+
+    #[test]
+    fn an_empty_answer_names_its_reason() {
+        assert_eq!(empty_why("a/m", Some("length"), true), "a/m returned an empty answer twice: it used its whole output limit for thinking");
+        assert!(empty_why("a/m", Some("stop"), false).ends_with("the model sent no text"));
     }
 }

@@ -5,14 +5,14 @@ import { forgetPrompts } from "../lib/promptHistory";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { FolderOpen, TriangleAlert } from "lucide-react";
+import { FolderOpen, ShieldCheck, TriangleAlert } from "lucide-react";
 import {
   api, EFFORT_INFO, errText, KAGGLE_ACCELERATORS, PERMISSION_INFO,
-  type Backend, type Effort, type HfStatus, type KaggleStatus, type PermissionMode, type Project, type ProjectSettings as Settings, type Provider,
+  type Backend, type Effort, type HfStatus, type KaggleStatus, type PermissionMode, type PermissionRule, type Project, type ProjectSettings as Settings, type Provider,
 } from "../lib/api";
 import { useApp, type SettingsTab } from "../lib/store";
 import {
-  Button, ErrorNote, Input, Notice, PageHeader, Segmented, Select, SettingGroup, SettingRow, Status, Textarea, Toggle, Tooltip, cn,
+  Button, ErrorNote, Input, Notice, PageHeader, Segmented, Select, SettingGroup, SettingRow, Status, Textarea, Toggle, Tooltip, cn, timeAgo,
 } from "../components/ui";
 import { InlineConfirm, TextButton } from "../components/setup/common";
 import DatasetsSection from "../components/DatasetsSection";
@@ -177,10 +177,11 @@ function ProjectSettingsForm({ project }: { project: Project }) {
       <PageHeader title="Project settings" width={680} />
       <form onSubmit={save} className="flex min-h-0 flex-1 flex-col">
         <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-[680px] animate-lf-fade space-y-8 px-8 pb-16 pt-2">
+          <div className="mx-auto max-w-[680px] animate-lf-fade space-y-8 px-6 pb-10 pt-2">
             <BasicsSection form={form} set={set} nameError={nameError} pathError={pathError} savedPath={saved.path} />
             <ComputeSection form={form} set={set} kaggle={kaggle} leave={leave} />
             <AgentSection form={form} set={set} providers={providers} appDefaultProvider={appDefaultProvider} leave={leave} />
+            <RulesSection projectId={project.id} />
             <HubSection form={form} set={set} projectName={form.name} leave={leave} />
             <SettingGroup title="Instructions">
               <SettingRow
@@ -211,7 +212,7 @@ function ProjectSettingsForm({ project }: { project: Project }) {
         </div>
 
         <div className="shadow-[0_-1px_0_var(--lf-border)]">
-          <div className="mx-auto flex min-h-14 max-w-[680px] items-center gap-2 px-8 py-2">
+          <div className="mx-auto flex min-h-14 max-w-[680px] items-center gap-2 px-6 py-2">
             <div className="min-w-0 flex-1 text-xs">
               {error ? (
                 <ErrorNote error={error} />
@@ -245,7 +246,7 @@ function ProjectSettingsForm({ project }: { project: Project }) {
             </>
           }
         >
-          <p className="text-[13px] leading-relaxed text-fg-muted">
+          <p className="text-ui leading-relaxed text-fg-muted">
             {nameError ?? pathError} Until then these edits cannot be saved, and leaving discards them.
           </p>
         </Modal>
@@ -291,7 +292,7 @@ function BasicsSection({
       <SettingRow
         label="Folder"
         htmlFor="lf-proj-path"
-        description="Each run copies this folder first, so your files stay as they are."
+        description="Runs on this PC work in this folder itself; runs on Kaggle get a copy of it."
         below={
           <>
             <div className="flex gap-2">
@@ -375,7 +376,7 @@ function AgentSection({
         label="Model"
         htmlFor="lf-proj-model"
         description={enabled.length === 0 && providers
-          ? <>No model provider yet. <TextButton onClick={() => void leave("providers")}>Add provider</TextButton></>
+          ? <>No model provider yet. <TextButton className="relative after:absolute after:-inset-1" onClick={() => void leave("providers")}>Add provider</TextButton></>
           : "From the providers in Settings → Model providers."}
         below={
           <Select id="lf-proj-model" value={form.model} onChange={(e) => set({ model: e.target.value })} disabled={!providers}>
@@ -429,6 +430,59 @@ function AgentSection({
           />
         }
       />
+    </SettingGroup>
+  );
+}
+
+/** What the user allowed for good here ("Always allow" on an approval). */
+function RulesSection({ projectId }: { projectId: string }) {
+  const [rules, setRules] = useState<PermissionRule[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    // A core without rules (an older one) has no such list: then there is nothing to show here.
+    api.listPermissionRules(projectId).then((r) => { if (alive) setRules(r); }, (e) => { if (alive && !/not found/i.test(errText(e))) setError(`Could not read the allowed actions: ${errText(e)}`); });
+    return () => { alive = false; };
+  }, [projectId]);
+  if (!rules && !error) return null;
+  const remove = async (id: string) => {
+    setBusy(id);
+    setError(null);
+    try {
+      await api.deletePermissionRule(projectId, id);
+      setRules((r) => (r ?? []).filter((x) => x.id !== id));
+    } catch (e) {
+      setError(`Could not remove it: ${errText(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <SettingGroup title="Always allowed" description="The agent does these in this project without asking. Everything else follows the permission of the chat.">
+      {rules?.length === 0 && (
+        <div className="mt-2 flex items-start gap-3 rounded-lg bg-surface px-4 py-3 shadow-sheet">
+          <ShieldCheck aria-hidden className="mt-0.5 size-4 shrink-0 text-fg-subtle" />
+          <div className="text-xs leading-relaxed text-fg-muted">
+            <p className="text-ui font-medium text-fg">Nothing is always allowed yet</p>
+            <p>When the agent asks to run a command, choose “Always allow in this project” and it is listed here.</p>
+          </div>
+        </div>
+      )}
+      {!!rules?.length && (
+        <ul className="divide-y divide-border">
+          {rules.map((r) => (
+            <li key={r.id} className="flex min-h-11 items-center gap-4 py-2">
+              <div className="min-w-0 flex-1">
+                <p className="text-ui text-fg [overflow-wrap:anywhere]">{r.label}</p>
+                <p className="text-xs text-fg-subtle">{r.tool === "launch_run" ? "Launching a run" : r.tool === "continue_run" ? "Continuing a run" : r.tool === "run_shell" ? "Shell command" : r.tool.replace(/_/g, " ")} · allowed {timeAgo(r.createdAt)}</p>
+              </div>
+              <Button type="button" size="sm" variant="ghost" loading={busy === r.id} disabled={!!busy} aria-label={`Remove ${r.label}`} onClick={() => void remove(r.id)}>Remove</Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <ErrorNote error={error} />
     </SettingGroup>
   );
 }

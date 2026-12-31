@@ -858,6 +858,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            facts: None,
         }
     }
 

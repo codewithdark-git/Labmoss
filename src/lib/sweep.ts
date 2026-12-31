@@ -50,7 +50,7 @@ function words(command: string): string[] {
 }
 
 /** Named settings of a command (`--lr 3e-4`, `--lr=3e-4`, `lr=3e-4`, `--amp`) and the other words. */
-function settings(command: string): Map<string, string> {
+export function settings(command: string): Map<string, string> {
   const out = new Map<string, string>();
   const w = words(command);
   let free = 0;
@@ -87,3 +87,36 @@ export function commandDiffs(commands: string[]): string[] {
 
 /** Lower is better for losses and errors, higher for everything else. */
 export const lowerIsBetter = (metric: string) => /loss|err|perplex|ppl|mse|mae|rmse|wer|cer|fid|nll|bpd|bpc|distance|regret/i.test(metric);
+
+/** A command as one line: a line that ends in \\, ` or ^ goes on, and other line breaks become spaces, as in a one-line field. */
+export const oneLine = (text: string) => text.replace(/[ \t]*[\\`^][ \t]*\r?\n[ \t]*/g, " ").replace(/\r?\n/g, " ");
+
+const isLoss = (k: string) => /loss/.test(k) || k.split(/[_/\-. ]/).some((w) => ["nll", "perplexity", "ppl"].includes(w));
+const isScore = (k: string) => k.split(/[_/\-. ]/).some((w) => ["acc", "f1", "auc", "bleu", "rouge", "iou", "map", "recall", "precision"].some((p) => w.startsWith(p)));
+
+/**
+ * A configuration value that a script logs next to its results (lr, epoch, stage, clip length, batch size): more or
+ * less of it is never "better", and it is drawn as it was set. The same rule as `is_setting` in compare.rs.
+ */
+export function isSetting(key: string): boolean {
+  const k = key.toLowerCase();
+  if (isLoss(k)) return false;
+  const w = k.split(/[_/\-. ]/).filter(Boolean);
+  const has = (...any: string[]) => any.some((x) => w.includes(x));
+  const pair = (a: string, b: string) => w.some((x, i) => x === a && w[i + 1] === b);
+  const size = has("len", "length", "size", "frames", "seconds", "tokens");
+  return has("lr", "learningrate", "wd", "warmup", "seed", "momentum", "dropout", "bs", "batchsize")
+    || pair("learning", "rate") || pair("weight", "decay") || (has("batch") && size)
+    || (size && has("clip", "max", "seq", "sequence", "context", "block"))
+    || k === "maxlen" || k === "seqlen" || pair("grad", "clip") || pair("clip", "grad") || (has("max") && has("grad") && has("norm"))
+    // Where the run was, not how well it did. "stage2_acc" is a result of a stage.
+    || ["step", "steps", "epoch", "epochs", "stage", "phase", "iteration", "iter"].includes(w[w.length - 1]);
+}
+
+/** The same for these runs: also every name that one of their commands sets, when it is not a loss or a score. */
+export function isSettingOf(key: string, commands: string[]): boolean {
+  if (isSetting(key)) return true;
+  const plain = (s: string) => s.toLowerCase().replace(/-/g, "_");
+  const k = key.toLowerCase();
+  return !isLoss(k) && !isScore(k) && commands.some((c) => [...settings(c).keys()].some((s) => plain(s) === plain(key)));
+}

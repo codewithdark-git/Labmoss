@@ -124,7 +124,7 @@ export function MenuItem({
       disabled={disabled}
       onClick={onSelect}
       className={cn(
-        "lf-row flex w-full items-start gap-2.5 rounded-lg px-2 py-1.5 text-left text-[13px] hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 disabled:opacity-45",
+        "lf-row flex w-full items-start gap-2.5 rounded-lg px-2 py-1.5 text-left text-ui hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 disabled:opacity-45",
         tone === "danger" ? "text-danger" : "text-fg",
       )}
     >
@@ -145,7 +145,7 @@ export function MenuSeparator() {
 
 /** Quiet 11px label at the top of a menu section ("New chat with"). */
 export function MenuLabel({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn("px-2 pb-1 pt-1.5 text-[11px] font-medium text-fg-subtle", className)}>{children}</div>;
+  return <div className={cn("px-2 pb-1 pt-1.5 text-micro font-medium text-fg-subtle", className)}>{children}</div>;
 }
 
 // ---------- permission picker ----------
@@ -264,7 +264,7 @@ export default function PermissionPicker({
     >
       {confirming ? (
         <div className="p-2">
-          <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
+          <div className="flex items-center gap-2 text-ui font-medium text-fg">
             <TriangleAlert className="size-3.5 shrink-0 text-warn" />
             Turn on YOLO for this chat?
           </div>

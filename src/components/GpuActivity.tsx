@@ -27,14 +27,14 @@ export function KaggleQuotaBar({
   return (
     <div className={cn("space-y-2", className)}>
       <div className="flex min-h-7 items-center gap-1.5">
-        <span className="tabular text-[13px] font-medium text-fg">{usedS == null ? "–" : (usedS / 3600).toFixed(1)}</span>
+        <span className="tabular text-ui font-medium text-fg">{usedS == null ? "–" : (usedS / 3600).toFixed(1)}</span>
         <span className="tabular min-w-0 truncate text-xs text-fg-muted">{totalS ? `of ${(totalS / 3600).toFixed(0)} h GPU used this week` : "h GPU used this week"}</span>
         <span className="ml-auto flex shrink-0 items-center gap-1">
           {src && (
             <Tooltip content={quota?.detail || src.hint} align="end" side="bottom">
               <span
                 tabIndex={0}
-                className={`inline-flex h-6 cursor-default items-center gap-1.5 rounded-md px-1 text-[11px] text-fg-subtle ${FOCUS_RING}`}
+                className={`inline-flex h-6 cursor-default items-center gap-1.5 rounded-md px-1 text-micro text-fg-subtle ${FOCUS_RING}`}
               >
                 <Dot tone={src.tone} />
                 {src.label}
@@ -43,13 +43,13 @@ export function KaggleQuotaBar({
           )}
           {onRefresh && (
             <IconButton label="Refresh Kaggle quota" tip="Refresh" tipSide="bottom" tipAlign="end" onClick={busy ? undefined : onRefresh} aria-busy={busy || undefined}>
-              <RefreshCw className={cn("size-4", busy && "animate-spin")} />
+              <RefreshCw className={cn( busy && "animate-spin")} />
             </IconButton>
           )}
         </span>
       </div>
       <ProgressBar value={usedS} max={totalS} tone={pct == null ? "neutral" : pct >= 90 ? "bad" : pct >= 75 ? "warn" : "accent"} label="Kaggle GPU hours used this week" />
-      <div className="tabular flex justify-between gap-2 text-[11px] text-fg-subtle">
+      <div className="tabular flex justify-between gap-2 text-micro text-fg-subtle">
         <span>{left != null ? `${formatHours(left)} left` : quota?.source === "unavailable" ? "Quota not reported" : ""}</span>
         <span>{reset ? `Resets ${reset}` : ""}</span>
       </div>
@@ -98,9 +98,9 @@ function LiveGpuRow({ run, now }: { run: Run; now: number }) {
       >
         <div className="flex items-center gap-2 leading-5">
           <Dot tone="live" pulse />
-          <span className="min-w-0 flex-1 truncate text-[13px] text-fg" title={runName(run)}>{runName(run)}</span>
-          <span className="shrink-0 text-[11px] text-fg-subtle">{accel}</span>
-          <span className="tabular min-w-7 shrink-0 text-right text-[11px] text-accent" title={run.status === "running" ? "Elapsed" : undefined}>
+          <span className="min-w-0 flex-1 truncate text-ui text-fg" title={runName(run)}>{runName(run)}</span>
+          <span className="shrink-0 text-micro text-fg-subtle">{accel}</span>
+          <span className="tabular min-w-7 shrink-0 text-right text-micro text-accent" title={run.status === "running" ? "Elapsed" : undefined}>
             {run.status === "running" ? <><span className="sr-only">Elapsed </span>{formatClock(now - started)}</> : RUN_STATUS_TEXT[run.status]}
           </span>
         </div>
@@ -110,7 +110,7 @@ function LiveGpuRow({ run, now }: { run: Run; now: number }) {
           </p>
         ) : (
           <div className="mt-1 grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-1 pl-3.5">
-            <div className="tabular flex flex-wrap gap-x-3 text-[11px] text-fg-muted">
+            <div className="tabular flex flex-wrap gap-x-3 text-micro text-fg-muted">
               <span>GPU <span className="font-medium text-fg">{num(last.gpuUtil) ? `${Math.round(last.gpuUtil)}%` : "–"}</span></span>
               {num(last.powerW) && <span><span className="font-medium text-fg">{Math.round(last.powerW)}</span> W</span>}
               {num(last.gpuMemMb) && (
@@ -177,16 +177,16 @@ function Trend({ runId }: { runId: string }) {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
       <div>
-        <div className="mb-2 flex justify-between text-[11px] text-fg-subtle"><span className="text-fg-muted">GPU utilization</span><span className="tabular">0 to 100%</span></div>
+        <div className="mb-2 flex justify-between text-micro text-fg-subtle"><span className="text-fg-muted">GPU utilization</span><span className="tabular">0 to 100%</span></div>
         <Sparkline values={util} height={36} className="text-accent" label={`GPU utilization over ${mins} min`} />
       </div>
       {power.some((v) => v != null) && (
         <div>
-          <div className="mb-2 flex justify-between text-[11px] text-fg-subtle"><span className="text-fg-muted">Power</span><span className="tabular">Peak {Math.round(maxPower)} W</span></div>
+          <div className="mb-2 flex justify-between text-micro text-fg-subtle"><span className="text-fg-muted">Power</span><span className="tabular">Peak {Math.round(maxPower)} W</span></div>
           <Sparkline values={power} max={maxPower} height={36} className="text-fg-muted" label={`GPU power over ${mins} min`} />
         </div>
       )}
-      <div className="tabular text-[11px] text-fg-subtle sm:col-span-2">{points.length} samples over {mins} min</div>
+      <div className="tabular text-micro text-fg-subtle sm:col-span-2">{points.length} samples over {mins} min</div>
     </div>
   );
 }
@@ -240,7 +240,7 @@ export default function GpuActivity({
                       {names[r.runId]
                         ? <span className="block truncate leading-5 text-fg" title={names[r.runId]}>{names[r.runId]}</span>
                         : <span className="block truncate font-mono text-xs leading-5 text-fg" title={r.runId}>{r.runId.slice(0, 8)}</span>}
-                      <span className="block truncate text-[11px] leading-4 text-fg-subtle" title={r.endedAt ? `Ended ${new Date(r.endedAt).toLocaleString()}` : undefined}>
+                      <span className="block truncate text-micro leading-4 text-fg-subtle" title={r.endedAt ? `Ended ${new Date(r.endedAt).toLocaleString()}` : undefined}>
                         {projects[r.projectId] ? `${projects[r.projectId]} · ` : ""}{when}
                       </span>
                     </button>
@@ -261,8 +261,8 @@ export default function GpuActivity({
       {current && (
         <div id={trendId} className="animate-lf-fade" key={current.runId} role="region" aria-live="polite" aria-label={`GPU trend of ${names[current.runId] ?? "the selected run"}`}>
           <div className="mb-3 flex items-baseline gap-2">
-            <span className={cn("min-w-0 truncate text-[13px] font-medium text-fg", !names[current.runId] && "font-mono")} title={names[current.runId] ?? current.runId}>{names[current.runId] ?? current.runId.slice(0, 8)}</span>
-            {current.summary.gpuName && <span className="truncate text-[11px] text-fg-subtle">{current.summary.gpuCount > 1 ? `${current.summary.gpuCount} × ` : ""}{current.summary.gpuName}</span>}
+            <span className={cn("min-w-0 truncate text-ui font-medium text-fg", !names[current.runId] && "font-mono")} title={names[current.runId] ?? current.runId}>{names[current.runId] ?? current.runId.slice(0, 8)}</span>
+            {current.summary.gpuName && <span className="truncate text-micro text-fg-subtle">{current.summary.gpuCount > 1 ? `${current.summary.gpuCount} × ` : ""}{current.summary.gpuName}</span>}
             <button type="button" onClick={() => openRunAnywhere({ id: current.runId, projectId: current.projectId })} className={`ml-auto shrink-0 rounded-md text-xs text-accent underline-offset-2 hover:underline ${FOCUS_RING}`}>
               Open run
             </button>

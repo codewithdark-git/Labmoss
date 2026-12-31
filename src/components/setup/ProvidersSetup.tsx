@@ -262,7 +262,7 @@ function ProviderRow({
     <li className="group lf-row flex min-h-11 items-center gap-4 rounded-lg px-2 py-1.5 hover:bg-surface-2">
       <div className={cn("min-w-0 flex-1 transition-opacity duration-150", !p.enabled && "opacity-55")}>
         <div className="flex min-w-0 items-baseline gap-2">
-          <span className="truncate text-[13px] font-medium leading-5 text-fg" title={p.name}>{p.name}</span>
+          <span className="truncate text-ui font-medium leading-5 text-fg" title={p.name}>{p.name}</span>
           {isDefault && p.enabled && <span className="shrink-0 text-xs text-fg-subtle">Default</span>}
         </div>
         <div className="flex min-w-0 items-baseline gap-1.5 text-xs leading-4 text-fg-subtle">
@@ -442,7 +442,7 @@ function Editor({
 
   return (
     <section ref={sectionRef} className="animate-lf-rise scroll-my-4 rounded-xl bg-surface p-5 shadow-sheet" aria-label={isNew ? "Add provider" : `Edit ${initial.name}`}>
-      <h3 className="mb-4 truncate text-[13px] font-medium text-fg">{isNew ? "Add provider" : `Edit ${initial.name}`}</h3>
+      <h3 className="mb-4 truncate text-ui font-medium text-fg">{isNew ? "Add provider" : `Edit ${initial.name}`}</h3>
       <form className="space-y-4" onSubmit={saveAndTest}>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Preset">

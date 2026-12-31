@@ -41,6 +41,10 @@ interface QueuedMessagesProps extends Omit<React.ComponentProps<"section">, "onC
   onRetry?: (id: string) => void
   /** How long the undo row stays after a removal. Default 5000 ms; paused while hovered or focused. */
   undoMs?: number
+  /** Labmoss: a Send now button on each row, in place of the steer switch. */
+  onSendNow?: (id: string) => void
+  /** Labmoss: the line next to the title, when the queue waits for something else. */
+  hint?: string
 }
 
 interface Tombstone {
@@ -153,6 +157,7 @@ interface QueuedRowProps {
   onChange: (patch: Partial<QueuedMessage>) => void
   onRemove: () => void
   onRetry?: () => void
+  onSendNow?: () => void
 }
 
 function QueuedRow({
@@ -166,6 +171,7 @@ function QueuedRow({
   onChange,
   onRemove,
   onRetry,
+  onSendNow,
 }: QueuedRowProps) {
   const [editing, setEditing] = React.useState(false)
   const [draft, setDraft] = React.useState(item.text)
@@ -227,6 +233,10 @@ function QueuedRow({
       {sending ? (
         <span className="text-chatcn-blue grid h-8 w-6 shrink-0 place-items-center pointer-coarse:h-11 pointer-coarse:w-9">
           <Spinner className="size-3.5" />
+        </span>
+      ) : onSendNow ? (
+        <span className="text-chatcn-fg-subtle grid h-8 w-6 shrink-0 place-items-center">
+          <ClockIcon aria-hidden="true" className="size-3.5" />
         </span>
       ) : (
         <ModeToggle value={item.mode} index={index} onChange={(mode) => onChange({ mode })} />
@@ -318,6 +328,10 @@ function QueuedRow({
             <span className="chatcn-text-12 text-chatcn-fg-subtle px-2 tabular-nums">
               {item.mode === "steer" ? "Steering" : "Sending"}
             </span>
+          ) : onSendNow ? (
+            <Button size="xs" aria-label={`Send message ${index + 1} now`} onClick={onSendNow}>
+              Send now
+            </Button>
           ) : failed && onRetry ? (
             <Tooltip content="Retry">
               <Button
@@ -453,6 +467,8 @@ function QueuedMessages({
   onItemsChange,
   onRetry,
   undoMs = 5000,
+  onSendNow,
+  hint: hintProp,
   className,
   ...props
 }: QueuedMessagesProps) {
@@ -553,7 +569,7 @@ function QueuedMessages({
           {items.length} queued
         </h3>
         <p className="chatcn-text-12 text-chatcn-fg-subtle hidden min-w-0 flex-1 truncate @[26rem]/queue:block">
-          {hint}
+          {hintProp ?? hint}
         </p>
         {items.length > 1 ? (
           <Button
@@ -595,6 +611,7 @@ function QueuedMessages({
               }
               onRemove={() => remove([row.item.id])}
               onRetry={onRetry ? () => onRetry(row.item.id) : undefined}
+              onSendNow={onSendNow ? () => onSendNow(row.item.id) : undefined}
             />
           )
         })}

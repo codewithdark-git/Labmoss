@@ -1,0 +1,216 @@
+{
+ "goal": {
+  "objective": "Raise validation accuracy while training on only 300 labelled digits. Keep the data split and the 60-epoch budget fixed.",
+  "metric": "val_acc",
+  "direction": "max",
+  "baseline": 0.8667,
+  "target": 0.96,
+  "maxRuns": 8,
+  "allowGpu": false
+ },
+ "experiments": [
+  {
+   "id": "exp_513f8a375a40",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_16622b9b82a8",
+   "parentId": null,
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "Baseline measurement on the fixed 300/600 split",
+   "change": "Unchanged code: MLP hidden=32, SGD lr=0.02, batch=32, no weight decay, 60 epochs, seed 0",
+   "metric": 0.8667,
+   "status": "baseline",
+   "lesson": "",
+   "createdAt": 1798253670579,
+   "area": "training",
+   "expected": 0.8667
+  },
+  {
+   "id": "exp_a9a3be730b28",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_711d1386d219",
+   "parentId": "exp_513f8a375a40",
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "L2 regularisation reduces overfitting on 300 labelled images",
+   "change": "SGD weight_decay 0.0 → 1e-4",
+   "metric": 0.8667,
+   "status": "discard",
+   "lesson": "No effect: val_loss tracks train_loss closely, so the model underfits rather than overfits — weight decay at 1e-4 is too weak to matter here",
+   "createdAt": 1798253770025,
+   "area": "regularization",
+   "expected": 0.88
+  },
+  {
+   "id": "exp_3267ccfcbb31",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_90cb43ba1c09",
+   "parentId": "exp_513f8a375a40",
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "More capacity reduces underfitting on 300 labelled images",
+   "change": "MLP hidden layer 32 -> 64 (wider)",
+   "metric": 0.8567,
+   "status": "discard",
+   "lesson": "Widening alone hurt: train_loss dropped a lot but val_acc fell to 0.8567, so extra capacity overfits the 300 training images — capacity needs to come with regularisation or a better optimizer",
+   "createdAt": 1798253825691,
+   "area": "model",
+   "expected": 0.88
+  },
+  {
+   "id": "exp_ab1f040b4dc4",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_2d7d19dde89c",
+   "parentId": "exp_513f8a375a40",
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "More gradient steps per epoch plus mild small-batch regularisation improves fitting on 300 images",
+   "change": "Batch size 32 -> 16",
+   "metric": 0.9117,
+   "status": "keep",
+   "lesson": "Halving batch size helped a lot (+0.045 val_acc): with only 300 images, more parameter updates per epoch beats fewer larger ones",
+   "createdAt": 1798253909491,
+   "area": "training",
+   "expected": 0.88
+  },
+  {
+   "id": "exp_b07fbfbe11da",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_8f9386bf13a6",
+   "parentId": "exp_ab1f040b4dc4",
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "Mild weight decay on top of batch 16 improves generalisation",
+   "change": "Batch 16 plus weight decay 1e-4 (on top of batch 16)",
+   "metric": 0.9117,
+   "status": "discard",
+   "lesson": "Weight decay 1e-4 adds nothing on top of batch 16: val_acc identical at 0.9117 (train_loss 0.3892 vs 0.3883)",
+   "createdAt": 1798254028632,
+   "area": "regularization",
+   "expected": 0.92
+  },
+  {
+   "id": "exp_bf520687fa39",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_ad1a89491e1f",
+   "parentId": "exp_ab1f040b4dc4",
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "Momentum helps SGD converge faster and fit 300 images better",
+   "change": "SGD momentum 0.9 (was 0.0), batch default 16",
+   "metric": 0.945,
+   "status": "keep",
+   "lesson": "Momentum 0.9 on batch-16 SGD is a big win: val_acc 0.9117 → 0.945, much better fitting of 300 images",
+   "createdAt": 1798254106945,
+   "area": "optimizer",
+   "expected": 0.93
+  },
+  {
+   "id": "exp_c8c874697dc3",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_b05e38870cd3",
+   "parentId": "exp_bf520687fa39",
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "Lower learning rate improves generalisation over momentum+batch16 best",
+   "change": "SGD lr 0.02 -> 0.01 (with momentum 0.9, batch 16)",
+   "metric": 0.9433,
+   "status": "discard",
+   "lesson": "Lower learning rate 0.02 -> 0.01 reduced val_acc (0.945 -> 0.9433): the default lr 0.02 already generalises well with momentum",
+   "createdAt": 1798254214652,
+   "area": "training",
+   "expected": 0.96
+  },
+  {
+   "id": "exp_fee51e4a7504",
+   "projectId": "prj_24533ae5836f",
+   "runId": "run_511c6cb193b3",
+   "parentId": "exp_bf520687fa39",
+   "chatId": "chat_4aa0db3dddce",
+   "hypothesis": "Dropout reduces the train/val gap at 0.945 to push val_acc higher",
+   "change": "Dropout 0.25 on hidden layer (with momentum 0.9, batch 16)",
+   "metric": 0.94,
+   "status": "discard",
+   "lesson": "Dropout 0.25 hurt on top of momentum+batch16: val_acc fell to 0.9400 — momentum already fits well; more regularisation isn't the bottleneck here",
+   "createdAt": 1798254366110,
+   "area": "regularization",
+   "expected": 0.96
+  }
+ ],
+ "lessons": [
+  {
+   "id": "mem_4a304163a236",
+   "text": "No effect: val_loss tracks train_loss closely, so the model underfits rather than overfits — weight decay at 1e-4 is too weak to matter here",
+   "experimentId": "exp_a9a3be730b28",
+   "createdAt": 1798253770026
+  },
+  {
+   "id": "mem_bb2456fcb2aa",
+   "text": "Widening alone hurt: train_loss dropped a lot but val_acc fell to 0.8567, so extra capacity overfits the 300 training images — capacity needs to come with regularisation or a better optimizer",
+   "experimentId": "exp_3267ccfcbb31",
+   "createdAt": 1798253825693
+  },
+  {
+   "id": "mem_81b027ba971c",
+   "text": "Halving batch size helped a lot (+0.045 val_acc): with only 300 images, more parameter updates per epoch beats fewer larger ones",
+   "experimentId": "exp_ab1f040b4dc4",
+   "createdAt": 1798253909492
+  },
+  {
+   "id": "mem_3d27668f0167",
+   "text": "Weight decay 1e-4 adds nothing on top of batch 16: val_acc identical at 0.9117 (train_loss 0.3892 vs 0.3883)",
+   "experimentId": "exp_b07fbfbe11da",
+   "createdAt": 1798254028633
+  },
+  {
+   "id": "mem_d7f0822fa358",
+   "text": "Weight decay 1e-4 adds nothing on top of batch 16: val_acc identical at 0.9117 — once fitting is solved, this small L2 is too weak to matter",
+   "experimentId": null,
+   "createdAt": 1798254042956
+  },
+  {
+   "id": "mem_e0e359eac1c7",
+   "text": "Momentum 0.9 on batch-16 SGD is a big win: val_acc 0.9117 → 0.945, much better fitting of 300 images",
+   "experimentId": "exp_bf520687fa39",
+   "createdAt": 1798254106946
+  },
+  {
+   "id": "mem_39faab0e487e",
+   "text": "Lower learning rate 0.02 -> 0.01 reduced val_acc (0.945 -> 0.9433): the default lr 0.02 already generalises well with momentum",
+   "experimentId": "exp_c8c874697dc3",
+   "createdAt": 1798254214653
+  },
+  {
+   "id": "mem_d241a337ad5b",
+   "text": "Dropout 0.25 hurt on top of momentum+batch16: val_acc fell to 0.9400 — momentum already fits well; more regularisation isn't the bottleneck here",
+   "experimentId": "exp_fee51e4a7504",
+   "createdAt": 1798254366111
+  }
+ ],
+ "bestId": "exp_bf520687fa39",
+ "suggestedParentId": "exp_bf520687fa39",
+ "targetReached": false,
+ "strategy": {
+  "phase": "exploit",
+  "sinceBest": 2,
+  "areas": [
+   {
+    "area": "optimizer",
+    "tried": 1,
+    "kept": 1
+   },
+   {
+    "area": "training",
+    "tried": 2,
+    "kept": 1
+   },
+   {
+    "area": "regularization",
+    "tried": 3,
+    "kept": 0
+   },
+   {
+    "area": "model",
+    "tried": 1,
+    "kept": 0
+   }
+  ],
+  "gain": 0.07829999999999993,
+  "predicted": 8,
+  "hopeful": 5,
+  "advice": "Go on with one change at a time. So far optimizer changes paid off most (1 of 1). No gain in three or more tries: regularization."
+ }
+}

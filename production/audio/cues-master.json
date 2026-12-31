@@ -1,0 +1,421 @@
+{
+ "duration": 75,
+ "vo": [
+  {
+   "id": "hook",
+   "t": 1.25
+  },
+  {
+   "id": "meet",
+   "t": 5.75
+  },
+  {
+   "id": "space",
+   "t": 12.85
+  },
+  {
+   "id": "agent",
+   "t": 20.5
+  },
+  {
+   "id": "run",
+   "t": 30.7
+  },
+  {
+   "id": "gpu",
+   "t": 43.1
+  },
+  {
+   "id": "auto1",
+   "t": 50.45
+  },
+  {
+   "id": "auto2",
+   "t": 52.95
+  },
+  {
+   "id": "eco",
+   "t": 62.8
+  },
+  {
+   "id": "brand",
+   "t": 68.25
+  },
+  {
+   "id": "free",
+   "t": 71.3
+  }
+ ],
+ "sfx": [
+  {
+   "kind": "impact",
+   "t": 0.02,
+   "gain": 0.45
+  },
+  {
+   "kind": "riser",
+   "t": 3.2,
+   "dur": 1.8,
+   "gain": 0.7
+  },
+  {
+   "kind": "impact",
+   "t": 5
+  },
+  {
+   "kind": "bell",
+   "t": 5.05,
+   "notes": [
+    65,
+    69,
+    72
+   ],
+   "gain": 0.7
+  },
+  {
+   "kind": "whoosh",
+   "t": 7.75,
+   "gain": 1
+  },
+  {
+   "kind": "whoosh",
+   "t": 12.5,
+   "gain": 1
+  },
+  {
+   "kind": "click",
+   "t": 13.95
+  },
+  {
+   "kind": "click",
+   "t": 15.1
+  },
+  {
+   "kind": "click",
+   "t": 16.2
+  },
+  {
+   "kind": "click",
+   "t": 16.9
+  },
+  {
+   "kind": "click",
+   "t": 17.8
+  },
+  {
+   "kind": "click",
+   "t": 18.7
+  },
+  {
+   "kind": "whoosh",
+   "t": 21.75,
+   "gain": 1
+  },
+  {
+   "kind": "type",
+   "t": 22.35,
+   "dur": 2
+  },
+  {
+   "kind": "click",
+   "t": 24.85
+  },
+  {
+   "kind": "whoosh",
+   "t": 27,
+   "gain": 0.6
+  },
+  {
+   "kind": "whoosh",
+   "t": 31.6,
+   "gain": 1
+  },
+  {
+   "kind": "click",
+   "t": 32.7
+  },
+  {
+   "kind": "whoosh",
+   "t": 33.2,
+   "gain": 0.5
+  },
+  {
+   "kind": "click",
+   "t": 34.35
+  },
+  {
+   "kind": "whoosh",
+   "t": 34.75,
+   "gain": 0.7
+  },
+  {
+   "kind": "whoosh",
+   "t": 38.35,
+   "gain": 0.8
+  },
+  {
+   "kind": "whoosh",
+   "t": 42.5,
+   "gain": 1
+  },
+  {
+   "kind": "click",
+   "t": 44.45
+  },
+  {
+   "kind": "click",
+   "t": 46.25
+  },
+  {
+   "kind": "whoosh",
+   "t": 46.75,
+   "gain": 0.7
+  },
+  {
+   "kind": "riser",
+   "t": 48.1,
+   "dur": 1.9,
+   "gain": 0.8
+  },
+  {
+   "kind": "impact",
+   "t": 50,
+   "gain": 0.7
+  },
+  {
+   "kind": "click",
+   "t": 51.55
+  },
+  {
+   "kind": "whoosh",
+   "t": 52.6,
+   "gain": 0.9
+  },
+  {
+   "kind": "tick",
+   "t": 53.2,
+   "note": 62,
+   "pan": -0.5
+  },
+  {
+   "kind": "tick",
+   "t": 53.88,
+   "note": 65,
+   "pan": -0.375
+  },
+  {
+   "kind": "tick",
+   "t": 54.56,
+   "note": 67,
+   "pan": -0.25
+  },
+  {
+   "kind": "tick",
+   "t": 55.24,
+   "note": 69,
+   "pan": -0.125
+  },
+  {
+   "kind": "tick",
+   "t": 55.92,
+   "note": 72,
+   "pan": 0
+  },
+  {
+   "kind": "tick",
+   "t": 56.6,
+   "note": 74,
+   "pan": 0.125
+  },
+  {
+   "kind": "tick",
+   "t": 57.28,
+   "note": 77,
+   "pan": 0.25
+  },
+  {
+   "kind": "tick",
+   "t": 57.96,
+   "note": 79,
+   "pan": 0.375
+  },
+  {
+   "kind": "whoosh",
+   "t": 59.1,
+   "gain": 0.9
+  },
+  {
+   "kind": "whoosh",
+   "t": 62.55,
+   "gain": 0.6
+  },
+  {
+   "kind": "whoosh",
+   "t": 63.35,
+   "gain": 0.6
+  },
+  {
+   "kind": "whoosh",
+   "t": 64.15,
+   "gain": 0.6
+  },
+  {
+   "kind": "whoosh",
+   "t": 64.95,
+   "gain": 0.6
+  },
+  {
+   "kind": "whoosh",
+   "t": 65.75,
+   "gain": 0.6
+  },
+  {
+   "kind": "impact",
+   "t": 67.5,
+   "gain": 0.9
+  },
+  {
+   "kind": "bell",
+   "t": 67.6,
+   "notes": [
+    53,
+    60,
+    65,
+    69,
+    72
+   ],
+   "gain": 1
+  },
+  {
+   "kind": "bell",
+   "t": 72.4,
+   "notes": [
+    77,
+    81
+   ],
+   "gain": 0.35
+  }
+ ],
+ "bars": [
+  {
+   "energy": 0.05,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.15,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.4,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.45,
+   "chord": "F"
+  },
+  {
+   "energy": 0.45,
+   "chord": "C"
+  },
+  {
+   "energy": 0.5,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.55,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.55,
+   "chord": "F"
+  },
+  {
+   "energy": 0.35,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.55,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.6,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.6,
+   "chord": "C"
+  },
+  {
+   "energy": 0.4,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.6,
+   "chord": "F"
+  },
+  {
+   "energy": 0.8,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.8,
+   "chord": "C"
+  },
+  {
+   "energy": 0.6,
+   "chord": "Am"
+  },
+  {
+   "energy": 0.5,
+   "chord": "Gm"
+  },
+  {
+   "energy": 0.55,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.35,
+   "chord": "C"
+  },
+  {
+   "energy": 0.5,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.8,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.9,
+   "chord": "F"
+  },
+  {
+   "energy": 1,
+   "chord": "C"
+  },
+  {
+   "energy": 0.9,
+   "chord": "Dm"
+  },
+  {
+   "energy": 0.9,
+   "chord": "Bb"
+  },
+  {
+   "energy": 0.7,
+   "chord": "C"
+  },
+  {
+   "energy": 0.3,
+   "chord": "F"
+  },
+  {
+   "energy": 0.12,
+   "chord": "F"
+  },
+  {
+   "energy": 0.05,
+   "chord": "F"
+  }
+ ]
+}

@@ -649,6 +649,7 @@ mod tests {
             created_at: started.unwrap_or(0),
             started_at: started,
             ended_at: ended,
+            facts: None,
         }
     }
 

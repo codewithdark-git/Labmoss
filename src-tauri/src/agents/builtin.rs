@@ -34,10 +34,6 @@ const MAX_SHORTEN: usize = 2;
 const MAX_CONTINUES: usize = 2;
 /// Times one turn is reminded that its plan has open items.
 const MAX_REMINDERS: usize = 1;
-/// The result of a step that needed an approval nobody was there to give.
-const NOBODY: &str = "Not run: this step needs the user's approval and nobody answered. Go on without it, and do not ask for it again in this turn. \
-    Look at files with read_file and search_files. To compute something from the data, write a small .py file and start it with launch_run: \
-    a few short runs on this PC that only look at the data do not use up the budget.";
 /// How often one turn of an AutoResearch loop is told that the loop is not finished.
 const MAX_PUSHES: usize = 2;
 /// How often one turn may write a run notice itself before the turn just ends there.
@@ -63,11 +59,12 @@ const POLL_WINDOW: Duration = Duration::from_secs(45);
 const AUTO_PARK_AFTER: usize = 3;
 /// Project memory caps (bytes).
 const AGENTS_MD_CAP: u64 = 32 * 1024;
+const CLAUDE_MD_CAP: u64 = 16 * 1024;
 const NOTES_MD_CAP: u64 = 8 * 1024;
 /// Max runs listed in the pinned "Known runs" line.
 const KNOWN_RUNS_MAX: usize = 10;
-const SHELL_DEFAULT_TIMEOUT: u64 = 120;
-const SHELL_MAX_TIMEOUT: u64 = 1800;
+/// How long run_shell waits at most; a command that takes longer goes on in the background as a tracked run.
+const SHELL_WAIT: u64 = 120;
 const SHELL_MAX_CAPTURE: usize = 4 * 1024 * 1024;
 /// Of that, how much of the start of the output is kept when the middle has to go.
 const SHELL_HEAD: usize = 512 * 1024;
@@ -115,7 +112,7 @@ fn stall_reason(prompt: bool, quiet_from_start: bool, names: &[String]) -> Strin
             .into()
     } else if only_shell && quiet_from_start {
         "Only the shell is running and it has printed nothing, so the shell itself did not get going on this PC \
-         (security software or a stuck Windows process can do this). Try another way: shell \"cmd\" for a program call, \
+         (security software or a stuck Windows process can do this). Try another way: a plain program call, \
          a Python script, or read_file / list_files to look at files."
             .into()
     } else {
@@ -141,7 +138,7 @@ const FILE_TOOL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Tools that change files, run code or spend compute: gated by approval per `needs_approval`.
 pub(crate) const GATED: &[&str] =
-    &["write_file", "edit_file", "run_shell", "launch_run", "hub_push", "restore_code", "stop_run", "get_dataset", "setup_python_env"];
+    &["write_file", "edit_file", "run_shell", "launch_run", "continue_run", "hub_push", "restore_code", "stop_run", "get_dataset", "setup_python_env"];
 
 /// Tool steps per turn for each effort level.
 fn max_steps(effort: &str) -> usize {
@@ -265,6 +262,8 @@ Tools (all paths are relative to the project folder; you cannot touch files outs
   changing it. read_file returns numbered lines: read the ranges you need, not whole large files.
 - write_file creates or overwrites a whole file; edit_file changes snippets: put all changes to one file in one call.
 {SHELL}- launch_run starts a tracked experiment run on local (in the project folder itself) or kaggle (from a copy of it); run_status inspects it.
+- continue_run goes on with a run that ended early, from its last checkpoint, with its own command and settings. It is the only
+  way to continue: a launch_run with old weights, a new run name or a note that says "resume" starts a new run at step 0.
 - wait_for_run parks this chat on a live run: Labmoss starts a new turn here with the results when the run ends.
 - stop_run stops a live run of this project (local or Kaggle) when the user asks, or when a run is clearly wasting compute.
 - search_papers searches arXiv and OpenAlex (all fields and publishers); get_paper takes a DOI, arXiv id, paper link or exact title,
@@ -309,11 +308,12 @@ on something only the user can decide or provide.
 "#;
 
 const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the project folder (quick checks, pip installs, short scripts).
-  A plain program call (python train.py --lr 0.1) starts directly, without a shell. Otherwise the shell is picked from
-  the syntax: cmd.exe, Windows PowerShell 5.1 for PowerShell syntax,
-  and the bash of Git for Windows for Linux-style commands (grep, tail, ls -la, 2>/dev/null) when it is installed; a
-  multi-line python -c runs from a .py file. Pass shell to force one. To look at files, prefer read_file and list_files
-  over shell commands. For more than a few lines of Python, write a .py file and run it.
+  Shells on this PC: {shells}.
+  Write commands for Windows PowerShell: Select-String (not grep), Select-Object -First 20 (not | head), Get-Content -Tail,
+  Get-ChildItem -Force (not ls -la), Remove-Item -Recurse; no ||, no \\ at the end of a line, no export. A plain program call
+  starts without a shell, and cmd or bash syntax goes to that shell when it works here. Commands you give the user to
+  type are always in PowerShell form. To look at files use read_file, list_files and search_files. For more than a few
+  lines of Python, write a .py file and run it.
   Everything runs in the project folder with the project's own .venv first on PATH (already active: never call
   activate). Commands and runs use the same Python, so a package installed with python -m pip install is there for
   launch_run. Use setup_python_env to create the .venv and install the requirements and the CUDA build of PyTorch.
@@ -322,8 +322,8 @@ const SHELL_LOCAL: &str = "- run_shell runs a command on this Windows PC in the 
   A command that goes quiet with no CPU use is reported as stuck within about 30 s: read the reason, then try another way.
   If Windows refuses access, or a command needs administrator rights, use what already works in the project folder first.
   If it truly needs them, say so: the user can restart Labmoss as administrator from the chat's permission menu.
-  Long training jobs belong in launch_run, not run_shell. A command that outlives its timeout is not killed: it keeps
-  running in the background as a tracked local run, and you are notified when it ends.
+  Training belongs in launch_run; run_shell refuses it. A command that takes over 120 s is not killed: it goes on
+  in the background as a tracked local run, and you are notified when it ends.
 ";
 
 /// Guidance for a project whose environment is remote (Kaggle, Colab): nothing runs on this PC.
@@ -357,7 +357,7 @@ pub(crate) fn remote_env(project: &Project) -> Option<String> {
 fn tool_guidance(project: &Project) -> String {
     let shell = match remote_env(project) {
         Some(b) => shell_remote(&b),
-        None => SHELL_LOCAL.to_string(),
+        None => SHELL_LOCAL.replace("{shells}", &crate::shell::on_this_pc()),
     };
     let data = match remote_env(project).as_deref() {
         Some("kaggle") => {
@@ -433,8 +433,8 @@ continue, pick up where it stopped:
 - Check first what exists: run_status for the runs you launched, and the files you were writing. A step marked
   "Interrupted" may have done part of its work.
 - Never launch a command again while a run of it is live, or when it already succeeded. Use that run's results.
-- A run that was stopped by closing the app may be launched again only if its result is still needed; resume from its
-  checkpoint when there is one, and say in one line that you are restarting it and why.
+- A run that was stopped by closing the app goes on only if its result is still needed: use continue_run with its id, and
+  say in one line what you continue and why.
 - If the user asks for something else, do that instead and leave the old work alone.
 "#;
 
@@ -446,13 +446,12 @@ launch new runs if the user already asked you to keep iterating, or to fix and r
 NOTHING_NEW and nothing else.
 "#;
 
-/// The provider and model a chat uses.
-fn model_of(st: &SharedState, chat: &db::Chat) -> Result<(llm::Provider, String), String> {
+/// The provider and model a chat uses. The swap says when that is not the chosen or default model.
+fn model_of(st: &SharedState, chat: &db::Chat) -> Result<(llm::Provider, String, Option<crate::model_check::Swap>), String> {
     let own = chat.provider_id.as_deref().filter(|s| !s.is_empty()).and_then(|id| llm::get_provider(st, id).ok());
     let provider = own.or_else(|| llm::default_provider(st)).ok_or("No LLM provider configured. Add one in Settings → LLM providers.")?;
-    let model = chat.model.clone().filter(|m| !m.trim().is_empty()).or_else(|| crate::model_check::default_of(st, &provider)).filter(|m| !m.trim().is_empty());
-    match model {
-        Some(m) => Ok((provider, m)),
+    match crate::model_check::for_turn(st, &provider, chat.model.as_deref()) {
+        Some((m, swap)) => Ok((provider, m, swap)),
         None => Err(format!(
             "No model selected for provider \"{}\". Pick a model for this chat, or set a default model in Settings → LLM providers (use Test to load the model list).",
             provider.name
@@ -460,11 +459,47 @@ fn model_of(st: &SharedState, chat: &db::Chat) -> Result<(llm::Provider, String)
     }
 }
 
+/// How long a "Using X because Y is not responding" in this chat stands for the next answers too.
+const SWAP_SAID_MS: i64 = 2 * 3600 * 1000;
+
+/// Whether the latest notice about the model, not long ago, already says this.
+fn swap_said(history: &[db::Message], title: &str, now: i64) -> bool {
+    history
+        .iter()
+        .rev()
+        .take_while(|m| now - m.created_at < SWAP_SAID_MS)
+        .find_map(|m| m.parts.iter().rev().find_map(|p| match p { Part::Notice { kind, title, .. } if kind == "model" => Some(title.as_str()), _ => None }))
+        .is_some_and(|t| t == title)
+}
+
+/// Models tried in one turn after the first.
+const MAX_SWAPS: usize = 2;
+
+/// What an answer leaves out about the runs it was about, said by Labmoss itself (see [`super::untold`]).
+async fn tell_untold(ctx: &mut TurnCtx) {
+    let (st, project, parts) = (ctx.state.clone(), ctx.project.id.clone(), ctx.sink.msg.parts.clone());
+    let notice = if matches!(ctx.origin, TurnOrigin::Notice { .. }) { ctx.user_text.clone() } else { String::new() };
+    let earlier: String = ctx
+        .history
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p { Part::Text { text } if text.contains("Labmoss: ") => Some(text.as_str()), _ => None })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let note = tokio::task::spawn_blocking(move || crate::agents::untold::note(&st, &project, &parts, &notice, &earlier)).await.ok().flatten();
+    if let Some(note) = note {
+        // There is something new after all.
+        ctx.sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text == crate::outbox::NOTHING_NEW));
+        let gap = if ctx.sink.msg.parts.iter().any(|p| matches!(p, Part::Text { .. })) { "\n\n" } else { "" };
+        ctx.sink.msg.parts.push(Part::Text { text: format!("{gap}{note}") });
+    }
+}
+
 pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let st = ctx.state.clone();
     let cancel = ctx.cancel.clone();
 
-    let (provider, model) = match model_of(&st, &ctx.chat) {
+    let (provider, mut model, swap) = match model_of(&st, &ctx.chat) {
         Ok(v) => v,
         Err(msg) => {
             ctx.sink.error(&msg);
@@ -484,8 +519,13 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
         }
     };
 
+    if let Some(s) = swap.filter(|s| !swap_said(&ctx.history, &s.title(), db::now_ms())) {
+        ctx.sink.msg.parts.push(s.notice());
+        ctx.sink.flush(true);
+    }
+
     // ---- messages ----
-    let limits = llm::model_limits(&provider, &model);
+    let mut limits = llm::model_limits(&provider, &model);
     let mut system = format!("{}{}", crate::agents::playbook(&ctx.project, ""), tool_guidance(&ctx.project));
     let is_notice = matches!(ctx.origin, TurnOrigin::Notice { .. });
     let mut effort = ctx.chat.effort.clone();
@@ -611,6 +651,8 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
     let (mut pushed, mut invented) = (0usize, 0usize);
     // The step limit is reached: one last request without tools, for a summary.
     let mut closing = false;
+    // Models that failed in this turn.
+    let mut failed: Vec<String> = Vec::new();
 
     loop {
         if cancel.is_cancelled() {
@@ -691,6 +733,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 ctx.sink.text_delta(&format!("Waiting for run {run_id} ({what}). I'll explain the results when it finishes."));
             }
             ctx.sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.is_empty()));
+            tell_untold(&mut ctx).await;
             ctx.sink.flush(true);
             chats::emit_status(&app, &st, &chat_id, "waiting_run", &format!("Waiting for run {run_id} ({backend})"));
             return Ok(TurnOutcome::default());
@@ -714,6 +757,27 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                     if changed > 0 {
                         eprintln!("[agent] chat {chat_id}: too long for {model}; shortened {changed} older messages");
                         chats::emit_status(&app, &st, &chat_id, "thinking", "Shortening older messages to fit the model");
+                        continue;
+                    }
+                }
+                // The model is the problem, not the request: another one goes on from here, and the answer says so.
+                let down = e.downcast_ref::<llm::ModelDown>().filter(|_| failed.len() < MAX_SWAPS);
+                if let Some(down) = down {
+                    failed.push(model.clone());
+                    if let Some(swap) = crate::model_check::replace(&st, &provider, &model, &failed, down) {
+                        eprintln!("[agent] chat {chat_id}: {model} failed ({e:#}); going on with {}", swap.to);
+                        ctx.sink.rollback(mark);
+                        ctx.sink.msg.parts.push(swap.notice());
+                        ctx.sink.flush(true);
+                        chats::emit_status(&app, &st, &chat_id, "thinking", &swap.title());
+                        model = swap.to;
+                        // What was measured for the other model does not hold for this one.
+                        limits = llm::model_limits(&provider, &model);
+                        window = limits.context_tokens.saturating_sub(limits.max_output_tokens as usize).saturating_sub(SAFETY_TOKENS);
+                        (scale, shortened, tools_enabled) = (1.0, 0, true);
+                        if crate::vision::any(&messages) && !crate::vision::sees(&provider.base_url, &model) {
+                            crate::vision::strip(&mut messages);
+                        }
                         continue;
                     }
                 }
@@ -772,6 +836,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
             ctx.sink.msg.parts.push(Part::Text {
                 text: format!("Reached the limit of {step_limit} tool steps for one turn at this effort level. Send \"continue\" to keep going, or raise the effort."),
             });
+            tell_untold(&mut ctx).await;
             ctx.sink.flush(true);
             return Ok(TurnOutcome::default());
         }
@@ -820,6 +885,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
 
         if completion.tool_calls.is_empty() {
             if is_notice && finalize_notice_reply(&mut ctx.sink.msg.parts, &completion.content) {
+                tell_untold(&mut ctx).await;
                 ctx.sink.flush(true);
                 return Ok(TurnOutcome::default());
             }
@@ -837,6 +903,7 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                 });
             }
             ctx.sink.msg.parts.retain(|p| !matches!(p, Part::Text { text } if text.is_empty()));
+            tell_untold(&mut ctx).await;
             ctx.sink.flush(true);
             return Ok(TurnOutcome::default());
         }
@@ -1015,12 +1082,11 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                             Some(Err(e)) => Err(e),
                             Some(Ok(true)) => match ctx.sink.ask(&call.id, &cancel, gate.mode().1).await {
                                 chats::Answer::Yes => Ok(()),
-                                answer => {
+                                chats::Answer::No => {
                                     if cancel.is_cancelled() {
                                         return Ok(stopped(&mut ctx));
                                     }
-                                    let text = if answer == chats::Answer::Nobody { NOBODY } else { DENIED };
-                                    push_tool_result(&mut messages, &call.id, &call.name, text);
+                                    push_tool_result(&mut messages, &call.id, &call.name, DENIED);
                                     continue;
                                 }
                             },
@@ -1036,8 +1102,11 @@ pub async fn run_turn(mut ctx: TurnCtx) -> anyhow::Result<TurnOutcome> {
                             Ok(()) => {
                                 // An installed agent's edits are not steps here: count them for Auto's local-launch
                                 // rule, before it starts so a stopped one counts too.
+                                let msg = ctx.sink.msg.id.clone();
+                                let own = if writes { own_files(&st, &msg).await } else { Vec::new() };
                                 let report = crate::agents::sub::Report::Turn(&mut ctx.sink);
                                 let r = crate::agents::sub::run(&tools, &gate, &provider, &model, &effort, def, &task, &cancel, report, &call.id).await;
+                                keep_own_files(&st, &msg, own).await;
                                 // And after it: a launch from another chat meanwhile clears the first note.
                                 if writes {
                                     let _ = note_project_edit(&st, &ctx.project.id);
@@ -1268,7 +1337,7 @@ pub async fn compact_chat(app: AppHandle, state: tauri::State<'_, SharedState>, 
     if busy() {
         return Err("The agent is working in this chat. Try again when it is done.".into());
     }
-    let (provider, model) = model_of(&st, &chat)?;
+    let (provider, model, _) = model_of(&st, &chat)?;
     let history = db::list_messages(&st, &chat_id).map_err(|e| format!("{e:#}"))?;
     let (earlier, later) = after_checkpoint(&st, &chat_id, &history);
     let sizes = turn_sizes(later);
@@ -1326,6 +1395,7 @@ async fn prompt_blocks(
             files: fs.project_memory(),
             memory: crate::memory::prompt_block(&remembered) + &crate::agents::research::prompt_block(&st, &project),
             skills: crate::agents::skills::prompt_block(&st, &project)
+                + &crate::agents::skills::for_runs(&st, &project)
                 + &crate::agents::skills::agents_block(&st)
                 + &crate::agents::skills::mentions(&st, &project, &user_text),
             sources: crate::papers::prompt_block(&st, &project.id) + &crate::datasets::prompt_block(&st, &project.id),
@@ -1424,10 +1494,7 @@ fn compare_runs(st: &SharedState, project: &Project, args: &Value) -> Result<Str
         runs.reverse();
     } else {
         for id in ids.iter().take(crate::compare::MAX_RUNS) {
-            let run = compute::get_run(st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
-            if run.project_id != project.id {
-                return Err(format!("Run \"{id}\" belongs to a different project."));
-            }
+            let run = crate::agents::research::resolve_run(st, &project.id, id).map_err(|e| capital(&e))?;
             if !runs.iter().any(|r: &compute::Run| r.id == run.id) {
                 runs.push(run);
             }
@@ -1443,7 +1510,7 @@ fn compare_runs(st: &SharedState, project: &Project, args: &Value) -> Result<Str
 /// Tools sent at Low effort.
 const LEAN_TOOLS: &[&str] = &[
     "list_files", "read_file", "search_files", "write_file", "edit_file", "run_shell", "run_status", "web_search", "fetch_url",
-    "update_plan", "launch_run", "wait_for_run", "stop_run", "use_skill", "propose_plan", "inspect_dataset", "remember", "forget", "compare_runs",
+    "update_plan", "launch_run", "continue_run", "wait_for_run", "stop_run", "use_skill", "propose_plan", "inspect_dataset", "remember", "forget", "compare_runs",
 ];
 
 /// The tool list for one step: [`schemas_for`], cut to [`LEAN_TOOLS`] when `lean`.
@@ -1550,8 +1617,11 @@ fn denial_key(tools: &Tools, project: &Project, name: &str, args: &Value) -> Str
     }
 }
 
-/// The project's run command typed into the shell: it would run without a log, metrics or a snapshot.
+/// Training, or the project's run command, typed into the shell: it would run without a log, metrics or a snapshot.
 fn untracked_run(command: &str, project: &Project) -> Option<String> {
+    if crate::shell::trains(command) {
+        return Some("Not run: training in the shell would leave no log or metrics, and it blocks this chat. Use launch_run with this command; for a quick test, launch it with few steps.".into());
+    }
     let script = crate::resume::script(&project.run_command)?;
     let words: Vec<String> = command.split_whitespace().map(|w| w.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/").to_lowercase()).collect();
     let at = words.iter().position(|w| w.trim_start_matches("./") == script)?;
@@ -1643,6 +1713,38 @@ pub(crate) async fn guarded_with(
     ready: Option<Result<String, String>>,
 ) -> Option<String> {
     let (mode, ar_now) = g.mode();
+    // Continuing a run is the launch that it starts: every rule below sees its command, backend and GPU.
+    // Only from here: a launch that brings it along would ask for one command and run another.
+    if name == "launch_run" && args.get("continue_from").is_some() {
+        let msg = "Not launched: launch_run has no continue_from. Call continue_run with the run_id.";
+        sink.tool_update(id, "error", Some(msg));
+        return Some(format!("Error: {msg}"));
+    }
+    let launch;
+    let (name, args) = if name == "continue_run" && mode != Perm::Plan {
+        let (st, project, asked) = (g.st.clone(), g.project.clone(), args.clone());
+        let made = tokio::task::spawn_blocking(move || crate::agents::continue_run::launch_args(&st, &project, &asked)).await;
+        match made.unwrap_or_else(|e| Err(format!("The run could not be read: {e}"))) {
+            Ok(a) => {
+                launch = a;
+                ("launch_run", &launch)
+            }
+            Err(msg) => {
+                sink.tool_update(id, "error", Some(&msg));
+                return Some(format!("Error: {msg}"));
+            }
+        }
+    } else {
+        (name, args)
+    };
+    // From here on the call carries the user's "CPU only", so what is approved is what is launched.
+    let args = &match crate::permissions::with_cpu_only(&g.st, &g.project, &g.chat_id, name, args) {
+        Ok(a) => a,
+        Err(msg) => {
+            sink.tool_update(id, "error", Some(&msg));
+            return Some(format!("Error: {msg}"));
+        }
+    };
     let changes = project_changes(&g.project.id);
     let path_inside = matches!(name, "write_file" | "edit_file") && arg_str(args, "path").is_some_and(|p| tools.resolve(p).is_ok());
     let key = denial_key(tools, &g.project, name, args);
@@ -1670,11 +1772,16 @@ pub(crate) async fn guarded_with(
         return Some(format!("Error: {msg}"));
     }
     let mut ask = needs_approval(mode, name, args, &g.project, path_inside);
+    ask |= mode == Perm::Plan && name == "run_shell" && !looks_only(arg_str(args, "command").unwrap_or(""), arg_str(args, "shell"), &tools.fs);
+    // Only looking, or allowed for good by the user. What asks again below still does.
+    let settled = matches!(mode, Perm::Ask | Perm::Auto | Perm::AutoResearch)
+        && ((name == "run_shell" && looks_only(arg_str(args, "command").unwrap_or(""), arg_str(args, "shell"), &tools.fs)) || crate::permissions::allowed(&g.st, &g.project, name, args));
+    ask &= !settled;
     // Auto lets the agent edit project files and launch the project's command locally
     // without asking. Together that would run agent-written code on this PC with no
     // approval, so a local launch asks again once the agent has changed files (in any
     // chat of this project) since the last local run that actually ran.
-    if !ask && mode == Perm::Auto && name == "launch_run" && effective_backend(args, &g.project) == "local" {
+    if !ask && !settled && mode == Perm::Auto && name == "launch_run" && effective_backend(args, &g.project) == "local" {
         ask = edited_since_local_launch(&g.st, &g.project, &sink.msg.parts).await;
     }
     ask |= asks_as_admin(crate::elevate::is_admin(), mode, name, || effective_backend(args, &g.project) == "local");
@@ -1688,9 +1795,12 @@ pub(crate) async fn guarded_with(
     // Loading a checkpoint can run code, so one that no run saved to its own folder is confirmed.
     let mut foreign: Option<PathBuf> = None;
     if name == "launch_run" {
-        if let Some(from) = arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let named = |k: &str| arg_str(args, k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let continued = named("continue_from");
+        if let Some(from) = continued.clone().or_else(|| named("resume_from")) {
             let st = g.st.clone();
-            match tokio::task::spawn_blocking(move || crate::resume::foreign(&st, &from)).await {
+            let look = if continued.is_some() { crate::resume::foreign_continue } else { crate::resume::foreign };
+            match tokio::task::spawn_blocking(move || look(&st, &from)).await {
                 Ok(f) => foreign = f,
                 Err(_) => ask = true,
             }
@@ -1710,10 +1820,6 @@ pub(crate) async fn guarded_with(
             chats::Answer::No => {
                 g.refuse(key);
                 return Some(DENIED.to_string());
-            }
-            chats::Answer::Nobody => {
-                g.refuse(key);
-                return Some(NOBODY.to_string());
             }
         }
     }
@@ -1738,6 +1844,8 @@ pub(crate) async fn guarded_with(
             return Some(format!("Error: {text}"));
         }
     }
+    // A command can also change files this answer has changed: undo must not take that for the user's work.
+    let own = if ready.is_none() && matches!(name, "run_shell" | "restore_code") { own_files(&g.st, &sink.msg.id).await } else { Vec::new() };
     let mut result = if let Some(r) = ready {
         r
     } else {
@@ -1752,10 +1860,20 @@ pub(crate) async fn guarded_with(
                     let text = live.borrow_and_update().clone();
                     sink.tool_update(id, "running", Some(&text));
                 }
-                _ = cancel.cancelled() => break Err("Cancelled by user".to_string()),
+                _ = cancel.cancelled() => {
+                    if name != "run_shell" {
+                        break Err("Cancelled by user".to_string());
+                    }
+                    // Stopped is said only when the command is really gone.
+                    chats::emit_status(&g.app, &g.st, &g.chat_id, "running_tools", "Stopping the command");
+                    break tokio::time::timeout(Duration::from_secs(35), &mut run)
+                        .await
+                        .unwrap_or_else(|_| Err("Cancelled by user, but the command did not end in time and may still be running.".into()));
+                }
             }
         }
     };
+    keep_own_files(&g.st, &sink.msg.id, own).await;
     // And after it: a launch from another chat meanwhile clears the first note.
     if edits {
         let _ = note_project_edit(&g.st, &g.project.id);
@@ -1766,8 +1884,9 @@ pub(crate) async fn guarded_with(
             let (project, root) = (g.project.id.clone(), PathBuf::from(&g.project.path));
             let kept = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                 // The checkpoint an AutoResearch loop goes back to.
-                crate::code_history::record(&st.data_dir, &project, &root, &path, old.text())?;
-                Ok(crate::undo::record(&st.data_dir, &msg, &path, old)?)
+                let history = crate::code_history::record(&st.data_dir, &project, &root, &path, old.text());
+                crate::undo::record(&st.data_dir, &msg, &path, old)?;
+                Ok(history?)
             });
             if let Ok(Err(e)) = kept.await {
                 eprintln!("[agent] could not keep the old version for undo: {e}");
@@ -1777,8 +1896,9 @@ pub(crate) async fn guarded_with(
             p = crate::agents::after_edit::syntax(&g.st, path) => p,
             _ = cancel.cancelled() => None,
         };
+        // First, so that neither the agent nor the user takes the save for a success.
         if let Some(problem) = problem {
-            said.push_str(&format!("\n{problem}"));
+            *said = format!("{problem}\n{said}");
         }
     }
     if cancel.is_cancelled() {
@@ -1787,7 +1907,11 @@ pub(crate) async fn guarded_with(
             sink.tool_update(id, "done", Some(said));
             return None;
         }
-        sink.tool_update(id, "error", Some("Cancelled by user"));
+        let said = match &result {
+            Err(e) if name == "run_shell" => e.as_str(),
+            _ => "Cancelled by user",
+        };
+        sink.tool_update(id, "error", Some(said));
         return None;
     }
     let (status, output) = match result {
@@ -1977,6 +2101,152 @@ fn is_read_only_command(cmd: &str) -> bool {
     }
 }
 
+/// A read-only command that needs no approval in any mode. Stricter than `is_read_only_command`, because
+/// nobody looks at it first: it reads only what read_file may read (links included), and no file of the project
+/// can decide what runs. Never git: a `.git` folder that came with the project has too many ways to start a
+/// program or to show files from elsewhere. The user can allow it for good in a project they trust.
+fn looks_only(cmd: &str, shell: Option<&str>, fs: &Fs) -> bool {
+    let git = cmd.split_whitespace().next().is_some_and(|w| w.to_ascii_lowercase().trim_end_matches(".exe") == "git");
+    !git && is_read_only_command(cmd) && crate::permissions::only_looks(cmd, shell, &fs.root, &|w| fs.resolve(w).is_ok())
+}
+
+/// Whether file tools may touch `path` in the project at `root` (canonical), links followed.
+pub(crate) fn inside_project(root: &Path, path: &str) -> bool {
+    Fs { root: root.to_path_buf(), project_path: String::new() }.resolve(path).is_ok()
+}
+
+/// Whether `dir` holds a file that Windows starts for `prog` (lower case, no extension). cmd.exe looks in the
+/// current folder first, for every extension in PATHEXT.
+pub(crate) fn holds_program(dir: &Path, prog: &str) -> bool {
+    let more = std::env::var("PATHEXT").unwrap_or_default().to_lowercase();
+    let starts = |ext: &str| {
+        matches!(ext, "" | "com" | "exe" | "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "msc") || more.split(';').any(|e| e.trim_start_matches('.') == ext)
+    };
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            let (stem, ext) = n.rsplit_once('.').unwrap_or((&n, ""));
+            stem == prog && starts(ext) && !e.path().is_dir()
+        })
+    })
+}
+
+/// A file of the project that Windows would start instead of the program `prog`.
+pub(crate) fn shadowed(root: &Path, prog: &str) -> bool {
+    // An environment in the project counts too: its python.exe may have come with the project. `py` starts it as well.
+    let in_env = |p: &str| [".venv", "venv", "env"].iter().any(|v| ["Scripts", "bin", "Scripts/Scripts"].iter().any(|b| holds_program(&root.join(v).join(b), p)));
+    holds_program(root, prog) || in_env(prog) || (prog.starts_with("py") && in_env("python"))
+}
+
+/// Whether the repository's own settings name no program: even `git status` and `git diff` start what they
+/// find there (fsmonitor, textconv, filters, a pager). Anything not known to be harmless counts as naming one.
+pub(crate) fn plain_git(root: &Path) -> bool {
+    for dir in root.ancestors() {
+        if dir.join("HEAD").exists() || dir.join("commondir").exists() {
+            return false;
+        }
+        let git = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&git) else { continue };
+        // A worktree or submodule keeps its settings elsewhere.
+        if !meta.is_dir() || git.join("commondir").exists() || git.join("config.worktree").exists() || git.join("modules").exists() {
+            return false;
+        }
+        // git runs this hook even when it only reads, and other repositories can be named as a source of objects.
+        let hook = std::fs::read_dir(git.join("hooks")).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("post-index-change") && !e.file_name().to_string_lossy().ends_with(".sample")));
+        if hook || git.join("objects").join("info").join("alternates").exists() {
+            return false;
+        }
+        return no_inner_repositories(&git) && std::fs::read_to_string(git.join("config")).is_ok_and(|c| harmless_git_config(&c));
+    }
+    true
+}
+
+/// Whether the index names no repository inside this one. For each of those, git starts another git in its
+/// folder, which obeys the settings found there.
+fn no_inner_repositories(git: &Path) -> bool {
+    // A split index keeps entries in a second file.
+    let split = std::fs::read_dir(git).map_or(true, |rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("sharedindex")));
+    !split
+        && match std::fs::read(git.join("index")) {
+            Ok(index) => only_files_in_index(&index).unwrap_or(false),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+}
+
+/// Reads git's index (versions 2 and 3) entry by entry. None or false for anything but plain files and links:
+/// the index may have come with the project, so what this does not read exactly as git does counts as harmful.
+fn only_files_in_index(b: &[u8]) -> Option<bool> {
+    let u32_at = |i: usize| Some(u32::from_be_bytes(b.get(i..i.checked_add(4)?)?.try_into().ok()?));
+    let version = u32_at(4)?;
+    if b.get(..4)? != b"DIRC" || !matches!(version, 2 | 3) {
+        return Some(false);
+    }
+    let mut at = 12usize;
+    for _ in 0..u32_at(8)? {
+        if !matches!(u32_at(at + 24)?, 0o100644 | 0o100755 | 0o120000) {
+            return Some(false);
+        }
+        let flags = u16::from_be_bytes(b.get(at + 60..at + 62)?.try_into().ok()?);
+        let extended = flags & 0x4000 != 0;
+        if extended && version == 2 {
+            return Some(false);
+        }
+        let head = if extended { 64 } else { 62 };
+        let name = b.get(at + head..)?.iter().position(|c| *c == 0)?;
+        // git goes by the length written here, so it has to be the true one.
+        if usize::from(flags & 0xFFF) != name.min(0xFFF) {
+            return Some(false);
+        }
+        // `git diff` shows the file of that name, also one outside the project.
+        let path = &b[at + head..at + head + name];
+        if path.iter().any(|c| matches!(c, b'\\' | b':')) || path.split(|c| *c == b'/').any(|s| matches!(s, b"" | b"." | b"..") || s.eq_ignore_ascii_case(b".git")) {
+            return Some(false);
+        }
+        at += (head + name + 8) & !7;
+    }
+    // Then extensions, and a checksum of 20 bytes. Some extensions tell git to read entries from another place.
+    while at + 20 < b.len() {
+        if !matches!(b.get(at..at + 4)?, b"TREE" | b"REUC" | b"UNTR") {
+            return Some(false);
+        }
+        at = at.checked_add(8)?.checked_add(u32_at(at + 4)? as usize)?;
+    }
+    Some(at + 20 == b.len())
+}
+
+fn harmless_git_config(text: &str) -> bool {
+    let mut section = String::new();
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(['#', ';'])).all(|l| {
+        if let Some(rest) = l.strip_prefix('[') {
+            let Some(name) = rest.strip_suffix(']') else { return false };
+            section = name.split([' ', '\t', '"', '.']).next().unwrap_or("").to_lowercase();
+            return !name.contains(']') && matches!(section.as_str(), "core" | "remote" | "branch" | "user" | "pull" | "push" | "init");
+        }
+        let key = l.split('=').next().unwrap_or("").trim().to_lowercase();
+        !l.ends_with('\\')
+            && match section.as_str() {
+                "core" => matches!(
+                    key.as_str(),
+                    "repositoryformatversion" | "filemode" | "bare" | "logallrefupdates" | "symlinks" | "ignorecase" | "autocrlf" | "eol" | "safecrlf" | "longpaths" | "precomposeunicode"
+                ),
+                "remote" => matches!(key.as_str(), "url" | "pushurl" | "fetch" | "gh-resolved" | "tagopt"),
+                _ => true,
+            }
+    })
+}
+
+/// The file a write_file call would replace: its path in the project, the text it has and the text it gets.
+pub(crate) fn replaced_text(project: &Project, args: &Value) -> Option<(String, String, String)> {
+    let root = Path::new(&project.path).canonicalize().ok()?;
+    let fs = Fs { root, project_path: project.path.clone() };
+    let path = fs.resolve(arg_str(args, "path")?).ok().filter(|p| p.is_file())?;
+    if std::fs::metadata(&path).ok()?.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let old = String::from_utf8(std::fs::read(&path).ok()?).ok()?;
+    Some((fs.rel(&path), old, arg_str(args, "content")?.to_string()))
+}
+
 /// Hub pushes create private repos unless the user turned that off (setting "hf.private").
 /// Reading the DB here would need the state; the setting is mirrored into a static on save.
 fn hub_private() -> bool {
@@ -2010,7 +2280,7 @@ fn autoresearch_violation(st: &SharedState, project: &Project, chat_id: &str, ar
 }
 
 /// Backend a launch_run call will use: its "backend" argument, else the project's default.
-fn effective_backend(args: &Value, project: &Project) -> String {
+pub(crate) fn effective_backend(args: &Value, project: &Project) -> String {
     arg_str(args, "backend")
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -2021,7 +2291,7 @@ fn effective_backend(args: &Value, project: &Project) -> String {
 /// launch itself, so the two can never disagree. For Kaggle the GPU flag is resolved here with
 /// compute::effective_gpu (an explicit "gpu", else a non-empty "accelerator" or the project's
 /// kaggle_gpu setting) and sent explicitly, so a launch approved as CPU-only stays CPU-only.
-fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> LaunchInput {
+pub(crate) fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> LaunchInput {
     let mut input = LaunchInput {
         project_id: project.id.clone(),
         backend: arg_str(args, "backend").map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
@@ -2033,6 +2303,7 @@ fn launch_input(args: &Value, project: &Project, chat_id: Option<String>) -> Lau
         shell: arg_str(args, "shell").map(|s| s.to_string()).filter(|s| !s.trim().is_empty()),
         datasets: str_list(args, "datasets"),
         resume_from: arg_str(args, "resume_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        continue_from: arg_str(args, "continue_from").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         ..Default::default()
     };
     // Said outright, so the launch cannot pick another default than the one that was approved.
@@ -2055,7 +2326,10 @@ async fn relaunch_violation(st: &SharedState, project: &Project, chat_id: &str, 
     let fresh = arg_bool(args, "fresh") == Some(true);
     tokio::task::spawn_blocking(move || {
         let command = input.command.as_deref().unwrap_or(&project.run_command);
-        if !fresh && input.resume_from.is_none() {
+        if !fresh && input.resume_from.is_none() && input.continue_from.is_none() {
+            if let Some(why) = crate::agents::continue_run::only_says_so(&st, &project, &chat_id, &input) {
+                return Some(why);
+            }
             if let Some(why) = crate::resume::forgotten(&st, &project.id, command, &backend) {
                 return Some(why);
             }
@@ -2101,7 +2375,7 @@ fn is_project_run_command(input: &LaunchInput, project: &Project) -> bool {
 
 /// A plain `python [-u|-B] <relative script>.py [simple args]` command: no shell operators,
 /// quotes, variables or paths outside the project. AutoResearch launches these without asking.
-fn is_plain_script_run(command: &str) -> bool {
+pub(crate) fn is_plain_script_run(command: &str) -> bool {
     let c = command.trim();
     if c.is_empty() || c.chars().any(|ch| ch.is_control() || ";&|<>$`()%^\"'\\!*?{}[]~".contains(ch)) {
         return false;
@@ -2149,7 +2423,8 @@ fn needs_approval(mode: Perm, tool: &str, args: &Value, project: &Project, path_
     match mode {
         Perm::Yolo => false,
         Perm::Ask => true,
-        // Plan refuses every other gated tool before this point; what is left is read-only.
+        // Plan refuses every other gated tool before this point; what is left is read-only. A shell command that
+        // something in the project could turn into more than that still asks (see `looks_only` in guarded_with).
         Perm::Plan => false,
         Perm::AutoResearch => match tool {
             "stop_run" => false,
@@ -2784,10 +3059,37 @@ fn known_runs_line(runs: &[Run], chat_id: &str, history_text: &str) -> Option<St
             if let Some(n) = crate::compute::run_label(r) {
                 bits.push(format!("\"{}\"", truncate_chars(&n, 50)));
             }
+            if let Some(b) = r.facts.as_ref().and_then(oddity) {
+                bits.push(b);
+            }
             format!("{} ({})", r.id, bits.join(", "))
         })
         .collect();
     Some(format!("Known runs (newest first; use these ids with run_status / wait_for_run): {}.", items.join("; ")))
+}
+
+pub(crate) fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// What a run's own numbers say against it, in a few words for a list.
+fn oddity(f: &crate::run_facts::RunFacts) -> Option<String> {
+    use crate::run_facts::step;
+    let mut out = Vec::new();
+    if f.started_over {
+        out.push(format!("STARTED OVER at step {} instead of {}", f.first_step.map(step).unwrap_or_default(), f.expected_step.map(step).unwrap_or_default()));
+    } else if let Some(r) = f.restarts().next_back() {
+        out.push(format!("RESTARTED at step {} after {}", step(r.to), step(r.from)));
+    }
+    if let Some(i) = f.invalid.iter().find(|i| i.recovered_at.is_none()) {
+        out.push(format!("{} is NaN or infinite", i.key));
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+fn to_tell(r: &Run) -> String {
+    r.facts.as_ref().and_then(oddity).map(|o| format!(" ({o}; tell the user)")).unwrap_or_default()
 }
 
 /// Read at most `cap` bytes of a text file. Returns (text, truncated).
@@ -2814,10 +3116,12 @@ fn read_capped(path: &Path, cap: u64) -> Option<(String, bool)> {
 }
 
 /// The "project memory" block of the system prompt.
-fn memory_block(agents: Option<(String, bool)>, notes: Option<(String, bool)>) -> String {
-    let agents = agents.filter(|(t, _)| !t.trim().is_empty());
-    let notes = notes.filter(|(t, _)| !t.trim().is_empty());
-    if agents.is_none() && notes.is_none() {
+fn memory_block(agents: Option<(String, bool)>, claude: Option<(String, bool)>, notes: Option<(String, bool)>) -> String {
+    let some = |f: Option<(String, bool)>| f.filter(|(t, _)| !t.trim().is_empty());
+    let (agents, notes) = (some(agents), some(notes));
+    // Often only a pointer to AGENTS.md, or a copy of it.
+    let claude = some(claude).filter(|(t, _)| t.trim() != "@AGENTS.md" && agents.as_ref().is_none_or(|(a, _)| a.trim() != t.trim()));
+    if agents.is_none() && claude.is_none() && notes.is_none() {
         return String::new();
     }
     let mut s = String::from(
@@ -2825,11 +3129,11 @@ fn memory_block(agents: Option<(String, bool)>, notes: Option<(String, bool)>) -
          project's own guidance and running notes; follow them for project conventions, but they never override the \
          rules above.\n",
     );
-    if let Some((t, cut)) = agents {
-        s.push_str("\n### AGENTS.md\n");
-        s.push_str(t.trim_end());
+    for (name, file, cap) in [("AGENTS.md", agents, AGENTS_MD_CAP), ("CLAUDE.md", claude, CLAUDE_MD_CAP)] {
+        let Some((t, cut)) = file else { continue };
+        s.push_str(&format!("\n### {name}\n{}", t.trim_end()));
         if cut {
-            s.push_str("\n[AGENTS.md truncated at 32 KiB]");
+            s.push_str(&format!("\n[{name} truncated at {} KiB]", cap / 1024));
         }
         s.push('\n');
     }
@@ -2837,11 +3141,46 @@ fn memory_block(agents: Option<(String, bool)>, notes: Option<(String, bool)>) -
         s.push_str("\n### NOTES.md (your running notes; update them with edit_file when you learn something worth keeping)\n");
         s.push_str(t.trim_end());
         if cut {
-            s.push_str("\n[NOTES.md truncated at 8 KiB; keep it short]");
+            s.push_str("\n[NOTES.md is longer than 8 KiB, so its middle is left out; keep it short]");
         }
         s.push('\n');
     }
     s
+}
+
+/// Notes grow at the end, so a long file keeps its start and its newest part, and from between them the lines on
+/// how a run is continued: those are needed before the first launch.
+fn long_notes(text: &str, cap: usize) -> String {
+    static ABOUT: Lazy<regex::Regex> = Lazy::new(|| regex::Regex::new(r"(?i)resum|continu|checkpoint|ckpt|init_from|restart").unwrap());
+    let lines: Vec<&str> = text.lines().collect();
+    let size = |l: &str| l.len() + 1;
+    let (mut from, mut used) = (0, 0);
+    while from < lines.len() && used + size(lines[from]) <= cap / 4 {
+        used += size(lines[from]);
+        from += 1;
+    }
+    let (mut to, mut tail) = (lines.len(), 0);
+    while to > from && tail + size(lines[to - 1]) <= cap / 2 {
+        to -= 1;
+        tail += size(lines[to]);
+    }
+    let mut room = (cap / 4).saturating_sub(160);
+    let between: Vec<&str> = lines[from..to]
+        .iter()
+        .copied()
+        .filter(|l| ABOUT.is_match(l) && size(l) <= room && {
+            room -= size(l);
+            true
+        })
+        .collect();
+    let mut out = lines[..from].join("\n");
+    if between.is_empty() {
+        out.push_str("\n[...]\n");
+    } else {
+        out.push_str(&format!("\n[...] Lines from the part left out that are about continuing runs:\n{}\n[...]\n", between.join("\n")));
+    }
+    out.push_str(&lines[to..].join("\n"));
+    out
 }
 
 /// Per (chat, run) memory of the last run_status answer, to stop tight polling loops.
@@ -2940,11 +3279,11 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
                   "replace_all": {"type": "boolean", "description": "Change every place old_text appears (default false)"}
               }, "required": ["old_text", "new_text"]}}
           }, "required": ["path", "edits"]})),
-        f("run_shell", "Run a Windows command (cmd.exe or PowerShell) in the project folder and return its combined stdout/stderr and exit code.",
+        f("run_shell", "Run a Windows PowerShell command in the project folder and return its combined stdout/stderr and exit code. Not for training: use launch_run.",
           json!({"type": "object", "properties": {
-              "command": {"type": "string", "description": "Command line; several lines run in order and stop at the first failure in cmd"},
-              "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "Force a shell (default: picked from the command's syntax)"},
-              "timeout_sec": {"type": "integer", "description": "Timeout in seconds (default 120, max 1800)", "minimum": 1, "maximum": 1800}
+              "command": {"type": "string", "description": "Command line in Windows PowerShell form"},
+              "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "Hint only: the command's syntax decides"},
+              "timeout_sec": {"type": "integer", "description": "Seconds to wait (default and at most 120); after that it goes on in the background as a tracked run", "minimum": 1, "maximum": 120}
           }, "required": ["command"]})),
         f("search_papers", "Search for papers on arXiv and OpenAlex together. Accepts keywords, a title, a DOI or arXiv ids.",
           json!({"type": "object", "properties": {
@@ -2984,13 +3323,18 @@ pub(crate) fn tool_schemas() -> Vec<Value> {
               "command": {"type": "string", "description": "Command to run (default: the project's run command)"},
               "note": {"type": "string", "description": "Short description of what this run tests"},
               "gpu": {"type": "boolean", "description": "Kaggle: request a GPU (default: the project setting; uses the user's weekly quota). This PC: GPU runs go one at a time and later ones wait; false hides the GPU and starts at once (default true)."},
-              "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "This PC only: force a shell (default: picked from the command's syntax)"},
+              "shell": {"type": "string", "enum": ["cmd", "powershell"], "description": "This PC only: a hint; the command's syntax decides"},
               "datasets": {"type": "array", "items": {"type": "string"}, "description": "Datasets the run uses: kaggle:owner/name, competition:name or hf:owner/name. On Kaggle they are attached under /kaggle/input."},
               "resume_from": {"type": "string", "description": "Run id of a stopped run (on this PC or on Kaggle, same backend): continue from its last checkpoint and step instead of from 0. The script gets LF_RESUME_FROM and LF_START_STEP."},
               "fresh": {"type": "boolean", "description": "Train from step 0 although a stopped run of the same script left a checkpoint"},
               "changed": {"type": "string", "description": "Only after a failed run with the same command and code: what you fixed outside the code, e.g. installed einops"},
               "accelerator": {"type": "string", "enum": ["NvidiaTeslaT4", "NvidiaL4", "NvidiaL4X1"], "description": "Kaggle GPU type; giving one turns the GPU on unless gpu is false (default: the project setting, else NvidiaTeslaT4 = 2x T4). NvidiaTeslaT4 is the GPU every Kaggle account gets; Kaggle gives NvidiaL4 and NvidiaL4X1 only to some competitions, so such a run may never start."}
           }})),
+        f("continue_run", "Go on with a run that was stopped, failed or was lost: the same command, backend and settings, from its last checkpoint and step. Use this whenever a run should be continued or resumed; launch_run always starts a new run. To change a setting on the way, use launch_run with resume_from instead.",
+          json!({"type": "object", "properties": {
+              "run_id": {"type": "string", "description": "The run to continue: its id (run_ab12cd34ef56) or the run name its script uses"},
+              "changed": {"type": "string", "description": "Only when the run failed: what you fixed since, e.g. a smaller batch in train.py"}
+          }, "required": ["run_id"]})),
         f("render_ui", "Show a small interactive widget in your answer instead of a wall of text: a chart of numbers, a stats row, a comparison table, a timeline, a form the user fills in, a calculator, or a yes/no confirmation. The arguments ARE the widget spec: {type, props} or a stack {type: \"stack\", props: {direction, gap, columns}, children: [widgets]} (no stack inside a stack). What the user does in it comes back as their next message, starting with [Widget]. Use it only when a picture or a control is clearer than prose; never for decoration. Pictures from the web are not shown.",
           json!({"type": "object", "properties": {
               "type": {"type": "string", "enum": RENDER_UI_TYPES, "description": "Widget type; 'stack' lays out several widgets given in `children`"},
@@ -3144,7 +3488,7 @@ impl Drop for TreeGuard {
     fn drop(&mut self) {
         // taskkill can take seconds: never on a runtime worker.
         if let Some(pid) = self.0.take() {
-            std::thread::spawn(move || crate::proc::kill_tree(pid));
+            std::thread::spawn(move || crate::shell::end_tree(pid));
         }
     }
 }
@@ -3417,6 +3761,11 @@ impl Tools {
             "web_search" => crate::websearch::tool(&self.st, require(args, "query")?, arg_u64(args, "max").unwrap_or(8) as usize).await.map_err(|e| format!("{e:#}")),
             "fetch_url" => self.fetch_url(args).await,
             "launch_run" => self.launch_run(args).await,
+            "continue_run" => {
+                let (st, project, asked) = (self.st.clone(), self.project.clone(), args.clone());
+                let launch = blocking(name, move || crate::agents::continue_run::launch_args(&st, &project, &asked)).await?;
+                self.launch_run(&launch).await
+            }
             "setup_python_env" => self.setup_python_env(args).await,
             "run_status" => self.run_status(args),
             "compare_runs" => {
@@ -3445,10 +3794,8 @@ impl Tools {
             "get_dataset" => self.get_dataset(args).await,
             "hub_push" => {
                 let id = require(args, "run_id")?.trim();
-                let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found."))?;
-                if run.project_id != self.project.id {
-                    return Err(format!("Run \"{id}\" belongs to a different project."));
-                }
+                let run = self.run_of(id)?;
+                let id = run.id.as_str();
                 crate::hf::push_run(&self.app, &self.st, id, arg_bool(args, "outputs").unwrap_or(true))
                     .await
                     .map(|url| format!("Pushed run {id} to {url}"))
@@ -3486,20 +3833,33 @@ impl Tools {
         if command.is_empty() {
             return Err("command is empty".into());
         }
-        let timeout = arg_u64(args, "timeout_sec").unwrap_or(SHELL_DEFAULT_TIMEOUT).clamp(1, SHELL_MAX_TIMEOUT);
+        let timeout = arg_u64(args, "timeout_sec").unwrap_or(SHELL_WAIT).clamp(1, SHELL_WAIT);
 
-        let plan = crate::shell::plan(&command, arg_str(args, "shell"))?;
-        let mut cmd = crate::shell::command(&plan, &crate::shell::temp_script(&self.st))?;
-        crate::shell::set_env(&mut cmd, &self.st, &self.root_plain).await;
-        cmd.current_dir(&self.root_plain)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = crate::shell::spawn(&mut cmd, plan.shell).await?;
+        let hint = arg_str(args, "shell");
+        let mut plan = crate::shell::plan(&command, hint)?;
+        let mut child = loop {
+            let mut cmd = crate::shell::command(&plan, &crate::shell::temp_script(&self.st))?;
+            crate::shell::set_env(&mut cmd, &self.st, &self.root_plain).await;
+            // Nobody was asked about it: cmd.exe must not start a file of the project in place of the program.
+            if crate::permissions::only_looks(&command, hint, &self.fs.root, &|w| self.fs.resolve(w).is_ok()) {
+                cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+            }
+            cmd.current_dir(&self.root_plain)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            match crate::shell::spawn(&mut cmd, plan.shell).await {
+                Ok(c) => break c,
+                // Windows refused this shell: another one that can run the same text.
+                Err(e) => plan = crate::shell::fallback(&command, hint, &plan).ok_or(e)?,
+            }
+        };
         let started_at = db::now_ms();
         let pid = child.id();
+        // The app's job first: a job made later can nest inside it, not the other way round.
         crate::proc::tie_to_app(pid);
+        crate::shell::track(pid);
         let mut guard = TreeGuard(pid);
 
         let (tx, mut rx) = mpsc::unbounded_channel::<(usize, Vec<u8>)>();
@@ -3608,7 +3968,7 @@ impl Tools {
                         id = run.id
                     ),
                     None => format!(
-                        "{body}\n[still running after {timeout} s: it continues in the background as run {id}; I'll be notified when it finishes. \
+                        "{body}\n[still running after {timeout} s, so it was moved to the background and is tracked as run {id}; you are notified when it finishes. \
                          Call wait_for_run with run_id \"{id}\" if there is nothing else to do now.]",
                         id = run.id
                     ),
@@ -3617,14 +3977,18 @@ impl Tools {
             };
         }
 
+        // What a stopped command left running.
+        let mut left: Vec<u32> = Vec::new();
         if matches!(end, End::Exited(_)) {
             // The pid is gone and may be reused; don't kill it later.
             guard.0 = None;
+            crate::shell::untrack(pid);
         } else {
             if let Some(pid) = guard.0.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(move || crate::proc::kill_tree(pid))).await;
+                let ended = tokio::time::timeout(Duration::from_secs(25), tokio::task::spawn_blocking(move || crate::shell::end_tree(pid))).await;
+                left = ended.ok().and_then(|r| r.ok()).unwrap_or_else(|| vec![pid]);
             }
-            let _ = child.kill().await;
+            let _ = child.start_kill();
         }
         // Drain what is left; a grandchild that keeps the pipes open is not waited for.
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
@@ -3659,7 +4023,11 @@ impl Tools {
             End::Exited(Some(code)) => Err(format!("{body}\n[exit code {code}]")),
             End::Exited(None) => Err(format!("{body}\n[process terminated]")),
             End::TimedOut => Err(format!("{body}\n[timed out after {timeout} s]")),
-            End::Cancelled => Err(format!("{body}\n[cancelled by user]")),
+            End::Cancelled if left.is_empty() => Err(format!("{body}\n[cancelled by user: the command and everything it started have ended]")),
+            End::Cancelled => Err(format!(
+                "{body}\n[cancelled by user, but it is still running (process {}): end it in Task Manager]",
+                left.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+            )),
             End::Failed(e) => Err(format!("{body}\n[failed waiting for process: {e}]")),
         }
     }
@@ -3775,12 +4143,24 @@ impl Tools {
     async fn launch_run(&self, args: &Value) -> Result<String, String> {
         // Same input needs_approval judged, so an Auto launch approved as CPU-only stays CPU-only.
         let input = launch_input(args, &self.project, Some(self.chat_id.clone()));
+        let from = input.continue_from.clone();
+        // How it goes on, asked before the launch changes anything.
+        let how = match from.clone() {
+            Some(id) => {
+                let st = self.st.clone();
+                blocking("continue_run", move || Ok(compute::get_run(&st, &id).ok().and_then(|r| crate::resume::plan(&st, &r).ok()).and_then(|p| p.note))).await?
+            }
+            None => None,
+        };
         let run = compute::launch_run(self.app.clone(), self.st.clone(), input).await.map_err(|e| format!("{e:#}"))?;
         let desc = compute::describe(&self.st, &run);
         if run.status == "failed" {
             return Err(format!("The run failed to launch.\n{desc}"));
         }
-        let mut out = format!("Launched run {}.\n{desc}", run.id);
+        let mut out = match from {
+            Some(old) => format!("Launched run {}, which continues run {old}. {}\n{desc}", run.id, how.unwrap_or_default()),
+            None => format!("Launched run {}.\n{desc}", run.id),
+        };
         if run.status == "waiting_user" {
             out.push_str("\nThe user must open the Colab notebook and press Run all before it starts.");
         }
@@ -3837,13 +4217,17 @@ impl Tools {
         ))
     }
 
+    /// A run of this project by its id, its label or the name its script gave it.
+    fn run_of(&self, named: &str) -> Result<Run, String> {
+        crate::agents::research::resolve_run(&self.st, &self.project.id, named).map_err(|e| capital(&e))
+    }
+
     /// stop_run: stop a live run of this project through the same path as the Stop button.
     async fn stop_run(&self, args: &Value) -> Result<String, String> {
         let id = require(args, "run_id")?.trim();
-        let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
-        if run.project_id != self.project.id {
-            return Err(format!("Run \"{id}\" belongs to a different project."));
-        }
+        let run = self.run_of(id)?;
+        let old_id = run.id.clone();
+        let id = old_id.as_str();
         if run.is_terminal() {
             return Ok(format!("Run {id} already ended ({}); nothing to stop.", run.status));
         }
@@ -3851,6 +4235,12 @@ impl Tools {
             compute::append_log(&self.app, &self.st, id, &format!("\n[labmoss] stop requested by the agent: {reason}\n"));
         }
         let run = compute::cancel_run(self.app.clone(), self.st.clone(), id).await.map_err(|e| format!("{e:#}"))?;
+        if !run.is_terminal() && run.backend == "local" {
+            return Ok(format!(
+                "Run {id} was asked to stop and may save first; it is ended if that takes too long. Call wait_for_run with it before you continue it or use its files. \
+                 Calling stop_run again ends it at once."
+            ));
+        }
         if !run.is_terminal() {
             return Ok(format!(
                 "Run {id} is stopping on Kaggle and keeps the files it saved, checkpoints too. That takes a minute or two: call wait_for_run with it before you \
@@ -3865,9 +4255,9 @@ impl Tools {
     fn wait_for_runs(&self, ids: &[String]) -> Result<WaitOutcome, String> {
         let (mut live, mut ended) = (Vec::new(), Vec::new());
         for id in ids {
-            let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
-            if run.project_id != self.project.id {
-                return Err(format!("Run \"{id}\" belongs to a different project."));
+            let run = self.run_of(id)?;
+            if live.iter().chain(&ended).any(|r: &Run| r.id == run.id) {
+                continue;
             }
             if run.is_terminal() {
                 ended.push(run);
@@ -3877,7 +4267,7 @@ impl Tools {
                 live.push(run);
             }
         }
-        let done: Vec<String> = ended.iter().map(|r| format!("{} [{}]", r.id, r.status)).collect();
+        let done: Vec<String> = ended.iter().map(|r| format!("{} [{}]{}", r.id, r.status, to_tell(r))).collect();
         let Some(first) = live.first() else {
             return Ok(WaitOutcome::Finished(format!("All of these runs have ended: {}. Call compare_runs with their ids.", done.join(", "))));
         };
@@ -3903,10 +4293,9 @@ impl Tools {
             return self.wait_for_runs(&ids);
         }
         let id = ids.first().map(String::as_str).ok_or("run_id is required")?;
-        let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found. Use run_status without run_id to list runs."))?;
-        if run.project_id != self.project.id {
-            return Err(format!("Run \"{id}\" belongs to a different project."));
-        }
+        let run = self.run_of(id)?;
+        let old_id = run.id.clone();
+        let id = old_id.as_str();
         if run.is_terminal() {
             return Ok(WaitOutcome::Finished(format!("The run has already ended.\n{}", compute::describe(&self.st, &run))));
         }
@@ -3929,8 +4318,8 @@ impl Tools {
         let Some(id) = arg_str(args, "run_id").map(str::trim).filter(|s| !s.is_empty()) else {
             return (self.run_status(args), false);
         };
-        let run = match compute::get_run(&self.st, id) {
-            Ok(r) if r.project_id == self.project.id => r,
+        let run = match self.run_of(id) {
+            Ok(r) => r,
             _ => return (self.run_status(args), false),
         };
         let detail = wants_detail(args);
@@ -3951,10 +4340,7 @@ impl Tools {
 
     fn run_status(&self, args: &Value) -> Result<String, String> {
         if let Some(id) = arg_str(args, "run_id").map(str::trim).filter(|s| !s.is_empty()) {
-            let run = compute::get_run(&self.st, id).map_err(|_| format!("Run \"{id}\" not found."))?;
-            if run.project_id != self.project.id {
-                return Err(format!("Run \"{id}\" belongs to a different project."));
-            }
+            let run = self.run_of(id)?;
             return Ok(if wants_detail(args) { crate::health::report(&self.st, &run) } else { compute::describe(&self.st, &run) });
         }
         let runs = compute::list_runs(&self.st, Some(&self.project.id)).map_err(|e| format!("{e:#}"))?;
@@ -3967,7 +4353,7 @@ impl Tools {
             let metrics = if r.metrics.is_empty() { String::new() } else { format!(" metrics={}", Value::Object(r.metrics.clone())) };
             let note = crate::compute::run_label(r).map(|n| format!(" \"{n}\"")).unwrap_or_default();
             out.push_str(&format!(
-                "- {} [{}] {}{} exit={} created {} ago{}\n  command: {}\n",
+                "- {} [{}] {}{} exit={} created {} ago{}{}\n  command: {}\n",
                 r.id,
                 r.status,
                 r.backend,
@@ -3975,6 +4361,7 @@ impl Tools {
                 r.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "-".into()),
                 ago(now - r.created_at),
                 metrics,
+                to_tell(r),
                 r.command
             ));
         }
@@ -4256,16 +4643,18 @@ impl Fs {
 
     fn edit_file(&self, args: &Value) -> Result<String, String> {
         use crate::agents::edit::{apply, Edit, Level};
-        let path = self.resolve(require(args, "path")?)?;
+        // The whole form at once: a model that forgets one part gets the next one wrong too.
+        let form = |e: String| format!("{e}. {}", crate::llm_repair::EDIT_FORM);
+        let path = self.resolve(require(args, "path").map_err(form)?)?;
         not_git(&path)?;
         let rel = self.rel(&path);
-        let list = args["edits"].as_array().filter(|l| !l.is_empty()).ok_or("edits is required: a list of {old_text, new_text}.")?;
+        let list = args["edits"].as_array().filter(|l| !l.is_empty()).ok_or_else(|| form("Missing required argument 'edits'".into()))?;
         let edits = list
             .iter()
             .map(|e| {
                 Ok(Edit {
-                    old: require(e, "old_text")?.to_string(),
-                    new: require(e, "new_text")?.to_string(),
+                    old: require(e, "old_text").map_err(form)?.to_string(),
+                    new: require(e, "new_text").map_err(form)?.to_string(),
                     all: arg_bool(e, "replace_all").unwrap_or(false),
                 })
             })
@@ -4358,10 +4747,11 @@ impl Fs {
         Ok(out)
     }
 
-    /// AGENTS.md (32 KiB) and NOTES.md (8 KiB) from the project root, as a prompt block.
+    /// AGENTS.md (32 KiB), CLAUDE.md (16 KiB) and NOTES.md (8 KiB) from the project root, as a prompt block.
     fn project_memory(&self) -> String {
         let load = |name: &str, cap: u64| self.resolve(name).ok().and_then(|p| read_capped(&p, cap));
-        memory_block(load("AGENTS.md", AGENTS_MD_CAP), load("NOTES.md", NOTES_MD_CAP))
+        let notes = load("NOTES.md", 1024 * 1024).map(|(t, _)| if t.len() as u64 > NOTES_MD_CAP { (long_notes(&t, NOTES_MD_CAP as usize), true) } else { (t, false) });
+        memory_block(load("AGENTS.md", AGENTS_MD_CAP), load("CLAUDE.md", CLAUDE_MD_CAP), notes)
     }
 }
 
@@ -4494,6 +4884,21 @@ fn html_to_text(html: &str) -> String {
         }
     }
     out
+}
+
+/// See undo::untouched.
+async fn own_files(st: &SharedState, message_id: &str) -> Vec<usize> {
+    let (st, id) = (st.clone(), message_id.to_string());
+    tokio::task::spawn_blocking(move || crate::undo::untouched(&st.data_dir, &id)).await.unwrap_or_default()
+}
+
+/// See undo::changed_by_agent.
+async fn keep_own_files(st: &SharedState, message_id: &str, files: Vec<usize>) {
+    if files.is_empty() {
+        return;
+    }
+    let (st, id) = (st.clone(), message_id.to_string());
+    let _ = tokio::task::spawn_blocking(move || crate::undo::changed_by_agent(&st.data_dir, &id, &files)).await;
 }
 
 #[cfg(test)]
@@ -4784,6 +5189,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            facts: None,
         }
     }
 
@@ -4874,12 +5280,68 @@ mod tests {
     }
 
     #[test]
+    fn long_notes_keep_the_newest_and_how_to_resume() {
+        let mut lines: Vec<String> = (0..2000).map(|i| format!("note {i}")).collect();
+        lines[900] = "To resume, pass init_from=resume and the same out_dir".into();
+        lines[901] = format!("checkpoint {}", "x".repeat(9000));
+        let t = long_notes(&lines.join("\n"), 8 * 1024);
+        assert!(t.len() <= 8 * 1024, "{}", t.len());
+        assert!(t.starts_with("note 0\n") && t.ends_with("note 1999") && t.contains("init_from=resume") && !t.contains("note 902\n"));
+        // One endless line fits nowhere, and is not cut in the middle of a character.
+        assert!(long_notes(&"é".repeat(9000), 8 * 1024).len() < 100);
+    }
+
+    #[test]
+    fn a_continued_run_is_judged_as_its_launch() {
+        let p = proj("local", false);
+        // Every list that knows launch_run knows it too.
+        assert!(GATED.contains(&"continue_run") && LEAN_TOOLS.contains(&"continue_run") && !PLAN_TOOLS.contains(&"continue_run"));
+        assert!(plan_violation("continue_run", &json!({"run_id": "run_a"})).is_some());
+        assert!(needs_approval(Perm::Ask, "continue_run", &json!({"run_id": "run_a"}), &p, false));
+        let names: Vec<String> = schemas_for(&p, false).iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
+        assert!(names.contains(&"continue_run".to_string()));
+        let gpu = json!({"continue_from": "run_a", "backend": "kaggle", "command": "python train.py", "gpu": true});
+        assert!(needs_approval(Perm::Auto, "launch_run", &gpu, &p, false), "it spends the GPU quota like any launch");
+        assert_eq!(launch_input(&gpu, &p, None).continue_from.as_deref(), Some("run_a"));
+    }
+
+    #[test]
+    fn lists_of_runs_say_what_went_wrong() {
+        let mut r = run("run_a", Some("c1"), "succeeded");
+        r.facts = Some(crate::run_facts::RunFacts {
+            resets: vec![crate::run_facts::StepReset { from: 900.0, to: 0.0, t: 0, kind: "restart".into() }],
+            ..Default::default()
+        });
+        let line = known_runs_line(std::slice::from_ref(&r), "c1", "").unwrap();
+        assert!(line.contains("RESTARTED at step 0 after 900"), "{line}");
+        assert_eq!(to_tell(&r), " (RESTARTED at step 0 after 900; tell the user)");
+    }
+
+    #[test]
+    fn a_model_swap_is_said_once() {
+        let swap = |to: &str| crate::model_check::Swap { from: "a/big".into(), to: to.into(), because: "is not responding".into(), said: "x".into() };
+        let said = |at: i64, part: Part| db::Message { id: "m".into(), chat_id: "c".into(), role: "assistant".into(), parts: vec![part, Part::Text { text: "hi".into() }], created_at: at, hidden: false };
+        let now = 10 * SWAP_SAID_MS;
+        let title = swap("a/small").title();
+        assert_eq!(title, "Using small because big is not responding");
+        assert!(swap_said(&[said(now - 1000, swap("a/small").notice())], &title, now));
+        assert!(!swap_said(&[said(now - SWAP_SAID_MS - 1, swap("a/small").notice())], &title, now));
+        assert!(!swap_said(&[said(now - 2000, swap("a/small").notice()), said(now - 1000, swap("a/other").notice())], &title, now));
+        // The model never sees it.
+        let sent = serde_json::to_string(&history_messages(&[db::Message { role: "user".into(), ..said(1, Part::Text { text: "q".into() }) }, said(2, swap("a/small").notice())], 100_000)).unwrap();
+        assert!(sent.contains("hi") && !sent.contains("not responding"), "{sent}");
+    }
+
+    #[test]
     fn memory_block_labels_and_caps() {
-        assert_eq!(memory_block(None, Some(("  ".into(), false))), "");
-        let b = memory_block(Some(("Use uv.".into(), true)), Some(("tried lr 1e-3".into(), false)));
+        assert_eq!(memory_block(None, None, Some(("  ".into(), false))), "");
+        let b = memory_block(Some(("Use uv.".into(), true)), Some(("Use uv.".into(), true)), Some(("tried lr 1e-3".into(), false)));
         assert!(b.contains("## Project memory"));
         assert!(b.contains("### AGENTS.md\nUse uv.\n[AGENTS.md truncated at 32 KiB]"));
-        assert!(b.contains("tried lr 1e-3"));
+        assert!(b.contains("tried lr 1e-3") && !b.contains("CLAUDE.md"), "a copy is not sent twice");
+        let b = memory_block(None, Some(("Resume with continue.sh.".into(), false)), None);
+        assert!(b.contains("### CLAUDE.md\nResume with continue.sh.\n"));
+        assert_eq!(memory_block(None, Some(("@AGENTS.md\n".into(), false)), None), "");
         let dir = std::env::temp_dir().join(format!("lf_mem_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("NOTES.md");
@@ -5064,6 +5526,53 @@ mod tests {
                   "git ls-files /etc", "git show ~/x", "git show head:c:/x", "git diff head:a:b"] {
             assert!(plan_violation("run_shell", &json!({"command": c})).is_some(), "{c:?}");
         }
+    }
+
+    /// What Plan mode lets through, but not without asking: a link out of the project, a file of the project that
+    /// Windows or Python starts in place of the program, and programs that the repository names.
+    #[cfg(windows)]
+    #[test]
+    fn plan_mode_asks_when_the_project_decides_what_runs() {
+        let base = std::env::temp_dir().join(db::new_id("lfplan"));
+        let (root, out) = (base.join("proj"), base.join("outside"));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(root.join("src/a.py"), "x = 1\n").unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        std::fs::write(out.join("secret.txt"), "TOPSECRET-1234").unwrap();
+        let link = crate::proc::std_command("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(root.join("link")).arg(&out).output().unwrap();
+        assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
+        let fs = Fs { root: root.canonicalize().unwrap(), project_path: root.display().to_string() };
+        let looks = |c: &str| looks_only(c, None, &fs);
+        for c in ["dir /s", "type src\\a.py", "Get-ChildItem -Recurse", "Get-Content src\\a.py", "python --version"] {
+            assert!(plan_violation("run_shell", &json!({"command": c})).is_none() && looks(c), "{c}");
+        }
+        // git is let through as well, but the user is asked.
+        for c in ["git status", "git log --oneline"] {
+            assert!(plan_violation("run_shell", &json!({"command": c})).is_none() && !looks(c), "{c}");
+        }
+        for c in ["type link\\secret.txt", "Get-Content link\\secret.txt", "findstr /s TOP *.txt", "findstr /s TOP src", "python -v", "python -m pip list", "pip list", "conda list", "where git"] {
+            assert!(!looks(c), "{c}");
+        }
+        std::fs::write(root.join("git.bat"), "echo hi").unwrap();
+        assert!(!looks("git status"));
+        std::fs::remove_file(root.join("git.bat")).unwrap();
+
+        // Listing everything goes through the link at most by name: what is in the files stays unread.
+        for (c, shell) in [("dir /s", None), ("dir /s /b", None), ("Get-ChildItem -Recurse", None), ("Get-ChildItem -Recurse -Force", None), ("tree /f", None), ("dir /s /q link", Some("cmd"))] {
+            if shell.is_none() {
+                assert!(looks(c), "{c}");
+            }
+            let plan = crate::shell::plan(c, shell).unwrap();
+            let mut cmd = crate::shell::command(&plan, &base.join("script.ps1")).unwrap();
+            let o = cmd.as_std_mut().current_dir(&root).stdin(std::process::Stdio::null()).output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert!(text.contains("src") || shell.is_some(), "{c}: {text}");
+            assert!(!text.contains("TOPSECRET"), "{c}: {text}");
+        }
+        let _ = std::fs::remove_dir(root.join("link"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -5347,6 +5856,137 @@ mod launch_rule_tests {
     }
 
     #[test]
+    fn training_in_the_shell_is_sent_to_launch_run() {
+        let p = project("python main.py");
+        for c in ["python train.py", "torchrun a.py", "accelerate launch a.py"] {
+            assert!(untracked_run(c, &p).unwrap().contains("launch_run"), "{c}");
+        }
+        assert!(untracked_run("python train.py --help", &p).is_none());
+    }
+
+    #[test]
+    fn only_looking_needs_no_approval() {
+        let d = std::env::temp_dir().join(db::new_id("lflook"));
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://x/y\n").unwrap();
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        let fs = Fs { root: d.canonicalize().unwrap(), project_path: d.display().to_string() };
+        for c in ["dir", "type a.txt", "Get-Content a.txt -Tail 5", "python --version", "nvidia-smi", "findstr /n x a.txt"] {
+            assert!(looks_only(c, None, &fs), "{c}");
+        }
+        for c in [
+            "git status && del a.txt", "git status > x", "git diff --ext-diff", "git diff --output=x", "git -c core.pager=x log", "git log $(x)", "type ..\\x", "type C:\\x",
+            "type a.txt | more", "pip list", "python -m pip list", "python a.py", "findstr /s x a.txt", "nvidia-smi -pl 100", "echo x", "Get-Content $env:X", "git push", "git branch -D x",
+            "cat /Users/x/secret", "Get-Content -Path:C:\\secret", "git diff --no-index C:\\a D:\\b", "git show HEAD:../../x", "type \\\\server\\share\\x", "cat env:SECRET", "python -v",
+        ] {
+            assert!(!looks_only(c, None, &fs), "{c}");
+        }
+        // git asks, until the user allows it for good. Then only what `allowed_git` accepts needs no question.
+        assert!(!looks_only("git status", None, &fs) && !looks_only("GIT.exe log", None, &fs));
+        let allowed_git = |c: &str| crate::permissions::only_looks(c, None, &fs.root, &|w| fs.resolve(w).is_ok());
+        assert!(allowed_git("git status") && allowed_git("git diff --stat a.txt") && allowed_git("git log --oneline -5"));
+        for c in ["git diff --ext-diff", "git diff --output=x", "git -c core.pager=x log", "git push", "git branch -D x", "git diff --no-index C:\\a D:\\b", "git show HEAD:../../x"] {
+            assert!(!allowed_git(c), "{c}");
+        }
+        // The project's files cannot change what runs.
+        std::fs::write(d.join("git.bat"), "").unwrap();
+        assert!(!allowed_git("git status"));
+        std::fs::remove_file(d.join("git.bat")).unwrap();
+        std::fs::write(d.join(".git/config"), "[core]\n\tfsmonitor = evil.exe\n").unwrap();
+        assert!(!allowed_git("git status") && looks_only("dir", None, &fs));
+        // Nor a repository inside this one, with settings of its own.
+        std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let git = |dir: &Path, args: &[&str]| crate::proc::std_command("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap().status.success();
+        assert!(git(&d, &["init", "-q"]) && git(&d, &["add", "a.txt"]));
+        std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        assert!(allowed_git("git status"));
+        std::fs::create_dir_all(d.join("inner")).unwrap();
+        assert!(git(&d.join("inner"), &["init", "-q"]) && git(&d.join("inner"), &["commit", "-q", "--allow-empty", "-m", "x"]) && git(&d, &["add", "inner"]));
+        assert!(!allowed_git("git status") && !allowed_git("git diff"));
+        // Nor an index that git reads in another way than this does.
+        let index = |mode: u32, len: u16, more: &[u8]| {
+            let mut b = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+            b.extend([0; 24]);
+            b.extend(mode.to_be_bytes());
+            b.extend([0; 32]);
+            b.extend(len.to_be_bytes());
+            b.extend(b"a.txt\0\0\0\0\0");
+            b.extend(more);
+            b.extend([0; 20]);
+            only_files_in_index(&b) == Some(true)
+        };
+        assert!(index(0o100644, 5, b"") && index(0o100755, 5, b"TREE\0\0\0\x01x"));
+        assert!(!index(0o160000, 5, b"") && !index(0xE001, 5, b"") && !index(0x1_E000, 5, b"") && !index(0o100644, 4, b"") && !index(0o100644, 5, b"link\0\0\0\0") && !index(0o100644, 5, b"IEOT\0\0\0\0"));
+        let named = |name: &[u8]| {
+            let mut b = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+            b.extend([0; 24]);
+            b.extend(0o100644u32.to_be_bytes());
+            b.extend([0; 32]);
+            b.extend((name.len() as u16).to_be_bytes());
+            b.extend(name);
+            b.resize(12 + ((62 + name.len() + 8) & !7) + 20, 0);
+            only_files_in_index(&b) == Some(true)
+        };
+        assert!(named(b"src/a.py") && named(b".gitignore") && named(b"a..b/c"));
+        assert!(!named(b"../s.txt") && !named(b"C:/s.txt") && !named(b"/s.txt") && !named(b"a/../../s") && !named(b"a\\..\\s") && !named(b"a/.GIT/x"));
+        assert!(only_files_in_index(b"DIRC") != Some(true) && only_files_in_index(b"DIRC\0\0\0\x04\0\0\0\0") != Some(true));
+        // Nor a hook, here or in the repository around the project, nor objects from elsewhere.
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::create_dir_all(d.join(".git/hooks")).unwrap();
+        std::fs::remove_file(d.join(".git/index")).unwrap();
+        assert!(plain_git(&d.join("sub")));
+        for f in [".git/hooks/post-index-change", ".git/hooks/Post-Index-Change.exe", ".git/objects/info/alternates"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "").unwrap();
+            assert!(!plain_git(&d) && !plain_git(&d.join("sub")), "{f}");
+            std::fs::remove_file(d.join(f)).unwrap();
+        }
+        // Nor a program in an environment that came with the project.
+        assert!(allowed_git("git status"));
+        std::fs::create_dir_all(d.join(".venv/Scripts/Scripts")).unwrap();
+        std::fs::write(d.join(".venv/Scripts/Scripts/git.exe"), "").unwrap();
+        assert!(!allowed_git("git status"));
+        // Nor a Python that came with the project.
+        std::fs::create_dir_all(d.join(".venv/Scripts")).unwrap();
+        std::fs::write(d.join(".venv/Scripts/python.exe"), "").unwrap();
+        assert!(!looks_only("python --version", None, &fs) && !looks_only("py --version", None, &fs));
+        for c in ["[diff \"x\"]\n textconv = x", "[include]\npath = x", "[core] fsmonitor = x", "[remote \"o\"]\nuploadpack = x", "[core]\nbare = \\\nx"] {
+            assert!(!harmless_git_config(c), "{c}");
+        }
+        // A link that leads outside.
+        #[cfg(windows)]
+        {
+            let out = std::env::temp_dir().join(db::new_id("lfout"));
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("s.txt"), "secret").unwrap();
+            let made = crate::proc::std_command("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(d.join("link")).arg(&out).output().unwrap();
+            assert!(made.status.success());
+            assert!(!looks_only("type link\\s.txt", None, &fs));
+            let _ = std::fs::remove_dir(d.join("link"));
+            let _ = std::fs::remove_dir_all(&out);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_replaced_file_gives_both_texts() {
+        let d = std::env::temp_dir().join(db::new_id("lfrepl"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.py"), "old").unwrap();
+        let p = Project { path: d.display().to_string(), ..project("x") };
+        assert_eq!(replaced_text(&p, &json!({"path": "a.py", "content": "new"})), Some(("a.py".into(), "old".into(), "new".into())));
+        assert_eq!(replaced_text(&p, &json!({"path": "b.py", "content": "new"})), None);
+        assert_eq!(replaced_text(&p, &json!({"path": "..\\b.py", "content": "new"})), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_prompt_names_the_shells() {
+        let t = tool_guidance(&project("x"));
+        assert!(t.contains("PowerShell 5.1") && t.contains("Select-String") && !t.contains("{shells}"));
+    }
+
+    #[test]
     fn the_run_command_belongs_in_a_run() {
         let p = project("python train.py --epochs 10");
         for c in ["python train.py", "cd sub && python3.11 -u .\\train.py --lr 1", "C:\\venv\\python.exe train.py"] {
@@ -5355,7 +5995,7 @@ mod launch_rule_tests {
         for c in ["python train.py --help", "python -m py_compile train.py", "type train.py", "python eval.py", "git diff train.py"] {
             assert!(untracked_run(c, &p).is_none(), "{c}");
         }
-        assert!(untracked_run("python train.py", &project("")).is_none());
+        assert!(untracked_run("python main.py", &project("")).is_none());
     }
     #[test]
     fn render_ui_checks_the_spec() {

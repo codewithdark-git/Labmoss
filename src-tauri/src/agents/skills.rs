@@ -7,6 +7,7 @@
 //! runs a skill's scripts by itself.
 //!
 //! Locations: global `<data>/skills/<name>/`, project `<project>/.labmoss/skills/<name>/`.
+//! Skills that the project keeps for other agents (`.claude/skills`, `.agents/skills`) are read too.
 //! A project skill with the same name overrides the global one. Disabled names live in setting
 //! "skills.disabled". Bundled skills are copied to the global folder once ("skills.seeded").
 //!
@@ -386,8 +387,12 @@ pub fn list(st: &AppState, project: Option<&Project>) -> Vec<Skill> {
         out.insert(s.name.clone(), s);
     }
     if let Some(p) = project {
-        for s in read_dir_skills(&project_dir(p), "project", &disabled) {
-            out.insert(s.name.clone(), s);
+        // Labmoss's own folder last: it wins.
+        let others = [".agents", ".claude"].map(|d| Path::new(&p.path).join(d).join("skills"));
+        for dir in others.iter().chain([&project_dir(p)]) {
+            for s in read_dir_skills(dir, "project", &disabled) {
+                out.insert(s.name.clone(), s);
+            }
         }
     }
     out.into_values().collect()
@@ -411,6 +416,35 @@ pub fn prompt_block(st: &AppState, project: &Project) -> String {
         s.push_str(&line);
     }
     s
+}
+
+/// Characters of a project's own skill that are sent whole.
+const BODY_CAP: usize = 6000;
+
+/// The project's own skill about training or continuing runs, in full: a model that only sees its name launches
+/// first and reads later.
+pub fn for_runs(st: &AppState, project: &Project) -> String {
+    let skills = list(st, Some(project));
+    let Some(s) = about_runs(&skills) else { return String::new() };
+    let Ok(text) = std::fs::read_to_string(&s.path) else { return String::new() };
+    let (_, body) = front_matter(&text);
+    let body = body.trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    let short: String = body.chars().take(BODY_CAP).collect();
+    let more = if short.len() < body.len() { format!("\n[cut here; use_skill \"{}\" has the rest]", s.name) } else { String::new() };
+    format!("\n## This project's skill \"{}\"\nFollow it whenever you launch or continue a run here.\n{short}{more}\n", s.name)
+}
+
+fn about_runs(skills: &[Skill]) -> Option<&Skill> {
+    let score = |s: &Skill| {
+        let has = |t: &str, words: &[&str]| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| words.contains(&w));
+        const RESUME: &[&str] = &["resume", "resumes", "resuming", "continue", "continues", "continuing", "checkpoint", "checkpoints"];
+        const TRAIN: &[&str] = &["train", "trains", "training", "pretrain", "pretraining", "finetune", "finetuning"];
+        4 * has(&s.name, RESUME) as u8 + 3 * has(&s.name, TRAIN) as u8 + 2 * has(&s.description, RESUME) as u8 + has(&s.description, TRAIN) as u8
+    };
+    skills.iter().filter(|s| s.enabled && s.scope == "project" && score(s) > 0).max_by_key(|s| score(s))
 }
 
 /// use_skill tool: the SKILL.md body, or one file of the skill folder.
@@ -879,6 +913,37 @@ mod tests {
         for bad in ["SKILL.md.", "SKILL.md ", "a./b", "a /b", "con", "x/NUL.txt", "com1.md", "lpt9", "a\tb", "a?b", "../x", "a//b", "C:x", ""] {
             assert!(!safe_rel_path(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_projects_own_training_skill_is_read_before_the_first_launch() {
+        let st = crate::llm::tests::test_state();
+        let root = st.data_dir.join("proj");
+        let skill = |dir: &str, name: &str, about: &str, body: &str| {
+            let d = root.join(dir).join("skills").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("---\nname: {name}\ndescription: {about}\n---\n\n{body}\n")).unwrap();
+        };
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "id": "p1", "name": "P", "path": root.display().to_string(), "runCommand": "", "defaultBackend": "local", "createdAt": 1
+        }))
+        .unwrap();
+        assert_eq!(for_runs(&st, &project), "");
+        skill(".agents", "write-docs", "How the docs are written", "Docs.");
+        assert_eq!(for_runs(&st, &project), "", "nothing about runs");
+        skill(".agents", "plots", "Plots of a training run", "Plots.");
+        skill(".claude", "resume-training", "Continue a stopped ladder run", "Pass init_from=resume.");
+        let b = for_runs(&st, &project);
+        assert!(b.contains("resume-training") && b.contains("init_from=resume") && !b.contains("Plots."), "{b}");
+        assert!(prompt_block(&st, &project).contains("- write-docs: How the docs"));
+        assert!(tool_use(&st, &project, &serde_json::json!({"name": "resume-training"})).unwrap().contains("init_from=resume"));
+        // Labmoss's own folder wins over the others.
+        skill(".labmoss", "resume-training", "Resume", &"y".repeat(BODY_CAP + 10));
+        let b = for_runs(&st, &project);
+        assert!(b.contains("[cut here") && !b.contains("init_from"));
+        db::set_setting(&st, DISABLED, &vec!["resume-training", "plots"]).unwrap();
+        assert_eq!(for_runs(&st, &project), "", "turned off by the user");
+        let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 
     #[test]

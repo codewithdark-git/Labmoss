@@ -1,0 +1,87 @@
+1
+00:00:02,900 --> 00:00:04,340
+Meet Labmoss.
+
+2
+00:00:04,340 --> 00:00:05,419
+An AI research lab
+
+3
+00:00:05,419 --> 00:00:06,917
+on your desktop.
+
+4
+00:00:07,800 --> 00:00:08,758
+Tell the agent what
+
+5
+00:00:08,758 --> 00:00:10,120
+you want to learn.
+
+6
+00:00:10,120 --> 00:00:11,197
+It reads your code
+
+7
+00:00:11,197 --> 00:00:12,393
+first, then proposes
+
+8
+00:00:12,393 --> 00:00:14,188
+a plan you can check.
+
+9
+00:00:15,350 --> 00:00:17,172
+Approve it, and the experiment
+
+10
+00:00:17,172 --> 00:00:18,630
+runs for real, with live
+
+11
+00:00:18,630 --> 00:00:20,513
+logs and live metrics.
+
+12
+00:00:22,850 --> 00:00:24,256
+Turn on AutoResearch,
+
+13
+00:00:24,256 --> 00:00:25,830
+and it keeps going.
+
+14
+00:00:25,830 --> 00:00:27,890
+One idea at a time.
+
+15
+00:00:27,890 --> 00:00:29,101
+The numbers decide what
+
+16
+00:00:29,101 --> 00:00:30,312
+stays, and every result
+
+17
+00:00:30,312 --> 00:00:31,628
+shapes the next.
+
+18
+00:00:33,250 --> 00:00:34,133
+Your research.
+
+19
+00:00:34,133 --> 00:00:34,824
+Your lab.
+
+20
+00:00:34,824 --> 00:00:35,477
+Your AI.
+
+21
+00:00:36,300 --> 00:00:37,227
+Labmoss is free
+
+22
+00:00:37,227 --> 00:00:38,771
+and open source.

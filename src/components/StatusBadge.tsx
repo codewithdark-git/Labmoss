@@ -1,17 +1,18 @@
 // What a chat's agent is doing right now, as a 6px dot plus a word. Idle renders nothing.
 // Built on the shared Dot / Status (ui.tsx), so it reads the same as run and setup states.
 import type { ChatState, ChatStatus } from "../lib/api";
+import { JOB_WORD, askReason, jobState } from "../lib/jobs";
 import { Dot, Status, cn, type StatusTone } from "./ui";
 
 type Busy = Exclude<ChatState, "idle">;
 
 const META: Record<Busy, { label: string; tone: StatusTone }> = {
   thinking: { label: "Thinking", tone: "live" },
-  running_tools: { label: "Working", tone: "live" },
-  waiting_approval: { label: "Needs approval", tone: "warn" },
-  waiting_run: { label: "Waiting for run", tone: "neutral" },
-  paused: { label: "Paused", tone: "neutral" },
-  error: { label: "Error", tone: "bad" },
+  running_tools: { label: JOB_WORD.working, tone: "live" },
+  waiting_approval: { label: JOB_WORD.needs, tone: "warn" },
+  waiting_run: { label: JOB_WORD.waiting, tone: "neutral" },
+  paused: { label: JOB_WORD.paused, tone: "neutral" },
+  error: { label: JOB_WORD.failed, tone: "bad" },
 };
 
 /**
@@ -24,10 +25,14 @@ const META: Record<Busy, { label: string; tone: StatusTone }> = {
 export default function StatusBadge({
   status, variant = "pill", showMessage, className,
 }: { status?: ChatStatus | ChatState | null; variant?: "pill" | "icon"; showMessage?: boolean; className?: string }) {
-  const state: ChatState = !status ? "idle" : typeof status === "string" ? status : status.state;
+  const own: ChatState = !status ? "idle" : typeof status === "string" ? status : status.state;
+  // A chat that says paused because nobody answered still needs the person.
+  const asks = typeof status === "object" && jobState(status) === "needs";
+  const state: ChatState = asks ? "waiting_approval" : own;
   if (state === "idle" || !(state in META)) return null;
   const m = META[state as Busy];
-  const msg = typeof status === "object" && status?.message?.trim() ? status.message.trim() : "";
+  const said = typeof status === "object" ? status?.message?.trim() ?? "" : "";
+  const msg = asks ? askReason(said) : said;
   const tip = msg ? `${m.label}: ${msg}` : m.label;
 
   if (variant === "icon") {

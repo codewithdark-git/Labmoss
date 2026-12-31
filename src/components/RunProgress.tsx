@@ -1,14 +1,19 @@
 // How a run is going, shown the same way for Kaggle and this PC: in chat (RunCard), in the Tasks
 // panel and on the run page (RunProgressLine). The numbers come from the backend (progress.rs),
 // which also gives them to the agent.
-import { useEffect, useState } from "react";
-import { Square } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Loader2, OctagonX, Square } from "lucide-react";
+import { useChatcnMiddleTruncate } from "@/hooks/use-chatcn-middle-truncate";
 import { KAGGLE_ACCELERATORS, api, errText, events, type Run, type RunProgress } from "../lib/api";
 import { backendLabel } from "../lib/labels";
-import { RUN_STATUS_TEXT, acceleratorLabel, isTerminalRun, runLabel } from "../lib/status";
+import { askBeforeStop, healthWord, runTitle, stepRange, titleIsCommand } from "../lib/runFacts";
+import { isSetting } from "../lib/sweep";
+import { RUN_STATUS_TEXT, acceleratorLabel, isTerminalRun } from "../lib/status";
 import { useApp } from "../lib/store";
-import { Button, Dot, ErrorNote, Skeleton, cn, formatClock, useNow, type StatusTone } from "./ui";
+import { Button, Dot, ErrorNote, IconButton, Skeleton, cn, formatClock, useNow, type StatusTone } from "./ui";
+import { Modal } from "./dialog";
 import { fmtMetric, metricOrder } from "./MetricChart";
+import { HealthLine } from "./RunHealth";
 import { isStopping, shortDuration } from "../lib/kaggleTiming";
 import { TransferRow, useTransfers } from "./Transfers";
 import { useRunChat } from "../lib/runChat";
@@ -35,6 +40,85 @@ export function useRunProgress(run: Run | null | undefined): RunProgress | null 
   return p;
 }
 
+/** A run's name on one line. When it does not fit, the middle goes: names of related runs differ at their end. */
+export function RunTitle({ text, className }: { text: string; className?: string }) {
+  const t = useChatcnMiddleTruncate(text);
+  return (
+    <span ref={t.ref} title={t.title} className={cn("block min-w-0 overflow-hidden whitespace-nowrap", className)}>
+      <span ref={t.textRef} style={t.textStyle} aria-hidden dir="auto">{t.text}</span>
+      <span dir="auto" className="block h-0 overflow-hidden">{text}</span>
+    </span>
+  );
+}
+
+/**
+ * Stop a live run. A run older than a few minutes is asked about first. It then gets time to save, and only
+ * "End now" ends it at once.
+ */
+export function StopRun({ run: given, now, onChanged, onError, variant = "danger", word = "Stop run", icon }: {
+  run: Run; now: number; onChanged: (r: Run) => void; onError: (e: string | null) => void; variant?: "danger" | "ghost"; word?: string;
+  /** Only the sign, for a row in a list. */
+  icon?: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [asking, setAsking] = useState(false);
+  // The answer to the stop is known here before the list has it, so a second click cannot pass for a first one.
+  const [asked, setAsked] = useState<Run | null>(null);
+  const run = asked?.id === given.id && isStopping(asked) && !isTerminalRun(given.status) ? asked : given;
+  const stopping = isStopping(run);
+  const answeredAt = useRef(0);
+  const stop = async () => {
+    setAsking(false);
+    setBusy(true);
+    onError(null);
+    try { const r = await api.cancelRun(run.id); answeredAt.current = Date.now(); setAsked(r); onChanged(r); } catch (e) { onError(`Could not stop the run: ${errText(e)}`); } finally { setBusy(false); }
+  };
+  const click = () => {
+    // The rest of a double click must not end the run that was just asked to save.
+    if (busy || Date.now() - answeredAt.current < 800) return;
+    // The sign alone does not say that a second click ends it at once, so there it is asked about.
+    if (stopping ? icon : askBeforeStop(run, now)) setAsking(true); else void stop();
+  };
+  const grace = typeof run.handle?.stopGrace === "number" ? run.handle.stopGrace : null;
+  return (
+    <>
+      {stopping && !icon && (
+        <span role="status" className="tabular text-xs text-fg-muted">
+          Saving before stopping… {shortDuration(now - Number(run.handle.stoppingAt))}{grace ? ` of up to ${shortDuration(grace * 1000)}` : ""}
+        </span>
+      )}
+      {icon ? (
+        <IconButton
+          size="sm" label={stopping ? `End ${runTitle(run)} now` : `Stop ${runTitle(run)}`} tip={stopping ? "Saving before it stops. End it now" : "Stop run"} tipAlign="end" aria-busy={busy || undefined}
+          className={stopping ? "text-warn" : undefined} onClick={click}
+        >{busy ? <Loader2 className="animate-spin" /> : stopping ? <OctagonX /> : <Square className="size-3! fill-current" />}</IconButton>
+      ) : <Button
+        size="sm" variant={variant} loading={busy} title={stopping ? "Ends it at once. What it has not saved is lost." : undefined}
+        onClick={click}
+      >
+        {!busy && <Square className="size-3 fill-current" />} {stopping ? "End now" : word}
+      </Button>}
+      {asking && (
+        <Modal
+          title={stopping ? "End this run now?" : "Stop this run?"}
+          onClose={() => setAsking(false)}
+          footer={<>
+            <Button variant="ghost" data-autofocus onClick={() => setAsking(false)}>{stopping ? "Let it save" : "Keep running"}</Button>
+            <Button variant="danger" onClick={() => void stop()}>{stopping ? "End now" : "Stop run"}</Button>
+          </>}
+        >
+          <p className="text-ui font-medium text-fg [overflow-wrap:anywhere]">{runTitle(run)}</p>
+          <p className="mt-1 text-ui leading-relaxed text-fg-muted">
+            {stopping ? "It is saving before it stops. Ended now, it loses what it has not saved." : run.startedAt
+              ? <>It has run for {shortDuration(now - run.startedAt)}{stepRange(run) ? <>, {stepRange(run)}</> : null}. It is asked to save first, then it ends.</>
+              : <>It has waited for {shortDuration(now - run.createdAt)} and has not started yet. It loses its place in the queue.</>}
+          </p>
+        </Modal>
+      )}
+    </>
+  );
+}
+
 /**
  * "step 450 of 1,000 · about 2m 39s left" over a thin bar. Nothing when the run reports no steps.
  * `bar={false}` keeps only the words, for a place that already draws the progress (the run page's card).
@@ -48,12 +132,12 @@ export function RunProgressLine({ p, className, bar = true }: { p: RunProgress |
   return (
     <div className={cn("space-y-1", className)}>
       {bar && pct != null && (
-        <div className="flex h-1.5 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label="Run progress">
+        <div className="flex h-1 overflow-hidden rounded-full bg-surface-3" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label="Run progress">
           {before > 0 && <div className="h-full bg-accent/40" style={{ width: `${before}%` }} />}
           <div className="h-full bg-accent transition-[width] duration-500 ease-linear" style={{ width: `${pct - before}%` }} />
         </div>
       )}
-      <div className="tabular flex justify-between gap-3 text-[11px] leading-4 text-fg-subtle">
+      <div className="tabular flex justify-between gap-3 text-micro leading-4 text-fg-subtle">
         <span>{p.unit} {p.step.toLocaleString()}{p.total ? ` of ${p.total.toLocaleString()}` : ""}{pct != null ? ` · ${Math.floor(pct)}%` : ""}{p.from ? ` · resumed at ${p.from.toLocaleString()}` : ""}</span>
         {p.leftMs != null && <span>about {shortDuration(p.leftMs)} left</span>}
       </div>
@@ -96,7 +180,6 @@ const TONE: Partial<Record<Run["status"], StatusTone>> = { succeeded: "good", di
 export function RunCard({ runId }: { runId: string }) {
   const [run, setRun] = useState<Run | null>(null);
   const [gone, setGone] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -121,28 +204,26 @@ export function RunCard({ runId }: { runId: string }) {
   if (!run) return <div className="rounded-lg bg-surface px-4 py-3 shadow-sheet" aria-hidden><Skeleton className="h-3 w-48" /><Skeleton className="mt-2 h-2.5 w-32" /></div>;
 
   const accel = typeof run.handle?.accelerator === "string" ? acceleratorLabel(run.handle.accelerator) : null;
-  const metrics = Object.entries(run.metrics ?? {}).filter(([k, v]) => k !== "step" && typeof v === "number").sort(([a], [b]) => metricOrder(a, b)).slice(0, 3);
+  const metrics = Object.entries(run.metrics ?? {}).filter(([k, v]) => k !== "step" && !isSetting(k) && typeof v === "number").sort(([a], [b]) => metricOrder(a, b)).slice(0, 3);
   const took = run.startedAt ? (run.endedAt ?? now) - run.startedAt : live ? now - run.createdAt : null;
   const word = live ? (p ? STAGE[p.stage] : RUN_STATUS_TEXT[run.status]) : RUN_STATUS_TEXT[run.status];
-  const stop = async () => {
-    setBusy(true);
-    setError(null);
-    try { setRun(await api.cancelRun(run.id)); } catch (e) { setError(`Could not stop the run: ${errText(e)}`); } finally { setBusy(false); }
-  };
+  const title = runTitle(run);
 
   return (
-    <section aria-label={`Run ${runLabel(run) || run.command}`} className="rounded-lg bg-surface px-4 py-3 shadow-sheet">
+    <section data-perch="run" aria-label={`Run ${title}`} className="rounded-lg bg-surface px-4 py-3 shadow-sheet">
       <div className="flex min-w-0 items-center gap-2.5">
         <Dot tone={live ? (TONE[run.status] ?? "live") : TONE[run.status] ?? "neutral"} />
-        <span className={cn("min-w-0 flex-1 truncate text-fg", runLabel(run) ? "text-[13px]" : "font-mono text-xs")} title={run.command}>{runLabel(run) || run.command}</span>
-        {live && <Button size="sm" variant="ghost" loading={busy} onClick={() => void stop()}>{!busy && <Square className="size-3 fill-current" />} {isStopping(run) ? "End now" : "Stop"}</Button>}
+        <RunTitle text={title} className={cn("flex-1 text-fg", titleIsCommand(run) ? "font-mono text-xs" : "text-ui")} />
+        {live && <StopRun run={run} now={now} variant="ghost" word="Stop" onChanged={setRun} onError={setError} />}
         <Button size="sm" variant="ghost" onClick={() => { useRunChat.getState().setRun(run.id); useApp.getState().openPanel("ask"); }}>Ask</Button>
         <Button size="sm" variant="ghost" onClick={() => useApp.getState().openRun(run.id)}>Open run</Button>
       </div>
       <div className="tabular pl-4 text-xs text-fg-subtle">
-        {[word, backendLabel(run.backend), run.gpu && run.backend === "kaggle" ? accel ?? "GPU" : null, took != null && took >= 1000 ? formatClock(took) : null].filter(Boolean).join(" · ")}
+        {[word, backendLabel(run.backend), run.gpu && run.backend === "kaggle" ? accel ?? "GPU" : null, took != null && took >= 1000 ? formatClock(took) : null, live ? null : stepRange(run)].filter(Boolean).join(" · ")}
         {metrics.map(([k, v]) => <span key={k}> · {k} <span className="text-fg-muted">{fmtMetric(v)}</span></span>)}
       </div>
+      {/* Worth a line in the chat only when something is off; the run page always has it. */}
+      {healthWord(run.facts) && <HealthLine facts={run.facts} className="mt-1 pl-4 text-xs" />}
       {failed && why && <p className="mt-1 pl-4 text-xs text-fg-muted">{why}.</p>}
       {live && p?.reason && <p className="mt-1 pl-4 text-xs text-fg-muted">{p.reason}</p>}
       <QueueHelp run={run} className="mt-2 pl-4" />

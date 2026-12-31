@@ -131,7 +131,7 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
         <span className="min-w-0 flex-1 truncate text-xs text-fg-muted" title={spec.hint ?? spec.title}>{spec.title}</span>
         {multi && <Legend items={lines.map((l, i) => ({ label: l.label, color: seriesColor(i) }))} />}
         {!multi && latest.length > 0 && (
-          <span className="tabular shrink-0 text-[13px] font-medium text-fg" title="Latest value">{spec.fmt(latest[0])}</span>
+          <span className="tabular shrink-0 text-ui font-medium text-fg" title="Latest value">{spec.fmt(latest[0])}</span>
         )}
       </figcaption>
       <div ref={ref} className="relative">
@@ -145,7 +145,7 @@ function MiniChart({ spec, t0 }: { spec: ChartSpec; t0: number }) {
             tabIndex={0}
             role="img"
             aria-label={`${spec.title}. Use the arrow keys to read values.`}
-            className="block cursor-crosshair select-none overflow-visible rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            className="block cursor-crosshair select-none overflow-visible rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {geom.yt.map((t) => (
               <g key={`y${t}`}>

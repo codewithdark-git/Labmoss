@@ -3166,7 +3166,7 @@ mod tests {
     fn one_run_at_a_time_in_the_queue() {
         let run = |id: &str, gpu: bool, status: &str, at: i64, handle: serde_json::Value| Run {
             id: id.into(), project_id: "p".into(), chat_id: None, backend: "kaggle".into(), command: "c".into(), status: status.into(),
-            exit_code: None, external_url: None, handle, metrics: Default::default(), note: None, gpu, created_at: at, started_at: None, ended_at: None,
+            exit_code: None, external_url: None, handle, metrics: Default::default(), note: None, gpu, created_at: at, started_at: None, ended_at: None, facts: None,
         };
         let none = || serde_json::json!({});
         let me = run("me", true, "submitting", 100, none());

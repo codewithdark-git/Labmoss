@@ -4,33 +4,34 @@
 // picker, effort + AutoResearch, the permission picker, project context, dictation, the context
 // meter and Send / Stop.
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { BookOpen, Bot, Cloud, FileText, ImageIcon, Loader2, Paperclip, Play, Plus, X } from "lucide-react";
+import { BookOpen, Bot, Cloud, FileText, ImageIcon, ListPlus, Loader2, Paperclip, Plus, X } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { Editor } from "@tiptap/react";
 import {
-  api, errText, isBuiltinAgent, type Chat, type ChatState, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider, type ResearchOverview,
+  api, errText, isBuiltinAgent, type Chat, type ChatState, type ChatStatus, type Effort, type PermissionMode, type Project, type Provider,
 } from "../lib/api";
-import EffortPicker from "./EffortPicker";
-import { Button, Dot, IconButton, Kbd, Status, Tooltip, cn } from "./ui";
+import EffortPicker, { AutoResearchSwitch } from "./EffortPicker";
+import { IconButton, Kbd, Status, Tooltip, cn } from "./ui";
 import ApprovalBar, { escapeTaken, type ToolPart } from "./ApprovalBar";
 import { QueueButton, SendButton, StopButton } from "./chat/SendButtons";
 import ModelPicker from "./ModelPicker";
-import { fmtMetric } from "./MetricChart";
+import { AutoResearchBanner } from "./chat/AutoResearchBanner";
+import { waitsForAnswer } from "../lib/chatFacts";
 import AgentPicker from "./AgentPicker";
+import Dictation, { type DictationTarget } from "./Dictation";
 import PermissionPicker, { normalizePermission } from "./PermissionPicker";
 import { useContextUse } from "./ContextPanel";
 import { useApp } from "../lib/store";
 import { withMentions, type Mention } from "../lib/mentions";
 import { LOCAL_AGENTS_ENABLED } from "../lib/features";
+import { JOB_WORD, askReason } from "../lib/jobs";
 import { agentLabel, backendLabel } from "../lib/labels";
 import { useComposerBridge } from "../lib/composerBridge";
 import { rememberPrompt } from "../lib/promptHistory";
 import { PromptInputAttachments, type FileSource } from "@/components/ui/chatcn/prompt-input";
 import { RichPromptInput, RichPromptInputEditor, type RichPromptInputHandle } from "@/components/ui/chatcn/rich-prompt-input";
-import { DictationButton } from "@/components/ui/chatcn/dictation-button";
 import { ContextMeter, type ContextSegment } from "@/components/ui/chatcn/context-meter";
-import { useChatcnDictation } from "@/hooks/use-chatcn-dictation";
 import type { MentionItem, RichPromptJSON, RichPromptValue, SlashCommand } from "@/lib/chatcn-rich-input";
 
 /** Attachments are listed at the end of the message so the agent (and the transcript) see them. */
@@ -200,7 +201,7 @@ function useSlashCommands(projectId: string, agents: boolean) {
 }
 
 const STATE_LABEL: Partial<Record<ChatState, string>> = {
-  waiting_approval: "Needs approval", waiting_run: "Waiting for run",
+  waiting_approval: JOB_WORD.needs, waiting_run: JOB_WORD.waiting,
 };
 
 /**
@@ -209,7 +210,8 @@ const STATE_LABEL: Partial<Record<ChatState, string>> = {
  */
 function StatusLine({ status }: { status?: ChatStatus }) {
   const state = status?.state;
-  const msg = status?.message?.trim() ?? "";
+  const said = status?.message?.trim() ?? "";
+  const msg = state === "waiting_approval" ? askReason(said) : said;
   // The transcript has the error and what to do about it.
   if (state === "error") return null;
   const label = state ? STATE_LABEL[state] : undefined;
@@ -231,8 +233,8 @@ export default function Composer({
   defaultProviderId?: string | null; providersLoading?: boolean;
   running: boolean; status?: ChatStatus; pending: ToolPart[];
   draft: string; setDraft: (s: string) => void;
-  /** While the agent works, this leaves the message for its next step. */
-  onSend: (text: string) => Promise<boolean>;
+  /** While the agent works, this leaves the message for its next step, or with `after` for the end of its turn. */
+  onSend: (text: string, after?: boolean) => Promise<boolean>;
   /** Stops the turn. Resolves to false when the stop could not be sent, so Stop can be pressed again. */
   onStop: () => void | Promise<boolean>;
   /** Messages the working agent has not read yet. */
@@ -387,20 +389,6 @@ export default function Composer({
     }
   };
   const remoteEnv = project && project.defaultBackend !== "local" ? project.defaultBackend : null;
-  // Live research state for the AutoResearch banner. The agent sets the goal and records
-  // experiments during a turn, so re-read it whenever a turn ends or the run state changes.
-  const [overview, setOverview] = useState<ResearchOverview | null>(null);
-  useEffect(() => {
-    if (!autoresearch) return;
-    let alive = true;
-    api.researchOverview(chat.projectId).then((o) => alive && setOverview(o)).catch(() => {});
-    return () => { alive = false; };
-  }, [autoresearch, chat.projectId, running, status?.state]);
-  const goal = overview?.goal ?? project?.settings.goal ?? null;
-  const mine = overview?.experiments.filter((e) => e.chatId === chat.id) ?? [];
-  const best = overview?.experiments.find((e) => e.id === overview.bestId);
-  const runsLine = `${mine.length} of ${goal?.maxRuns ?? 20} runs used in this chat`;
-
   useEffect(() => { withEditor((h) => h.focus("end"), chat.id); }, [chat.id, withEditor]);
   useEffect(() => { if (!running) setStopping(false); }, [running]);
   // A stop that was sent but the turn is still going after a while: give the button back, so it can be pressed again.
@@ -412,9 +400,9 @@ export default function Composer({
 
   /**
    * Sends what is in the box. `fallback` is the text when nothing was typed (AutoResearch's Start).
-   * `remember` false keeps the text out of the prompt history (text put in by the bridge, not typed).
+   * `after`: wait for the end of the turn that runs. `remember` false keeps the text out of the prompt history (text put in by the bridge, not typed).
    */
-  const send = async (fallback?: string, remember = true) => {
+  const send = async (fallback?: string, remember = true, after = false) => {
     // The chat and editor this send belongs to: the user may switch chats while it is under way.
     const cid = chat.id;
     const h = editorRef.current;
@@ -427,7 +415,7 @@ export default function Composer({
     sendsInFlight.add(cid);
     const message = compose(t, used);
     let ok = false;
-    try { ok = await onSend(message); } finally { sendsInFlight.delete(cid); }
+    try { ok = await onSend(message, after); } finally { sendsInFlight.delete(cid); }
     if (ok) {
       if (remember) rememberPrompt(text, { chatId: cid, projectId: chat.projectId });
       keptDocs.delete(cid);
@@ -487,6 +475,14 @@ export default function Composer({
     void send();
   };
 
+  // Ctrl+Enter while the agent works: for after its turn. Seen before the editor, which takes every Enter.
+  const onKeyFirst = (e: KeyboardEvent<HTMLFormElement>) => {
+    if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.nativeEvent.isComposing || !running) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void send(undefined, true, true);
+  };
+
   // Esc stops the turn from anywhere in the box, unless a menu (@, /) used it to close. An open
   // tooltip (the one on Stop says Esc) does not count, though it also marks the key as handled.
   const onKey = (e: KeyboardEvent<HTMLFormElement>) => {
@@ -503,7 +499,7 @@ export default function Composer({
   const request = useComposerBridge((s) => s.request);
   useEffect(() => {
     if (!request || request.chatId !== chat.id) return;
-    const { id, text, send: now } = request;
+    const { id, text, send: now, at } = request;
     const cid = chat.id;
     withEditor((h, ed) => {
       useComposerBridge.getState().take(id);
@@ -512,7 +508,8 @@ export default function Composer({
       if (ed.isEmpty) h.setContent(doc);
       else ed.chain().insertContentAt(ed.state.doc.content.size, doc.content ?? []).run();
       h.focus("end");
-      if (now && empty) pendingSend.current = cid;
+      // Only a click of this moment: one that waited (its chat was not open) stays in the box.
+      if (now && empty && Date.now() - at < 10_000) pendingSend.current = cid;
     }, cid);
   }, [request, chat.id, withEditor]);
   // Sent after the draft above has landed, through the same guards as Enter; never kept as history.
@@ -523,18 +520,21 @@ export default function Composer({
     if (p === chat.id) void send(undefined, false);
   });
 
-  // Dictation (Web Speech). WebView2 may lack it: then the button is not shown at all.
-  const dictation = useChatcnDictation({
-    onTranscript: (heard) => withEditor((h, ed) => {
-      const { from } = ed.state.selection;
-      const before = ed.state.doc.textBetween(Math.max(0, from - 1), from, "\n", " ");
-      h.insertText((before && !/\s/.test(before) ? " " : "") + heard.trim());
-    }),
-  });
-  // Words heard for one chat must not land in the next one.
-  const cancelDictation = useRef(dictation.cancel);
-  cancelDictation.current = dictation.cancel;
-  useEffect(() => () => cancelDictation.current(), [chat.id]);
+  // Where dictated words go. As a text node: a string would be read as HTML.
+  const dictationTarget = useMemo<DictationTarget>(() => {
+    const editor = () => { const ed = editorRef.current?.editor; return ed && !ed.isDestroyed ? ed : null; };
+    return {
+      around: () => {
+        const ed = editor();
+        if (!ed) return { before: "", after: "" };
+        const { doc, selection: { from, to } } = ed.state;
+        // A chip counts as a word.
+        return { before: doc.textBetween(Math.max(0, from - 1), from, "\n", "\ufffc"), after: doc.textBetween(to, Math.min(doc.content.size, to + 1), "\n", "\ufffc") };
+      },
+      insert: (text) => { editor()?.chain().focus().insertContent({ type: "text", text }).run(); },
+      focus: () => { editor()?.commands.focus(); },
+    };
+  }, []);
 
   // How full the model's window is, from the agent's last step (built-in agent only).
   const use = useContextUse(chat.id);
@@ -570,6 +570,8 @@ export default function Composer({
     }
   };
 
+  const setAutoresearch = (on: boolean) => save({ autoresearch: on, ...(chat.permissionMode === "autoresearch" ? { permissionMode: "auto" } : {}) });
+
   // Only built-in chats change mode here (local agent chats show theirs read-only). The backend
   // re-reads the mode at the next tool call, so a request already waiting is approved here when
   // the user turns on YOLO ("everything runs without asking" includes the one on screen).
@@ -583,71 +585,49 @@ export default function Composer({
   const busyState = !!status && status.state !== "idle";
   const canSend = (!!draft.trim() || attachments.length > 0) && !attaching;
   const placeholder = approvalPending ? "Allow or deny the request above"
-    : running ? (builtin ? "Write to the agent while it works" : "Write the next message; it is sent when the agent finishes")
+    : running ? (builtin ? "Write to the agent while it works. Ctrl+Enter keeps it for after" : "Write the next message; it is sent when the agent finishes")
       : planMode ? "Describe the goal. The agent explores and proposes a plan without changing anything."
         : centered ? `Ask about ${project?.name ?? "this project"}. Type @ for files, / for skills and agents`
           : "Reply to the agent";
 
   return (
-    <div data-composer className={cn("@container px-8", centered ? "pb-6" : "pb-5")}>
+    <div data-composer className={cn("@container px-6", centered ? "pb-5" : "pb-3")}>
       <div className="mx-auto max-w-[760px]">
         {!centered && (
           <div className="flex h-7 items-center gap-2 px-1 text-xs" aria-live="polite">
-            {busyState && !approvalPending && <StatusLine status={status} />}
-            {status?.state === "waiting_run" && !running && (
-              <span className="truncate text-fg-subtle">The result is reported here when the run finishes. You can leave this chat.</span>
-            )}
+            {busyState && status?.state !== "waiting_run" && !approvalPending && <StatusLine status={status} />}
           </div>
         )}
 
-        <ApprovalBar chatId={chat.id} pending={pending} project={project} />
+        <ApprovalBar chatId={chat.id} pending={pending} project={project} paused={waitsForAnswer(status)} />
 
         {/* Stays mounted for the whole AutoResearch session (only its text changes), so the
             composer does not jump when a turn starts or ends. */}
         {autoresearch && (
-          <div className="mb-2 flex animate-lf-rise items-center gap-3 rounded-xl bg-surface px-4 py-3 shadow-sheet">
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2 text-[13px]">
-                <Dot tone={overview?.targetReached ? "good" : "live"} />
-                <span className="shrink-0 font-medium text-fg">
-                  {overview?.targetReached ? "AutoResearch reached the target" : "AutoResearch is on"}
-                </span>
-                {goal?.metric && best?.metric != null && (
-                  <span className="tabular truncate text-xs text-fg-muted">
-                    Best {goal.metric} <span className="font-mono text-fg">{fmtMetric(best.metric)}</span>
-                    {goal.target != null && <> of <span className="font-mono">{fmtMetric(goal.target)}</span></>}
-                  </span>
-                )}
-              </div>
-              <div className="mt-0.5 pl-3.5 text-xs leading-snug text-fg-muted">
-                {running
-                  ? `The agent is working on the next step. ${runsLine}.`
-                  : status?.state === "waiting_run"
-                  ? `An experiment is running; the loop continues when it finishes. ${runsLine}.`
-                  : overview?.targetReached
-                    ? `${runsLine}. Raise the target on the Research page, or write a new direction to keep going.`
-                    : goal?.metric
-                      ? `The agent optimizes ${goal.metric} on its own (${runsLine}). Start it, or write a direction first.`
-                      : "No research goal yet. The agent infers the metric from your code, or set one on the Research page."}
-              </div>
-            </div>
-            {!running && !approvalPending && status?.state !== "waiting_run" && (
-              <Button size="sm" variant="secondary" loading={sending} disabled={attaching} onClick={startAr}>
-                {!sending && <Play className="size-3.5" />} {draft.trim() || attachments.length ? "Start with my note" : "Start"}
-              </Button>
-            )}
-          </div>
+          <AutoResearchBanner
+            chat={chat}
+            project={project}
+            running={running}
+            status={status}
+            approvalPending={approvalPending}
+            hasNote={!!draft.trim() || attachments.length > 0}
+            sending={sending}
+            disabled={attaching}
+            onStart={startAr}
+            onTurnOff={() => setAutoresearch(false)}
+          />
         )}
 
         <div
+          data-perch="box"
           onFocus={slash.refresh}
           className={cn(
-            "relative rounded-[20px] bg-raised shadow-composer transition-[box-shadow,outline-color] duration-150 focus-within:ring-1 focus-within:ring-border-strong",
+            "relative rounded-xl bg-raised shadow-composer transition-[box-shadow,outline-color] duration-150 focus-within:ring-1 focus-within:ring-border-strong",
             dragging ? "outline-2 outline-offset-[3px] outline-dashed outline-fg-subtle" : "outline-0 outline-transparent",
           )}
         >
           {dragging && (
-            <div className="pointer-events-none absolute inset-0 z-10 flex animate-lf-fade items-center justify-center gap-2 rounded-[20px] bg-raised/95 text-[13px] text-fg-muted">
+            <div className="pointer-events-none absolute inset-0 z-10 flex animate-lf-fade items-center justify-center gap-2 rounded-xl bg-raised/95 text-ui text-fg-muted">
               <Paperclip className="size-4 text-fg-subtle" /> Drop files to attach to <span className="font-mono text-xs">inputs/</span>
             </div>
           )}
@@ -667,6 +647,7 @@ export default function Composer({
             pasteTextAsFileAt={PASTE_AS_FILE_AT}
             hasContent={attachments.length > 0}
             onKeyDown={onKey}
+            onKeyDownCapture={onKeyFirst}
             className="rounded-none! bg-transparent! shadow-none! focus-within:shadow-none!"
           >
             <PromptInputAttachments className="flex flex-wrap gap-1.5 px-3 pt-3">
@@ -686,10 +667,10 @@ export default function Composer({
               placeholder={placeholder}
               aria-label="Message"
               mentionEmptyHint="Type part of a file name or path in this project."
-              className={centered ? "[&_[data-slot=rich-prompt-input-editor]]:min-h-[76px]" : "[&_[data-slot=rich-prompt-input-editor]]:min-h-[52px]"}
+              className={centered ? "[&_[data-slot=rich-prompt-input-editor]]:min-h-[56px]" : "[&_[data-slot=rich-prompt-input-editor]]:min-h-[42px]"}
             />
           </RichPromptInput>
-          <div className="flex items-center gap-0.5 px-2.5 pb-2.5">
+          <div className="relative flex items-center gap-0.5 px-2 pb-2">
             <IconButton
               label="Attach files"
               tip={<>Attach files to <span className="font-mono">inputs/</span>. You can also drop or paste them.</>}
@@ -729,11 +710,10 @@ export default function Composer({
                 chatId={chat.id}
                 value={chat.effort}
                 onChange={(effort) => save({ effort })}
-                autoresearch={autoresearch}
-                onAutoresearch={(on) => save({ autoresearch: on, ...(chat.permissionMode === "autoresearch" ? { permissionMode: "auto" } : {}) })}
-                planMode={planMode}
-                hideAutoresearch={!builtin}
               />
+            )}
+            {builtin && (
+              <AutoResearchSwitch chatId={chat.id} on={autoresearch} onChange={(on) => void setAutoresearch(on)} planMode={planMode} disabled={saving} />
             )}
             <PermissionPicker
               chatId={chat.id}
@@ -761,16 +741,11 @@ export default function Composer({
                 className="mr-0.5"
               />
             )}
-            {dictation.supported && (
-              <DictationButton
-                size="sm"
-                status={dictation.status}
-                level={dictation.level}
-                error={dictation.error}
-                onStart={dictation.start}
-                onStop={dictation.stop}
-                className="mr-1"
-              />
+            <Dictation key={chat.id} target={dictationTarget} projectName={project?.name} onSend={() => void send()} className="mr-1" />
+            {running && canSend && builtin && (
+              <Tooltip content="Send after this turn" shortcut={["Ctrl", "Enter"]} align="end">
+                <IconButton label="Send after this turn" tip={false} onClick={() => void send(undefined, true, true)} disabled={sending} className="mr-1"><ListPlus className="size-4" /></IconButton>
+              </Tooltip>
             )}
             {running && canSend && (
               <Tooltip content={builtin ? "The agent reads it before its next step" : "Sent when the agent finishes"} align="end">

@@ -8,7 +8,9 @@ import { PALETTES } from "../../lib/palettes";
 import { applyLook, asMode, asPalette, type Mode } from "../../lib/theme";
 import { Button, FOCUS_RING, SettingGroup, ErrorNote, Input, Segmented, SettingRow, Toggle, cn } from "../ui";
 import DataSettings, { WebSearchSettings } from "./DataSettings";
+import DictationSettings from "./DictationSettings";
 import SystemCheck from "./SystemCheck";
+import { useCompanion } from "../mission/Companion";
 import { GOOGLE_ENABLED } from "../../lib/features";
 import { RowsSkeleton, TextButton, systemReportCache } from "./common";
 import { clearPromptHistory, recallPrompts } from "../../lib/promptHistory";
@@ -22,19 +24,19 @@ function PaletteCard({ p, dark, on, pick }: { p: (typeof PALETTES)[number]; dark
       role="radio"
       aria-checked={on}
       onClick={pick}
-      className={cn("rounded-xl p-1.5 text-left transition-[box-shadow,transform] duration-[160ms] ease-out active:scale-[0.97]", FOCUS_RING, on ? "shadow-[0_0_0_2px_var(--lf-accent)]" : "shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)]")}
+      className={cn("rounded-lg p-1 text-left transition-[box-shadow,transform] duration-[160ms] ease-out active:scale-[0.97]", FOCUS_RING, on ? "shadow-[0_0_0_2px_var(--lf-accent)]" : "shadow-[0_0_0_1px_var(--lf-border)] hover:shadow-[0_0_0_1px_var(--lf-border-strong)]")}
     >
-      <span aria-hidden className="flex h-14 overflow-hidden rounded-lg" style={{ background: bg }}>
-        <span className="flex w-1/3 flex-col gap-1.5 p-2" style={{ background: chrome }}>
-          <span className="h-1.5 w-full rounded-full" style={{ background: primary }} />
-          <span className="h-1.5 w-2/3 rounded-full" style={{ background: second }} />
+      <span aria-hidden className="flex h-10 overflow-hidden rounded-md" style={{ background: bg }}>
+        <span className="flex w-1/3 flex-col gap-1 p-1.5" style={{ background: chrome }}>
+          <span className="h-1 w-full rounded-full" style={{ background: primary }} />
+          <span className="h-1 w-2/3 rounded-full" style={{ background: second }} />
         </span>
-        <span className="flex flex-1 items-end justify-end gap-1.5 p-2">
-          <span className="size-3 rounded-full" style={{ background: second }} />
-          <span className="h-3 w-7 rounded" style={{ background: primary }} />
+        <span className="flex flex-1 items-end justify-end gap-1 p-1.5">
+          <span className="size-2 rounded-full" style={{ background: second }} />
+          <span className="h-2 w-4 rounded-sm" style={{ background: primary }} />
         </span>
       </span>
-      <span className="flex items-center justify-between px-1 pb-0.5 pt-1.5 text-xs font-medium text-fg">{p.label}{on && <Check className="size-3.5 text-accent" aria-hidden />}</span>
+      <span className="flex items-center justify-between px-1 pb-px pt-1 text-xs text-fg">{p.label}{on && <Check className="size-3.5 text-accent" aria-hidden />}</span>
     </button>
   );
 }
@@ -112,6 +114,21 @@ function NotificationsRow({ initial }: { initial: boolean }) {
       <Button size="sm" variant="secondary" onClick={() => void test()} loading={testing} disabled={!on}>Send a test</Button>
       <Toggle checked={on} onChange={(v) => void change(v)} label="Desktop notifications" />
     </SettingRow>
+  );
+}
+
+/** Mo lives in the app and shows how the work goes. */
+function CompanionRows() {
+  const { on, calm, setOn, setCalm } = useCompanion();
+  return (
+    <>
+      <SettingRow label="Show Mo" description="Mo lives in the app and shows how your runs go: its stalks rise and fall with the numbers. Click it to ask, pick it up to move it. It notices how you put it down.">
+        <Toggle checked={on} onChange={setOn} label="Show Mo" />
+      </SettingRow>
+      <SettingRow label="Calm" description="Mo stays in one corner and does not walk around.">
+        <Toggle checked={calm} onChange={setCalm} disabled={!on} label="Calm" />
+      </SettingRow>
+    </>
   );
 }
 
@@ -255,7 +272,7 @@ export default function GeneralSettings() {
           description="System follows the Windows light or dark setting."
           below={
             <>
-              <div role="radiogroup" aria-label="Colours" className="grid grid-cols-2 gap-3 pt-1 sm:grid-cols-3">
+              <div role="radiogroup" aria-label="Colours" className="grid grid-cols-3 gap-2 pt-1 min-[1100px]:grid-cols-6">
                 {PALETTES.map((p) => <PaletteCard key={p.id} p={p} dark={dark} on={p.id === palette} pick={() => void changeLook(theme, p.id)} />)}
               </div>
               <ErrorNote error={themeError} />
@@ -275,9 +292,15 @@ export default function GeneralSettings() {
         </SettingRow>
       </SettingGroup>
 
+      <SettingGroup title="Mo">
+        <CompanionRows />
+      </SettingGroup>
+
       <SettingGroup title="Notifications">
         <NotificationsRow initial={settings["ui.notifications"] !== false} />
       </SettingGroup>
+
+      <DictationSettings settings={settings} />
 
       <SettingGroup title="This PC">
         <form onSubmit={(e: FormEvent) => { e.preventDefault(); void savePython(pyPath); }}>
@@ -336,7 +359,7 @@ export default function GeneralSettings() {
           <li>
             Data leaves this PC only when you use a service: prompts go to the model provider you chose,
             {GOOGLE_ENABLED ? " Kaggle and Colab runs upload a copy of your project to your own accounts," : " Kaggle runs upload a copy of your project to your own Kaggle account,"}
-            {" "}dataset search queries Hugging Face and Kaggle, and literature search queries arXiv.
+            {" "}dictation stays on this PC unless you choose a speech service or Windows voice typing, dataset search queries Hugging Face and Kaggle, and literature search queries arXiv.
           </li>
           {GOOGLE_ENABLED && <li>Google access is limited to the drive.file scope: Labmoss sees only the files it created in your Drive.</li>}
         </ul>

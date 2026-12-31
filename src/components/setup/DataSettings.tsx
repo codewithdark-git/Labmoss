@@ -12,6 +12,9 @@ export default function DataSettings({ settings }: { settings: Record<string, un
   const [pass, setPass] = useState(settings["compute.passTokens"] !== false);
   const [passError, setPassError] = useState<string | null>(null);
 
+  const [grace, setGrace] = useState(typeof settings["compute.stopGrace"] === "number" ? settings["compute.stopGrace"] : 60);
+  const [graceError, setGraceError] = useState<string | null>(null);
+
   const load = () => api.datasetsDir().then(setDir, (e) => setDirError(`Could not read the datasets folder: ${errText(e)}`));
   useEffect(() => { void load(); }, []);
 
@@ -47,6 +50,19 @@ export default function DataSettings({ settings }: { settings: Record<string, un
     }
   };
 
+  const changeGrace = async (v: number) => {
+    const before = grace;
+    setGrace(v);
+    setGraceError(null);
+    try {
+      await api.setSetting("compute.stopGrace", v);
+    } catch (e) {
+      setGrace(before);
+      setGraceError(`Could not save this setting: ${errText(e)}`);
+    }
+  };
+  const waits = [...new Set([0, 15, 60, 300, 900, grace])].sort((a, b) => a - b);
+
   return (
     <SettingGroup title="Data for runs">
       <SettingRow
@@ -73,6 +89,16 @@ export default function DataSettings({ settings }: { settings: Record<string, un
         below={passError && <ErrorNote error={passError} />}
       >
         <Toggle checked={pass} onChange={(v) => void changePass(v)} label="Use my accounts in local runs" />
+      </SettingRow>
+      <SettingRow
+        label="Time to save when a run is stopped"
+        htmlFor="lf-stop-grace"
+        description="Stop asks a script on this PC to end, as Ctrl+C does, and waits this long before it ends the script. Pressing Stop again ends it at once."
+        below={graceError && <ErrorNote error={graceError} />}
+      >
+        <Select id="lf-stop-grace" className="w-40" value={String(grace)} onChange={(e) => void changeGrace(Number(e.target.value))}>
+          {waits.map((s) => <option key={s} value={s}>{s === 0 ? "Do not wait" : s < 60 ? `${s} seconds` : s === 60 ? "1 minute" : `${Math.round(s / 60)} minutes`}</option>)}
+        </Select>
       </SettingRow>
     </SettingGroup>
   );

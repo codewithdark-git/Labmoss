@@ -69,7 +69,7 @@ export default function ChatMenu({
     >
       {confirming ? (
         <div role="group" aria-labelledby={titleId} className="p-2">
-          <div id={titleId} className="text-[13px] font-medium text-fg">Delete this chat?</div>
+          <div id={titleId} className="text-ui font-medium text-fg">Delete this chat?</div>
           <div className="mt-0.5 text-xs leading-snug text-fg-muted">Its messages are removed. This cannot be undone.</div>
           <div className="mt-3 flex justify-end gap-1.5">
             <Button size="sm" variant="ghost" autoFocus onClick={() => setConfirming(false)}>Cancel</Button>

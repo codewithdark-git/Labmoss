@@ -17,6 +17,7 @@ pub mod telemetry;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use rusqlite::{params, OptionalExtension};
@@ -59,6 +60,9 @@ pub struct Run {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub ended_at: Option<i64>,
+    /// What its numbers say happened (see run_facts.rs). None: not worked out yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<crate::run_facts::RunFacts>,
 }
 
 impl Run {
@@ -78,6 +82,18 @@ pub fn run_label(r: &Run) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The name a command gives its own run (`run_name=ladder_G`, `--name x`), else the last folder of its output path.
+pub fn run_name(command: &str) -> Option<String> {
+    let set = crate::compare::settings(command);
+    let get = |names: &[&str]| {
+        names.iter().find_map(|n| set.iter().find(|(k, _)| k.to_lowercase().replace('-', "_") == *n).map(|(_, v)| v.trim().to_string())).filter(|v| !v.is_empty() && v != "on")
+    };
+    get(&["run_name", "exp_name", "experiment_name", "name", "run_id"]).or_else(|| {
+        let dir = get(&["output_dir", "out_dir", "save_dir", "run_dir", "logging_dir", "log_dir", "out"])?;
+        dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty() && !n.starts_with('.')).map(str::to_string)
+    })
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RunPatch {
     pub status: Option<String>,
@@ -89,7 +105,7 @@ pub struct RunPatch {
     pub ended_at: Option<i64>,
 }
 
-const RUN_COLS: &str = "id,project_id,chat_id,backend,command,status,exit_code,external_url,handle_json,metrics_json,note,gpu,created_at,started_at,ended_at";
+const RUN_COLS: &str = "id,project_id,chat_id,backend,command,status,exit_code,external_url,handle_json,metrics_json,note,gpu,created_at,started_at,ended_at,facts_json";
 
 fn row_run(r: &rusqlite::Row) -> rusqlite::Result<Run> {
     let handle: Option<String> = r.get(8)?;
@@ -110,6 +126,7 @@ fn row_run(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         created_at: r.get::<_, Option<i64>>(12)?.unwrap_or(0),
         started_at: r.get(13)?,
         ended_at: r.get(14)?,
+        facts: r.get::<_, Option<String>>(15)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -119,6 +136,11 @@ pub fn get_run(st: &SharedState, id: &str) -> Result<Run> {
         .query_row(&format!("SELECT {RUN_COLS} FROM runs WHERE id=?1"), [id], row_run)
         .optional()?;
     r.ok_or_else(|| anyhow::anyhow!("run {id} not found"))
+}
+
+/// Whether the run is really gone. A database that could not be read does not say that.
+pub fn is_deleted(st: &SharedState, id: &str) -> bool {
+    get_run(st, id).is_err_and(|e| e.to_string().ends_with("not found"))
 }
 
 pub fn list_runs(st: &SharedState, project_id: Option<&str>) -> Result<Vec<Run>> {
@@ -153,26 +175,44 @@ pub fn list_active_runs(st: &SharedState) -> Result<Vec<Run>> {
 pub(crate) fn insert_run(st: &SharedState, r: &Run) -> Result<()> {
     let db = st.db.lock().unwrap();
     db.execute(
-        &format!("INSERT INTO runs({RUN_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)"),
+        &format!("INSERT INTO runs({RUN_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"),
         params![
             r.id, r.project_id, r.chat_id, r.backend, r.command, r.status, r.exit_code, r.external_url,
             r.handle.to_string(), serde_json::Value::Object(r.metrics.clone()).to_string(), r.note,
-            r.gpu as i64, r.created_at, r.started_at, r.ended_at
+            r.gpu as i64, r.created_at, r.started_at, r.ended_at,
+            r.facts.as_ref().and_then(|f| serde_json::to_string(f).ok())
         ],
     )?;
     Ok(())
 }
 
+/// The note of a run that was asked to stop and still saves its files.
+pub(crate) const SAVING_NOTE: &str = "Saving before stopping…";
+
 /// Apply a patch, persist, broadcast "run://update". Terminal status is sticky:
 /// a run that already ended is never moved back to a live state.
 pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) -> Result<Run> {
-    let mut r = get_run(st, id)?;
+    // Its status can change between reading and writing (it ended just now): then the patch is judged again.
+    for _ in 0..20 {
+        if let Some(r) = try_update(app, st, id, patch.clone())? {
+            return Ok(r);
+        }
+    }
+    bail!("run {id} kept changing, so it could not be updated")
+}
+
+/// The run with the patch in it.
+fn patched(mut r: Run, patch: RunPatch) -> Run {
     let was_terminal = r.is_terminal();
     let mut patch = patch;
-    // It ran to its end, but the loss was not a number any more: nothing to be proud of, or to build on.
-    if !was_terminal && patch.status.as_deref() == Some("succeeded") && crate::health::ended_broken(&log_tail(st, id, 400_000)) {
-        patch.status = Some("diverged".into());
-        patch.note = Some("It ran to the end, but the loss became NaN, so its result cannot be used".into());
+    // What is said about a run that goes on does not fit one that has ended.
+    let goes_on = patch.status.as_deref().is_some_and(|s| !TERMINAL.contains(&s)) || patch.note.as_deref() == Some(SAVING_NOTE);
+    if was_terminal && goes_on {
+        if patch.note.as_deref() == Some(SAVING_NOTE) {
+            // It was asked to stop too late: nothing about it says that it is stopping.
+            patch.handle = None;
+        }
+        patch.note = None;
     }
     if let Some(s) = patch.status {
         // An ended run keeps its result: a stop that arrives after the process finished must not turn
@@ -205,6 +245,35 @@ pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) 
     if patch.ended_at.is_some() {
         r.ended_at = patch.ended_at;
     }
+    r
+}
+
+/// Write the run's own fields, unless its status is no longer `was`. Returns whether it was written.
+fn store_run(db: &rusqlite::Connection, r: &Run, was: &str) -> rusqlite::Result<bool> {
+    let n = db.execute(
+        "UPDATE runs SET status=?2, exit_code=?3, external_url=?4, handle_json=?5, note=?6, started_at=?7, ended_at=?8 WHERE id=?1 AND status=?9",
+        params![r.id, r.status, r.exit_code, r.external_url, r.handle.to_string(), r.note, r.started_at, r.ended_at, was],
+    )?;
+    Ok(n > 0)
+}
+
+/// None when the run's status changed meanwhile and nothing was written.
+fn try_update(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) -> Result<Option<Run>> {
+    let r = get_run(st, id)?;
+    let was_terminal = r.is_terminal();
+    let was = r.status.clone();
+    let mut patch = patch;
+    // It ran to its end, but the loss was not a number any more: nothing to be proud of, or to build on.
+    if !was_terminal && patch.status.as_deref() == Some("succeeded") && crate::health::ended_broken(&log_tail(st, id, 400_000)) {
+        patch.status = Some("diverged".into());
+        patch.note = Some("It ran to the end, but the loss became NaN, so its result cannot be used".into());
+    }
+    let mut r = patched(r, patch);
+    // What the whole run looked like, read once more at its end.
+    let ended = r.is_terminal() && r.status != was;
+    if ended {
+        r.facts = Some(crate::run_facts::read(st, &r));
+    }
     // A run that just ended and was launched from a chat gets a "terminal" notice,
     // committed in the same transaction as the status so it is never lost or doubled.
     // A run ended only so that it can be deleted tells nobody: the user removed it on purpose.
@@ -218,14 +287,21 @@ pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) 
     {
         let mut db = st.db.lock().unwrap();
         let tx = db.transaction()?;
-        tx.execute(
-            "UPDATE runs SET status=?2, exit_code=?3, external_url=?4, handle_json=?5, note=?6, started_at=?7, ended_at=?8 WHERE id=?1",
-            params![r.id, r.status, r.exit_code, r.external_url, r.handle.to_string(), r.note, r.started_at, r.ended_at],
-        )?;
+        if !store_run(&tx, &r, &was)? {
+            return Ok(None);
+        }
+        if ended {
+            tx.execute("UPDATE runs SET facts_json=?2 WHERE id=?1", params![r.id, r.facts.as_ref().and_then(|f| serde_json::to_string(f).ok())])?;
+        }
         if let (Some(payload), Some(chat_id)) = (&notice_payload, &r.chat_id) {
             new_notice = db::insert_notice(&tx, chat_id, Some(&r.id), "terminal", payload, &format!("terminal:{}", r.id))?;
         }
         tx.commit()?;
+    }
+    if ended && !forgetting {
+        if let Err(e) = crate::agents::research::auto_record(st, &r) {
+            eprintln!("[research] could not record {}: {e:#}", r.id);
+        }
     }
     let _ = app.emit("run://update", &r);
     if !was_terminal && r.is_terminal() {
@@ -235,7 +311,7 @@ pub fn update_run(app: &AppHandle, st: &SharedState, id: &str, patch: RunPatch) 
         let _ = app.emit("notice://new", serde_json::json!({ "id": nid, "chatId": chat_id, "runId": r.id, "kind": "terminal" }));
         crate::outbox::kick(app, st);
     }
-    Ok(r)
+    Ok(Some(r))
 }
 
 /// What a notice tells the agent about a run: facts from the run store only.
@@ -256,6 +332,13 @@ pub fn notice_payload(st: &SharedState, r: &Run) -> serde_json::Value {
         "externalUrl": r.external_url,
         "logTail": log_tail(st, &r.id, 2000),
     });
+    if r.facts.as_ref().is_some_and(|f| f.points > 0) {
+        payload["facts"] = serde_json::json!(r.facts);
+    }
+    let facts = crate::run_facts::text(st, r);
+    if !facts.is_empty() {
+        payload["factsText"] = serde_json::json!(facts);
+    }
     // Why it ended ("Stopped because you closed Labmoss"), when that is not just the label.
     if let Some(n) = r.note.as_deref().map(str::trim).filter(|n| !n.is_empty() && Some(*n) != run_label(r).as_deref()) {
         payload["message"] = serde_json::json!(n);
@@ -338,23 +421,48 @@ fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<f6
     Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
 }
 
+/// Stand-ins for the numbers JSON does not have, far above anything a script measures.
+const NAN_MARK: &str = "1e300";
+const INF_MARK: &str = "2e300";
+
+/// A number read from a line prepared by `marked_json`.
+fn unmark(v: f64) -> f64 {
+    match v.abs() {
+        a if a > 1.5e300 => f64::INFINITY.copysign(v),
+        a if a > 0.9e300 => f64::NAN,
+        _ => v,
+    }
+}
+
+fn bare_words() -> &'static regex::Regex {
+    static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"([:\[,]\s*)(-?)(Infinity|NaN)\b").unwrap());
+    &BARE
+}
+
+/// `plain_json`, but `NaN` and `Infinity` stay known as such: `null` means that nothing was measured.
+fn marked_json(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains("NaN") && !s.contains("Infinity") {
+        return s.into();
+    }
+    bare_words().replace_all(s, |c: &regex::Captures| format!("{}{}{}", &c[1], &c[2], if &c[3] == "NaN" { NAN_MARK } else { INF_MARK }))
+}
+
 /// Python writes `NaN` and `Infinity` into JSON, which JSON does not have: they become `null`, so
 /// the other numbers on the line are kept.
 pub fn plain_json(s: &str) -> std::borrow::Cow<'_, str> {
-    static BARE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"([:\[,]\s*)(-?Infinity|NaN)\b").unwrap());
     if s.contains("NaN") || s.contains("Infinity") {
-        BARE.replace_all(s, "${1}null")
+        bare_words().replace_all(s, "${1}null")
     } else {
         s.into()
     }
 }
 
-/// Parse one log line for a `::lf::`/`::orx::` JSON payload.
+/// Parse one log line for a `::lf::`/`::orx::` JSON payload. A value that is NaN or infinite is kept as such.
 pub fn parse_metric_line(line: &str) -> Option<(Option<f64>, Vec<(String, f64)>)> {
     let idx = line.find("::lf::").map(|i| i + 6).or_else(|| line.find("::orx::").map(|i| i + 7))?;
-    let v: serde_json::Value = serde_json::from_str(&plain_json(line[idx..].trim())).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&marked_json(line[idx..].trim())).ok()?;
     let obj = v.as_object()?;
-    let step = obj.get("step").and_then(|s| s.as_f64());
+    let step = obj.get("step").and_then(|s| s.as_f64()).map(unmark).filter(|s| s.is_finite());
     let mut out = Vec::new();
     // Upstream form: {"step","of","t","m":{...}}; flat form: {"step":1,"loss":2}
     let src = obj.get("m").and_then(|m| m.as_object()).unwrap_or(obj);
@@ -362,8 +470,9 @@ pub fn parse_metric_line(line: &str) -> Option<(Option<f64>, Vec<(String, f64)>)
         if matches!(k.as_str(), "step" | "of" | "t" | "m") {
             continue;
         }
-        if let Some(f) = val.as_f64() {
-            if f.is_finite() {
+        if let Some(f) = val.as_f64().map(unmark) {
+            // "best": Infinity is where a record starts, not something that was measured.
+            if !f.is_infinite() || !crate::health::is_record(&k.to_lowercase()) {
                 out.push((k.clone(), f));
             }
         }
@@ -393,6 +502,12 @@ pub fn replace_log(app: &AppHandle, st: &SharedState, run_id: &str, full: &str) 
     let text: String = points.iter().map(|p| serde_json::to_string(p).unwrap_or_default() + "\n").collect();
     if !points.is_empty() && std::fs::write(run_dir(st, run_id).join("metrics.jsonl"), text).is_ok() {
         forget_metrics(run_id);
+        if let Ok(mut r) = get_run(st, run_id) {
+            let facts = crate::run_facts::read(st, &r);
+            crate::run_facts::store(st, run_id, &facts);
+            r.facts = Some(facts);
+            let _ = app.emit("run://update", &r);
+        }
     }
 }
 
@@ -412,21 +527,26 @@ fn keep_times(points: &mut [MetricPoint], seen: &[MetricPoint]) {
 /// Append raw text to the run log, ingesting any metric lines. Use for local
 /// streaming and for remote logs fetched incrementally (pass only new bytes).
 pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
-    if text.is_empty() {
+    append_log_timed(app, st, run_id, &[(db::now_ms(), text.to_string())]);
+}
+
+/// `append_log` for output that was printed at the given times (ms), which may be long ago: a run on this
+/// PC goes on while Labmoss is closed.
+pub fn append_log_timed(app: &AppHandle, st: &SharedState, run_id: &str, chunks: &[(i64, String)]) {
+    let chunks: Vec<(i64, std::borrow::Cow<str>)> = chunks.iter().filter(|c| !c.1.is_empty()).map(|(t, s)| (*t, crate::secrets::mask(s))).collect();
+    if chunks.is_empty() {
         return;
     }
-    let masked = crate::secrets::mask(text);
-    let text = masked.as_ref();
+    let text: String = chunks.iter().map(|c| c.1.as_ref()).collect();
+    let text = text.as_str();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path(st, run_id)) {
         let _ = f.write_all(text.as_bytes());
     }
     let mut points = Vec::new();
-    for line in text.lines() {
-        if let Some((step, kv)) = parse_metric_line(line) {
+    for (t, chunk) in &chunks {
+        for (step, kv) in chunk.lines().filter_map(parse_metric_line) {
             let s = step.unwrap_or(f64::NAN);
-            for (k, v) in kv {
-                points.push(MetricPoint { step: s, key: k, value: v, t: db::now_ms() });
-            }
+            points.extend(kv.into_iter().map(|(k, v)| MetricPoint { step: s, key: k, value: v, t: *t }));
         }
     }
     let broken = crate::health::broken_line(text).is_some();
@@ -445,20 +565,27 @@ pub fn append_log(app: &AppHandle, st: &SharedState, run_id: &str, text: &str) {
     }
     if let Ok(mut r) = get_run(st, run_id) {
         for p in &points {
-            r.metrics.insert(p.key.clone(), serde_json::json!(p.value));
+            // The last real value stays; the facts say that invalid ones came after it.
+            if p.value.is_finite() {
+                r.metrics.insert(p.key.clone(), serde_json::json!(p.value));
+            }
             if p.step.is_finite() {
                 r.metrics.insert("step".into(), serde_json::json!(p.step));
             }
         }
+        let over = r.facts.as_ref().is_some_and(|f| f.started_over);
+        // Lines that arrive after the end (a downloaded log) change the final verdict.
+        let facts = if r.is_terminal() { crate::run_facts::read(st, &r) } else { crate::run_facts::add(st, &r, &points) };
         {
             let db = st.db.lock().unwrap();
             let _ = db.execute(
-                "UPDATE runs SET metrics_json=?2 WHERE id=?1",
-                params![run_id, serde_json::Value::Object(r.metrics.clone()).to_string()],
+                "UPDATE runs SET metrics_json=?2, facts_json=?3 WHERE id=?1",
+                params![run_id, serde_json::Value::Object(r.metrics.clone()).to_string(), serde_json::to_string(&facts).ok()],
             );
         }
+        r.facts = Some(facts);
         let _ = app.emit("run://update", &r);
-        crate::resume::watch(app, st, &r, &points);
+        crate::resume::watch(app, st, &r, over);
         crate::health::watch(app, st, run_id, broken);
     }
     let _ = app.emit("run://log", serde_json::json!({ "runId": run_id }));
@@ -512,6 +639,7 @@ pub fn read_metrics(st: &SharedState, run_id: &str) -> Vec<MetricPoint> {
 /// Drop a run's cached metrics (run deleted or file gone).
 pub fn forget_metrics(run_id: &str) {
     METRICS_CACHE.lock().unwrap().retain(|(id, _, _)| id != run_id);
+    crate::run_facts::forget(run_id);
 }
 
 /// Read log bytes from `offset`; returns (text, new_offset, total_size).
@@ -670,6 +798,9 @@ pub struct LaunchInput {
     /// The checkpoint the user confirmed, when it lies outside the run's own output folder.
     #[serde(default)]
     pub resume_ok: Option<String>,
+    /// Go on with this ended run: its own command, place and data again, whatever the other fields say.
+    #[serde(default)]
+    pub continue_from: Option<String>,
     /// The run goes on from one the agent started without asking: it does not get the account tokens either.
     /// Never set from the UI.
     #[serde(skip)]
@@ -751,7 +882,43 @@ pub fn run_accelerator(r: &Run) -> Option<String> {
     r.handle.get("accelerator").and_then(|v| v.as_str()).map(str::to_string).filter(|s| !s.is_empty())
 }
 
+/// What launching `run` again to continue it takes, and what the new run's handle says about it.
+pub fn continue_input(st: &SharedState, input: &LaunchInput, id: &str) -> Result<(LaunchInput, serde_json::Value)> {
+    let run = get_run(st, id).map_err(|_| anyhow::anyhow!("run {id} was not found, so there is nothing to continue"))?;
+    if run.project_id != input.project_id {
+        bail!("run {id} belongs to another project");
+    }
+    let plan = crate::resume::plan(st, &run).map_err(|e| anyhow::anyhow!("not continued: {e}"))?;
+    let text = |k: &str| run.handle.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let next = LaunchInput {
+        project_id: run.project_id.clone(),
+        backend: Some(run.backend.clone()),
+        command: Some(run.command.clone()),
+        chat_id: input.chat_id.clone().or(run.chat_id.clone()),
+        gpu: Some(run.gpu),
+        accelerator: run_accelerator(&run),
+        note: run_label(&run),
+        shell: text("shell"),
+        datasets: run.handle.get("datasets").and_then(|d| serde_json::from_value(d.clone()).ok()).unwrap_or_default(),
+        resume_from: (plan.how == "checkpoint").then(|| run.id.clone()),
+        resume_ok: input.resume_ok.clone(),
+        no_tokens: input.no_tokens || withheld_tokens(st, Some(id)),
+        background: input.background,
+        ..Default::default()
+    };
+    Ok((next, serde_json::json!({ "from": run.id, "step": crate::resume::last_step(&run).or(plan.step), "how": plan.how })))
+}
+
 pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> Result<Run> {
+    let mut input = input;
+    let mut continues = None;
+    if let Some(from) = input.continue_from.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let (s, i) = (st.clone(), input.clone());
+        let (next, link) = tokio::task::spawn_blocking(move || continue_input(&s, &i, &from)).await??;
+        (input, continues) = (next, Some(link));
+    } else if let Some(r) = input.resume_from.as_deref().and_then(|id| get_run(&st, id.trim()).ok()) {
+        continues = Some(serde_json::json!({ "from": r.id, "step": crate::resume::last_step(&r), "how": "checkpoint" }));
+    }
     if crate::lifecycle::quitting() {
         bail!("Labmoss is closing");
     }
@@ -805,6 +972,9 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
         let (s, p, b, c) = (st.clone(), project.clone(), backend.clone(), command.clone());
         handle["resume"] = tokio::task::spawn_blocking(move || crate::resume::prepare(&s, &p, from.trim(), &b, &c, ok.as_deref())).await??;
     }
+    if let Some(c) = continues {
+        handle["continues"] = c;
+    }
     if let Some(old) = &input.moved_from {
         handle["movedFrom"] = serde_json::json!(old);
     }
@@ -849,6 +1019,7 @@ pub async fn launch_run(app: AppHandle, st: SharedState, input: LaunchInput) -> 
         created_at: db::now_ms(),
         started_at: None,
         ended_at: None,
+        facts: None,
     };
     insert_run(&st, &run)?;
     let _ = app.emit("run://update", &run);
@@ -1016,7 +1187,7 @@ pub async fn end_before_forgetting(app: &AppHandle, st: &SharedState, run: &Run)
     }
     match run.backend.as_str() {
         "kaggle" => kaggle::cancel_now(app.clone(), st.clone(), run.clone()).await,
-        "local" => local::cancel(app.clone(), st.clone(), run.clone()).await,
+        "local" => local::cancel_now(app.clone(), st.clone(), run.clone()).await,
         _ => Ok(()),
     }
 }
@@ -1158,11 +1329,23 @@ pub fn delete_run(st: &SharedState, id: &str) -> Result<()> {
     // in the background: a big run folder can take long to delete.
     let dir = st.run_dir(id);
     let trash = st.runs_dir().join(format!(".deleted-{id}-{}", db::now_ms()));
-    let target = if std::fs::rename(&dir, &trash).is_ok() { trash } else { dir };
-    std::thread::spawn(move || {
-        let _ = std::fs::remove_dir_all(target);
-    });
+    let _ = std::fs::rename(&dir, &trash);
+    std::thread::spawn(move || remove_for_good(&[trash, dir], &REMOVE_AGAIN));
     Ok(())
+}
+
+/// When a deleted run's folder is looked at again. The first time is after a process that was still starting
+/// has ended (see local::HOST_STOP): until then it reads there that it has to.
+const REMOVE_AGAIN: [Duration; 3] = [Duration::from_secs(12), Duration::from_secs(12), Duration::from_secs(40)];
+
+/// Remove folders now and look again later: a process that is just ending keeps files open, or writes one more.
+fn remove_for_good(dirs: &[PathBuf], again: &[Duration]) {
+    let remove = || dirs.iter().for_each(|d| { let _ = std::fs::remove_dir_all(d); });
+    remove();
+    for wait in again {
+        std::thread::sleep(*wait);
+        remove();
+    }
 }
 
 /// Register a watcher token for a run (replaces any previous one).
@@ -1181,6 +1364,10 @@ pub fn describe(st: &SharedState, r: &Run) -> String {
         "run {} [{}] backend={} status={} exit={:?}\ncommand: {}\nmetrics: {}",
         r.id, run_label(r).unwrap_or_default(), r.backend, r.status, r.exit_code, r.command, metrics
     );
+    let facts = crate::run_facts::text(st, r);
+    if !facts.is_empty() {
+        s.push_str(&format!("\n--- facts, worked out by Labmoss from the run's own numbers (reliable; report them) ---\n{}", facts.trim_end()));
+    }
     // The backend's own status text, when it differs from the label.
     if let Some(n) = r.note.as_deref().map(str::trim).filter(|n| !n.is_empty() && Some(*n) != run_label(r).as_deref()) {
         s.push_str(&format!("\nstatus: {n}"));
@@ -1216,12 +1403,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_deleted_folder_that_comes_back_is_removed_again() {
+        let d = std::env::temp_dir().join(format!("lf-gone-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        // A process that is just ending writes its last file after the first look.
+        let late = d.clone();
+        let writer = std::thread::spawn(move || {
+            while late.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::create_dir_all(&late).unwrap();
+            std::fs::write(late.join("exit.json"), "{}").unwrap();
+        });
+        remove_for_good(&[d.clone()], &[Duration::from_millis(600)]);
+        writer.join().unwrap();
+        assert!(!d.exists());
+    }
+
+    #[test]
     fn a_run_kept_from_the_tokens_passes_that_on() {
         let st = crate::llm::tests::test_state();
         st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p','.')", []).unwrap();
         let run = |id: &str, handle: serde_json::Value| Run {
             id: id.into(), project_id: "p".into(), chat_id: None, backend: "kaggle".into(), command: "c".into(), status: "cancelled".into(),
-            exit_code: None, external_url: None, handle, metrics: Default::default(), note: None, gpu: true, created_at: 1, started_at: None, ended_at: None,
+            exit_code: None, external_url: None, handle, metrics: Default::default(), note: None, gpu: true, created_at: 1, started_at: None, ended_at: None, facts: None,
         };
         insert_run(&st, &run("run_unasked", serde_json::json!({ "noTokens": true }))).unwrap();
         insert_run(&st, &run("run_asked", serde_json::json!({}))).unwrap();
@@ -1229,6 +1434,45 @@ mod tests {
         assert!(!withheld_tokens(&st, Some("run_asked")));
         assert!(!withheld_tokens(&st, Some("run_gone")));
         assert!(!withheld_tokens(&st, None));
+    }
+
+    #[test]
+    fn continuing_repeats_the_run_and_not_the_callers_command() {
+        let st = crate::llm::tests::test_state();
+        st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p',?1)", [st.data_dir.display().to_string()]).unwrap();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run_old", "projectId": "p", "chatId": "c", "backend": "local", "command": "python train.py run_name=s3", "status": "cancelled",
+            "handle": {"label": "Stage 3", "datasets": ["hf:a/b"], "noTokens": true, "shell": "powershell"}, "metrics": {"step": 42450}, "gpu": false, "createdAt": 1
+        }))
+        .unwrap();
+        insert_run(&st, &run).unwrap();
+        let asked = LaunchInput { project_id: "p".into(), command: Some("python train.py run_name=s3_resume3 init_from=a.pt".into()), backend: Some("kaggle".into()), gpu: Some(true), ..Default::default() };
+        let (i, link) = continue_input(&st, &asked, "run_old").unwrap();
+        assert_eq!((i.command.as_deref(), i.backend.as_deref(), i.gpu, i.note.as_deref()), (Some("python train.py run_name=s3"), Some("local"), Some(false), Some("Stage 3")));
+        assert_eq!((i.datasets, i.no_tokens, i.resume_from, i.chat_id.as_deref()), (vec!["hf:a/b".to_string()], true, None, Some("c")));
+        assert_eq!(link, serde_json::json!({"from": "run_old", "step": 42450.0, "how": "repeat"}));
+        assert!(continue_input(&st, &asked, "run_gone").is_err());
+    }
+
+    #[test]
+    fn the_agent_gets_the_reset_as_a_fact() {
+        let st = crate::llm::tests::test_state();
+        st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p','.')", []).unwrap();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run_r", "projectId": "p", "backend": "local", "command": "python t.py", "status": "succeeded",
+            "handle": {}, "metrics": {"loss": 0.8, "step": 400}, "gpu": false, "createdAt": 1, "startedAt": 1_000_000, "endedAt": 36_640_000
+        }))
+        .unwrap();
+        insert_run(&st, &run).unwrap();
+        let text: String = [500, 900, 0, 400].iter().map(|s| format!("{{\"step\":{s},\"key\":\"loss\",\"value\":0.8,\"t\":1}}\n")).collect();
+        std::fs::write(run_dir(&st, "run_r").join("metrics.jsonl"), text).unwrap();
+        let r = Run { facts: Some(crate::run_facts::read(&st, &run)), ..run };
+        for t in [describe(&st, &r), notice_payload(&st, &r)["factsText"].as_str().unwrap().to_string()] {
+            for needle in ["You must tell the user about this", "from 900 to 0", "first 500, last 400, highest 900", "9h54m", "time LEFT"] {
+                assert!(t.contains(needle), "missing {needle}\n{t}");
+            }
+        }
+        assert_eq!(notice_payload(&st, &r)["facts"]["resets"][0]["from"], 900.0);
     }
 
     #[test]
@@ -1331,10 +1575,56 @@ mod metric_tests {
     fn a_line_with_nan_keeps_its_other_numbers() {
         let (step, kv) = parse_metric_line(r#"::lf:: {"step": 5, "loss": 0.41, "grad_norm": NaN, "best": -Infinity, "name": "NaN"}"#).unwrap();
         assert_eq!(step, Some(5.0));
-        assert_eq!(kv, vec![("loss".to_string(), 0.41)]);
+        assert!(kv.len() == 2 && kv[0].0 == "grad_norm" && kv[0].1.is_nan() && kv[1] == ("loss".to_string(), 0.41), "{kv:?}");
+        // "null" is "not measured"; the record of a best value starts at infinity.
+        let of = |l: &str| parse_metric_line(l).unwrap();
+        assert_eq!(of(r#"::lf:: {"step": NaN, "loss": null, "best_loss": Infinity, "x": -Infinity}"#), (None, vec![("x".to_string(), f64::NEG_INFINITY)]));
         assert_eq!(plain_json(r#"{"a": [NaN, 1], "b":Infinity}"#), r#"{"a": [null, 1], "b":null}"#);
         // Text that only looks like it is left alone.
         assert_eq!(plain_json(r#"{"note": "NaN"}"#), r#"{"note": "NaN"}"#);
+    }
+
+    #[test]
+    fn an_invalid_value_is_stored_as_null_and_reads_back() {
+        let line = serde_json::to_string(&MetricPoint { step: 1.0, key: "loss".into(), value: f64::INFINITY, t: 0 }).unwrap();
+        assert_eq!(line, r#"{"step":1.0,"key":"loss","value":null,"t":0}"#);
+        assert!(serde_json::from_str::<MetricPoint>(&line).unwrap().value.is_nan());
+    }
+
+    #[test]
+    fn a_command_names_its_run() {
+        let name = |c: &str| run_name(c);
+        assert_eq!(name("python t.py run_name=ladder_G_seed1 --lr 1").as_deref(), Some("ladder_G_seed1"));
+        assert_eq!(name("python t.py --run-name a --output_dir out/b").as_deref(), Some("a"));
+        assert_eq!(name("python t.py --output_dir=runs\\s3_seed2/").as_deref(), Some("s3_seed2"));
+        assert_eq!(name("python t.py --lr 1"), None);
+    }
+
+    #[test]
+    fn a_run_that_ended_stays_ended() {
+        let st = crate::llm::tests::test_state();
+        st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p','.')", []).unwrap();
+        let live: Run = serde_json::from_value(serde_json::json!({
+            "id": "run_ended", "projectId": "p", "backend": "local", "command": "x", "status": "running", "handle": {}, "metrics": {}, "gpu": false, "createdAt": 1
+        }))
+        .unwrap();
+        insert_run(&st, &live).unwrap();
+        let patch = |status: Option<&str>, note: &str| RunPatch { status: status.map(Into::into), note: Some(note.into()), ..Default::default() };
+        let done = patched(live.clone(), patch(Some("succeeded"), "ok"));
+        assert!(done.is_terminal() && done.ended_at.is_some());
+        // Asked to stop with what was read before the end: not written, and judged again it changes nothing.
+        let mut asked = patch(None, SAVING_NOTE);
+        asked.handle = Some(serde_json::json!({ "stoppingAt": 5 }));
+        assert_eq!(patched(done.clone(), asked.clone()).handle, serde_json::json!({}), "asked too late: it is not stopping");
+        assert_eq!(patched(live.clone(), asked).handle["stoppingAt"], 5);
+        let late = patched(live.clone(), patch(None, SAVING_NOTE));
+        assert_eq!(late.note.as_deref(), Some(SAVING_NOTE));
+        assert!(store_run(&st.db.lock().unwrap(), &done, "running").unwrap());
+        assert!(!store_run(&st.db.lock().unwrap(), &late, "running").unwrap());
+        for p in [patch(None, SAVING_NOTE), patch(Some("running"), "Running")] {
+            let r = patched(get_run(&st, "run_ended").unwrap(), p);
+            assert_eq!((r.status.as_str(), r.note.as_deref()), ("succeeded", Some("ok")));
+        }
     }
 
     #[test]

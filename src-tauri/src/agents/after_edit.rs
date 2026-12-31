@@ -5,13 +5,27 @@ use std::time::Duration;
 
 use crate::state::SharedState;
 
-/// Compiles without running anything, and prints the first problem.
-const PY: &str = "import sys\np=sys.argv[1]\ntry:\n    compile(open(p,'rb').read(),p,'exec',dont_inherit=True)\nexcept (SyntaxError,ValueError) as e:\n    t=(getattr(e,'text',None) or '').strip()\n    print(f\"line {getattr(e,'lineno','?')}: {getattr(e,'msg',e)}\"+(f\": {t[:160]}\" if t else ''))";
+/// Reads the file (.py is compiled, .toml parsed) without running anything, and prints the first problem.
+const PY: &str = "import sys\np=sys.argv[1]\nb=open(p,'rb').read()\ntry:\n    if p.endswith('.toml'):\n        try:\n            import tomllib\n        except ImportError:\n            sys.exit()\n        tomllib.loads(b.decode('utf-8-sig'))\n    else:\n        compile(b,p,'exec',dont_inherit=True)\nexcept (SyntaxError,ValueError) as e:\n    t=(getattr(e,'text',None) or '').strip()\n    n=getattr(e,'lineno',None)\n    print((f\"line {n}: \" if n else '')+str(getattr(e,'msg',e))+(f\": {t[:160]}\" if t else ''))";
 
-/// What is wrong with a file the agent just wrote, if its kind can be checked.
+/// What is wrong with a file the agent just wrote, if its kind can be checked: the first line of the tool's
+/// result, where both the agent and the user see it.
 pub async fn syntax(st: &SharedState, path: &Path) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let problem = match ext.as_str() {
+    let python = match ext.as_str() {
+        "py" | "toml" => {
+            let s = st.clone();
+            Some(tokio::task::spawn_blocking(move || crate::system::local_python(&s)).await.ok()??)
+        }
+        _ => None,
+    };
+    let problem = problem(&ext, path, python.as_deref()).await?;
+    let problem = problem.strip_prefix("line ").map_or(format!(" {problem}"), |p| format!(" line {p}"));
+    Some(format!("Saved, but the file has a syntax error:{problem}\nFix it before running anything."))
+}
+
+async fn problem(ext: &str, path: &Path, python: Option<&Path>) -> Option<String> {
+    let found = match ext {
         "json" => {
             let name = path.file_name()?.to_str()?;
             // These allow comments.
@@ -19,19 +33,20 @@ pub async fn syntax(st: &SharedState, path: &Path) -> Option<String> {
                 return None;
             }
             let text = tokio::fs::read_to_string(path).await.ok()?;
-            serde_json::from_str::<serde::de::IgnoredAny>(text.trim_start_matches('\u{feff}')).err()?.to_string()
+            let e = serde_json::from_str::<serde::de::IgnoredAny>(text.trim_start_matches('\u{feff}')).err()?;
+            let what = e.to_string();
+            format!("line {}: {}", e.line(), what.split(" at line ").next().unwrap_or(&what))
         }
-        "py" => {
-            let s = st.clone();
-            let python = tokio::task::spawn_blocking(move || crate::system::local_python(&s)).await.ok()??;
-            let mut c = crate::proc::command(python);
-            c.args(["-I", "-S", "-c", PY]).arg(path).env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::null()).kill_on_drop(true);
-            let out = tokio::time::timeout(Duration::from_secs(15), c.output()).await.ok()?.ok()?;
+        "py" | "toml" => {
+            let mut c = crate::proc::command(python?);
+            // -B: no __pycache__.
+            c.args(["-I", "-S", "-B", "-c", PY]).arg(path).env("PYTHONIOENCODING", "utf-8").stdin(std::process::Stdio::null()).kill_on_drop(true);
+            let out = tokio::time::timeout(Duration::from_secs(5), c.output()).await.ok()?.ok()?;
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
         _ => return None,
     };
-    (!problem.is_empty()).then(|| format!("Syntax error in the file as it is now, {problem}\nFix it before running anything."))
+    (!found.is_empty()).then_some(found)
 }
 
 const KEEP_OUTPUTS: usize = 30;
@@ -104,6 +119,35 @@ pub fn open_items(parts: &[crate::db::Part]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::db::Part;
+
+    #[tokio::test]
+    async fn a_broken_file_is_named_with_its_line() {
+        let d = std::env::temp_dir().join(format!("lf-syntax-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = |name: &str, text: &str| {
+            std::fs::write(d.join(name), text).unwrap();
+            d.join(name)
+        };
+        let p = problem("json", &file("a.json", "{\n \"a\": 1,\n}"), None).await.unwrap();
+        assert!(p.starts_with("line 3: ") && !p.contains("at line"), "{p}");
+        assert_eq!(problem("json", &file("b.json", "{}"), None).await, None);
+        assert_eq!(problem("json", &file("tsconfig.json", "// x"), None).await, None);
+        // Without a Python nothing is said about these.
+        assert_eq!(problem("py", &file("a.py", "def f(:\n"), None).await, None);
+        let python = ["python", "python3"].iter().find(|p| std::process::Command::new(p).args(["-c", "import tomllib"]).output().is_ok_and(|o| o.status.success()));
+        if let Some(python) = python.map(Path::new) {
+            let mark = d.join("ran");
+            let good = format!("open({:?}, 'w')\n", mark.display().to_string());
+            assert_eq!(problem("py", &file("good.py", &good), Some(python)).await, None);
+            assert!(!mark.exists() && !d.join("__pycache__").exists(), "the file is only read");
+            let p = problem("py", &file("a.py", "x = 1\ndef f(:\n    pass\n"), Some(python)).await.unwrap();
+            assert!(p.starts_with("line 2: ") && p.contains("def f(:"), "{p}");
+            let p = problem("toml", &file("a.toml", "a = 1\nb = \n"), Some(python)).await.unwrap();
+            assert!(p.contains("line 2"), "{p}");
+            assert_eq!(problem("toml", &file("b.toml", "a = 1\n"), Some(python)).await, None);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn long_output_is_kept_and_old_ones_go() {

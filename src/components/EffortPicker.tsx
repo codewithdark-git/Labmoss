@@ -1,11 +1,10 @@
-// Effort + AutoResearch for the composer toolbar. One button opens a popover with a horizontal
-// slider (Low → Medium → High → XHigh → Ultra) and, to its right, the AutoResearch switch,
-// which works at every effort level.
+// Effort and AutoResearch for the composer toolbar: a button that opens a horizontal slider (Low →
+// Medium → High → XHigh → Ultra), and next to it the AutoResearch switch, which works at every level.
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, FlaskConical } from "lucide-react";
+import { FlaskConical } from "lucide-react";
 import { AUTORESEARCH_HINT, EFFORT_INFO, type Effort } from "../lib/api";
 import { Popover } from "./PermissionPicker";
-import { Button, Dot, Toggle, Tooltip, cn } from "./ui";
+import { Button, Tooltip, cn } from "./ui";
 
 export const EFFORT_ORDER: Effort[] = ["low", "medium", "high", "xhigh", "ultra"];
 const TICK: Record<Effort, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", ultra: "Ultra" };
@@ -70,7 +69,7 @@ export function EffortSlider({ value, onChange, disabled }: { value: Effort; onC
           />
           <span
             aria-hidden
-            className="pointer-events-none absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-fg shadow-[0_0_0_2px_var(--lf-raised),0_1px_3px_rgb(0_0_0/0.25)] transition-[left] duration-150 ease-[var(--ease-out)] peer-focus-visible:ring-2 peer-focus-visible:ring-accent/45 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-raised"
+            className="pointer-events-none absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-fg shadow-[0_0_0_2px_var(--lf-raised),0_1px_3px_rgb(0_0_0/0.25)] transition-[left] duration-150 ease-[var(--ease-out)] peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-raised"
             style={{ left: `${pct}%` }}
           />
         </div>
@@ -84,7 +83,7 @@ export function EffortSlider({ value, onChange, disabled }: { value: Effort; onC
             disabled={disabled}
             onClick={() => onChange(e)}
             className={cn(
-              "absolute top-0 whitespace-nowrap text-[11px] leading-4 transition-colors duration-150",
+              "absolute top-0 whitespace-nowrap text-micro leading-4 transition-colors duration-150",
               k === 0 ? "left-0" : k === last ? "right-0" : "-translate-x-1/2",
               k === i ? "font-medium text-fg" : "text-fg-subtle hover:text-fg-muted",
             )}
@@ -105,16 +104,59 @@ function rememberAr(chatId: string) {
   try { localStorage.setItem(`lf.yolo.ar.${chatId}`, "1"); } catch { /* ignore */ }
 }
 
-export default function EffortPicker({
-  chatId, value, onChange, autoresearch, onAutoresearch, planMode, disabled, hideAutoresearch,
-}: {
-  chatId: string; value?: string | null; onChange: (e: Effort) => void;
-  autoresearch: boolean; onAutoresearch: (on: boolean) => void;
-  /** Plan mode ignores AutoResearch; the switch is shown but disabled. */
-  planMode?: boolean;
-  disabled?: boolean;
-  /** Local agents have effort but no AutoResearch. */
-  hideAutoresearch?: boolean;
+/** AutoResearch on or off, in plain sight next to the effort. The first time in a chat it says what it does. */
+export function AutoResearchSwitch({ chatId, on, onChange, planMode, disabled }: {
+  chatId: string; on: boolean; onChange: (on: boolean) => void;
+  /** Plan mode changes nothing, so there is nothing to iterate on. */
+  planMode?: boolean; disabled?: boolean;
+}) {
+  const [asking, setAsking] = useState(false);
+  useEffect(() => { setAsking(false); }, [chatId]);
+  const press = (open: boolean) => {
+    if (!open) return setAsking(false);
+    if (on) return onChange(false);
+    if (arConfirmed(chatId)) return onChange(true);
+    setAsking(true);
+  };
+  const off = disabled || planMode;
+  return (
+    <Tooltip suppress={asking} className="min-w-0" content={planMode ? "AutoResearch is paused in Plan mode" : <>AutoResearch is {on ? "on" : "off"}. {AUTORESEARCH_HINT}</>}>
+      <Popover
+        open={asking}
+        onOpenChange={press}
+        disabled={off}
+        triggerLabel={`AutoResearch: ${on ? "on" : "off"}`}
+        triggerClass={on ? "text-accent hover:text-accent" : undefined}
+        trigger={<><FlaskConical className="size-3.5 shrink-0" />{on && <span className="hidden @2xl:inline">AutoResearch</span>}</>}
+        panelClass="w-[400px]"
+      >
+        <div className="p-2">
+          <div className="text-ui font-medium text-fg">Turn on AutoResearch in this chat?</div>
+          <div className="mt-1.5 space-y-1.5 text-xs leading-relaxed text-fg-muted">
+            <p>
+              The agent works on its own toward the project's research goal: it proposes an idea, edits the code, launches a run,
+              keeps or discards it by the goal metric, and repeats, up to the experiment budget on the Research page.
+            </p>
+            <p>
+              With Auto permissions, edits inside the project and runs of a project script (like <code className="rounded-md bg-surface-2 px-1 font-mono text-micro text-fg-muted">python train.py</code>) go
+              ahead without asking; in a local project those runs execute code the agent wrote on this PC. Shell commands and other run
+              commands still ask. Kaggle GPUs are used only if you allowed them there.
+            </p>
+          </div>
+          <div className="mt-3 flex justify-end gap-1.5">
+            <Button size="sm" variant="ghost" autoFocus onClick={() => setAsking(false)}>Cancel</Button>
+            <Button size="sm" variant="primary" onClick={() => { rememberAr(chatId); setAsking(false); onChange(true); }}>
+              Turn on AutoResearch
+            </Button>
+          </div>
+        </div>
+      </Popover>
+    </Tooltip>
+  );
+}
+
+export default function EffortPicker({ chatId, value, onChange, disabled }: {
+  chatId: string; value?: string | null; onChange: (e: Effort) => void; disabled?: boolean;
 }) {
   const saved = normalizeEffort(value);
   // The slider moves at once (optimistic); the save goes out after the pointer settles, so dragging
@@ -151,80 +193,23 @@ export default function EffortPicker({
     };
   }, [chatId]);
   const [open, setOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  useEffect(() => { if (!open) { setConfirming(false); flushRef.current(); } }, [open]);
-  const arOn = autoresearch && !planMode;
-
-  const toggleAr = (on: boolean) => {
-    if (on && !arConfirmed(chatId)) return setConfirming(true);
-    onAutoresearch(on);
-  };
+  useEffect(() => { if (!open) flushRef.current(); }, [open]);
 
   return (
-    <Tooltip suppress={open} className="min-w-0" content={`Effort: ${EFFORT_INFO[effort].label}. ${EFFORT_INFO[effort].hint}${arOn ? " AutoResearch is on." : ""}`}>
+    <Tooltip suppress={open} className="min-w-0" content={`Effort: ${EFFORT_INFO[effort].label}. ${EFFORT_INFO[effort].hint}`}>
     <Popover
       open={open}
       onOpenChange={setOpen}
       disabled={disabled}
-      triggerLabel={`Effort: ${EFFORT_INFO[effort].label}${arOn ? ", AutoResearch on" : ""}`}
-      trigger={
-        <>
-          <Meter level={effort} />
-          <span className="hidden @xl:inline">{EFFORT_INFO[effort].short}</span>
-          {arOn && (
-            <span className="inline-flex items-center gap-1 text-accent">
-              <Dot tone="live" />
-              <span className="hidden @xl:inline">AutoResearch</span>
-              <FlaskConical className="size-3.5 @xl:hidden" />
-            </span>
-          )}
-          <ChevronDown className="size-3 shrink-0 opacity-60" />
-        </>
-      }
-      panelClass="w-[440px]"
+      triggerLabel={`Effort: ${EFFORT_INFO[effort].label}`}
+      trigger={<Meter level={effort} />}
+      panelClass="w-[320px]"
     >
-      {confirming ? (
-        <div className="p-2">
-          <div className="text-[13px] font-medium text-fg">Turn on AutoResearch in this chat?</div>
-          <div className="mt-1.5 space-y-1.5 text-xs leading-relaxed text-fg-muted">
-            <p>
-              The agent works on its own toward the project's research goal: it proposes an idea, edits the code, launches a run,
-              keeps or discards it by the goal metric, and repeats, up to the experiment budget on the Research page.
-            </p>
-            <p>
-              With Auto permissions, edits inside the project and runs of a project script (like <code className="rounded-md bg-surface-2 px-1 font-mono text-[11px] text-fg-muted">python train.py</code>) go
-              ahead without asking; in a local project those runs execute code the agent wrote on this PC. Shell commands and other run
-              commands still ask. Kaggle GPUs are used only if you allowed them there.
-            </p>
-          </div>
-          <div className="mt-3 flex justify-end gap-1.5">
-            <Button size="sm" variant="ghost" autoFocus onClick={() => setConfirming(false)}>Cancel</Button>
-            <Button size="sm" variant="primary" onClick={() => { rememberAr(chatId); onAutoresearch(true); setConfirming(false); }}>
-              Turn on AutoResearch
-            </Button>
-          </div>
-        </div>
-      ) : (
-        <div className="px-2 pb-2 pt-1.5">
-          <div className="flex items-start gap-5">
-            <div className="min-w-0 flex-1">
-              <div className="mb-1.5 text-xs font-medium text-fg-subtle">Effort</div>
-              <EffortSlider value={effort} onChange={pick} disabled={disabled} />
-            </div>
-            {!hideAutoresearch && <div className="flex w-[112px] shrink-0 flex-col gap-1.5">
-              <Tooltip content={AUTORESEARCH_HINT} side="bottom" align="end" suppress={planMode} className="self-start">
-                <span className="text-xs font-medium text-fg-subtle">AutoResearch</span>
-              </Tooltip>
-              <label className={cn("flex h-5 items-center gap-2", (disabled || planMode) ? "cursor-default" : "cursor-pointer")}>
-                <Toggle checked={arOn} onChange={toggleAr} label="AutoResearch" disabled={disabled || planMode} />
-                <span className={cn("text-xs", arOn ? "font-medium text-fg" : "text-fg-subtle")}>{arOn ? "On" : "Off"}</span>
-              </label>
-            </div>}
-          </div>
-          <p className="mt-3.5 text-xs leading-snug text-fg-muted">{EFFORT_INFO[effort].hint}</p>
-          {planMode && <p className="mt-1.5 text-xs leading-snug text-fg-subtle">AutoResearch is paused in Plan mode.</p>}
-        </div>
-      )}
+      <div className="px-2 pb-2 pt-1.5">
+        <div className="mb-1.5 text-xs font-medium text-fg-subtle">Effort</div>
+        <EffortSlider value={effort} onChange={pick} disabled={disabled} />
+        <p className="mt-3.5 text-xs leading-snug text-fg-muted">{EFFORT_INFO[effort].hint}</p>
+      </div>
     </Popover>
     </Tooltip>
   );

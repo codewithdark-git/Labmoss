@@ -11,7 +11,8 @@ import { useApp } from "../../lib/store";
 import { useOpenChatFeed } from "../../lib/openChatFeed";
 import { isEdit, type ToolPart } from "../../lib/steps";
 import UndoEdits from "../UndoEdits";
-import { editOf, normPath, projectPath } from "./toolView";
+import { midPath, syntaxErrorOf } from "../../lib/chatFacts";
+import { editOf, madeFile, normPath, projectPath, turnCounts } from "./toolView";
 
 const doneEdits = (m: Message) =>
   m.parts.filter((p): p is ToolPart => p.type === "tool" && p.status === "done" && isEdit(p.name) && !!editOfPath(p));
@@ -53,7 +54,7 @@ function chatVersions(messages: Message[], paths: Set<string>): Map<string, File
       if (!paths.has(path)) continue;
       const list = out.get(path) ?? [];
       const prev = list[list.length - 1]?.content;
-      const created = /^Created /.test(p.output ?? "");
+      const created = madeFile(p);
       list.push({
         id: p.id,
         messageId: m.id,
@@ -103,21 +104,20 @@ function FileArtifact({ path, versions, turnLatest }: { path: string; versions: 
 }
 
 /** The files a finished turn changed: cards for files written whole, then the list with Undo. */
-export function TurnFiles({ message, chatId, undoable }: { message: Message; chatId: string; undoable: boolean }) {
+export function TurnFiles({ message, chatId, undoable, undone }: { message: Message; chatId: string; undoable: boolean; undone: boolean }) {
   const edits = useMemo(() => doneEdits(message), [message]);
 
   const files = useMemo<ChangedFile[]>(() => {
+    const counts = turnCounts(message.parts);
     const by = new Map<string, ChangedFile>();
     for (const p of edits) {
-      const e = editOf(p);
-      const path = normPath(e.path);
-      const f: ChangedFile = by.get(path) ?? { path, status: /^Created /.test(p.output ?? "") ? "added" : "modified", additions: 0, deletions: 0 };
-      f.additions += e.additions;
-      f.deletions += e.deletions;
-      by.set(path, f);
+      const path = editOfPath(p);
+      if (!by.has(path)) by.set(path, { path, status: madeFile(p) ? "added" : "modified", ...(counts.get(path) ?? { additions: 0, deletions: 0 }) });
     }
     return [...by.values()];
-  }, [edits]);
+  }, [edits, message]);
+  // Only the last edit of a file says how it is now.
+  const broken = useMemo(() => [...new Map(edits.map((p) => [editOfPath(p), syntaxErrorOf(p)]))].filter((x): x is [string, string] => !!x[1]), [edits]);
 
   // One card per file this turn wrote whole, on its latest version from this turn.
   const written = useMemo(() => {
@@ -148,9 +148,12 @@ export function TurnFiles({ message, chatId, undoable }: { message: Message; cha
         files={files}
         defaultValue={null}
         onOpen={(path) => { const rel = projectPath(path); if (rel) useApp.getState().openFile(rel); }}
-        actions={undoable ? <UndoEdits chatId={chatId} messageId={message.id} /> : undefined}
+        actions={undoable ? <UndoEdits chatId={chatId} messageId={message.id} undone={undone} /> : undefined}
         className="max-w-xl"
       />
+      {broken.map(([path, error]) => (
+        <p key={path} className="max-w-xl px-3.5 text-xs leading-relaxed text-danger [overflow-wrap:anywhere]"><span className="font-mono" title={path}>{midPath(path)}</span>: {error}</p>
+      ))}
     </div>
   );
 }

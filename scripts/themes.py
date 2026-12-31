@@ -56,15 +56,16 @@ def theme(name, dark):
     s = lambda l, k=1.0: color(l, c*k, h)
     if dark:
         t = {"chrome": s(.165), "chrome-hover": s(.215, 1.2), "chrome-selected": s(.255, 1.6), "bg": s(.2), "surface": s(.22), "surface-2": s(.26, 1.1),
-             "surface-3": s(.32, 1.2), "raised": s(.24), "border": s(.29, 1.1), "border-strong": s(.36, 1.2), "fg": s(.94, .6), "fg-muted": s(.75, 1.0)}
+             "surface-3": s(.32, 1.2), "raised": s(.24), "border": s(.29, 1.1), "border-strong": s(.36, 1.2), "fg": s(.94, .6), "fg-muted": s(.79, 1.0)}
         up = 1
     else:
         t = {"chrome": s(.955), "chrome-hover": s(.925, 1.3), "chrome-selected": s(.895, 2.0), "bg": s(.99, .4), "surface": "#ffffff", "surface-2": s(.957, .9),
-             "surface-3": s(.92, 1.1), "raised": "#ffffff", "border": s(.905, .9), "border-strong": s(.85, 1.1), "fg": s(.22, 1.2), "fg-muted": s(.45, 1.3)}
+             "surface-3": s(.92, 1.1), "raised": "#ffffff", "border": s(.905, .9), "border-strong": s(.85, 1.1), "fg": s(.22, 1.2), "fg-muted": s(.42, 1.3)}
         up = -1
     on = [t["bg"], t["surface-2"], t["chrome"]]
     pick = lambda l, k, hue, want=4.5: reach(l, k, hue, on, want, .004*up)
-    t["fg-subtle"] = pick(.58 if dark else .58, c*1.1, h, 4.0)
+    # Times, results and field help are written in it, so it has to read like any other small text.
+    t["fg-subtle"] = pick(.58, c*1.1, h)
     t["accent"] = pick(.78 if dark else .52, ac, ah)
     t["accent-2"] = pick(.8 if dark else .55, ac*.8, h2, 3.0)
     t["accent-fg"] = color(.18, .03, ah) if dark else "#ffffff"

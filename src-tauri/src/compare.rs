@@ -37,7 +37,7 @@ fn is_name(s: &str) -> bool {
 }
 
 /// Named settings of a command (`--lr 3e-4`, `--lr=3e-4`, `lr=3e-4`, `--amp`) and its other words by position.
-fn settings(command: &str) -> BTreeMap<String, String> {
+pub(crate) fn settings(command: &str) -> BTreeMap<String, String> {
     let w = words(command);
     let mut out = BTreeMap::new();
     let (mut i, mut free) = (0, 0);
@@ -102,6 +102,33 @@ pub fn lower_is_better(metric: &str) -> bool {
     ["loss", "err", "perplex", "ppl", "mse", "mae", "rmse", "wer", "cer", "fid", "nll", "bpd", "bpc", "distance", "regret"].iter().any(|w| m.contains(w))
 }
 
+/// A configuration value that a script logs next to its results: more or less of it is never "better".
+pub fn is_setting(key: &str) -> bool {
+    let k = key.to_lowercase();
+    if crate::health::is_loss(&k) {
+        return false;
+    }
+    let w: Vec<&str> = k.split(['_', '/', '-', '.', ' ']).filter(|w| !w.is_empty()).collect();
+    let has = |x: &str| w.contains(&x);
+    let pair = |a: &str, b: &str| w.windows(2).any(|p| p[0] == a && p[1] == b);
+    let size = ["len", "length", "size", "frames", "seconds", "tokens"].iter().any(|x| has(x));
+    has("lr") || pair("learning", "rate") || has("learningrate")
+        || has("wd") || pair("weight", "decay") || has("warmup") || has("seed") || has("momentum") || has("dropout")
+        || has("bs") || has("batchsize") || (has("batch") && size)
+        || (size && ["clip", "max", "seq", "sequence", "context", "block"].iter().any(|x| has(x)))
+        || matches!(k.as_str(), "maxlen" | "seqlen") || pair("grad", "clip") || pair("clip", "grad") || (has("max") && has("grad") && has("norm"))
+        // Where the run was, not how well it did. "stage2_acc" is a result of a stage.
+        || w.last().is_some_and(|l| matches!(*l, "step" | "steps" | "epoch" | "epochs" | "stage" | "phase" | "iteration" | "iter"))
+}
+
+/// The same for these runs: also every name that one of their commands sets, when it is not a loss or a score.
+fn is_setting_of(key: &str, commands: &[&str]) -> bool {
+    let plain = |s: &str| s.to_lowercase().replace('-', "_");
+    let k = key.to_lowercase();
+    is_setting(key)
+        || (!crate::health::is_loss(&k) && !crate::health::is_score(&k) && commands.iter().any(|c| settings(c).keys().any(|s| plain(s) == plain(key))))
+}
+
 fn num(v: f64) -> String {
     let a = v.abs();
     if a != 0.0 && !(1e-3..1e5).contains(&a) {
@@ -112,7 +139,7 @@ fn num(v: f64) -> String {
     }
 }
 
-/// (last, best) of each metric of a run. `goal` says which way one metric is better, when the project has a goal.
+/// (last, best) of each metric of a run. "Last" is the last one logged, also when its step is lower after a restart. `goal` says which way one metric is better, when the project has a goal.
 type Cells = BTreeMap<String, (f64, f64)>;
 
 fn cells(points: &[compute::MetricPoint], run: &Run, lower: &dyn Fn(&str) -> bool) -> Cells {
@@ -153,8 +180,9 @@ pub fn text(runs: &[(Run, Vec<compute::MetricPoint>)], goal: Option<(&str, bool)
             _ => String::new(),
         };
         let label = compute::run_label(r).map(|l| format!(" \"{l}\"")).unwrap_or_default();
+        let odd = r.facts.as_ref().and_then(crate::health::restart_title).map(|t| format!(" ({t})")).unwrap_or_default();
         let what = if d[i].is_empty() { "same command as the others".to_string() } else { d[i].clone() };
-        out.push_str(&format!("{}. {}{label} [{}{took}] differs in: {what}\n", i + 1, r.id, r.status));
+        out.push_str(&format!("{}. {}{label} [{}{took}] differs in: {what}{odd}\n", i + 1, r.id, r.status));
     }
     if d.iter().all(String::is_empty) {
         out.push_str("The commands are the same: any difference comes from the code or from chance (seed, data order).\n");
@@ -166,7 +194,20 @@ pub fn text(runs: &[(Run, Vec<compute::MetricPoint>)], goal: Option<(&str, bool)
         out.push_str("None of these runs reported metrics.\n");
         return out;
     }
-    out.push_str("\nMetrics (last value; best of the run in brackets when it differs):\n");
+    // The project's goal is a result, whatever it is called.
+    let (config, keys): (Vec<&String>, Vec<&String>) = keys.into_iter().partition(|k| goal.is_none_or(|(m, _)| m != k.as_str()) && is_setting_of(k, &commands));
+    if !config.is_empty() {
+        out.push_str("\nSettings the scripts logged (value at the end; not results, so no run is better):\n");
+        for k in config.iter().take(MAX_METRICS) {
+            let row: Vec<String> = all.iter().enumerate().map(|(i, c)| format!("{}: {}", i + 1, c.get(*k).map_or("-".into(), |(last, _)| num(*last)))).collect();
+            out.push_str(&format!("- {k}: {}\n", row.join(", ")));
+        }
+    }
+    if keys.is_empty() {
+        out.push_str("None of these runs reported a result.\n");
+        return out;
+    }
+    out.push_str("\nMetrics (value when the run ended; best of the run in brackets when it differs):\n");
     for k in keys.iter().take(MAX_METRICS) {
         let low = lower(k);
         let bests: Vec<(usize, f64)> = all.iter().enumerate().filter_map(|(i, c)| c.get(*k).map(|(_, b)| (i, *b))).collect();
@@ -220,6 +261,26 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_has_no_winner() {
+        for k in ["lr", "learning_rate", "train/lr", "encoder_lr", "step", "epoch", "stage", "clip_len", "max_len", "batch_size", "warmup_steps", "weight_decay", "seed", "max_grad_norm"] {
+            assert!(is_setting(k), "{k}");
+        }
+        for k in ["loss", "val_loss", "stage_loss", "epoch_loss", "acc", "stage2_acc", "clip_score", "step_time", "f1", "reward"] {
+            assert!(!is_setting(k), "{k}");
+        }
+        let run = |id: &str, cmd: &str| -> Run {
+            serde_json::from_value(serde_json::json!({"id": id, "projectId": "p", "backend": "local", "command": cmd, "status": "succeeded", "handle": {}, "metrics": {}, "gpu": false, "createdAt": 0})).unwrap()
+        };
+        // Steps that go back: the last value logged counts.
+        let pts = |lr: f64, end: f64| [(900.0, "loss", 0.55), (900.0, "lr", lr), (900.0, "width", lr), (0.0, "loss", end), (0.0, "lr", lr)]
+            .map(|(step, k, value)| compute::MetricPoint { step, key: k.into(), value, t: 0 }).to_vec();
+        let t = text(&[(run("run_a", "t --width 1e-3"), pts(1e-3, 0.8)), (run("run_b", "t --width 3e-4"), pts(3e-4, 0.9))], None);
+        assert!(t.contains("- lr: 1: 0.001, 2: 3.000e-4\n") && t.contains("- width: 1: 0.001, 2: 3.000e-4\n"), "{t}");
+        assert!(t.contains("- loss: 1: 0.8 [0.55], 2: 0.9 [0.55]\n"), "{t}");
+        assert!(!t.contains("higher is better"), "{t}");
+    }
+
+    #[test]
     fn the_better_run_is_named_per_metric() {
         let run = |id: &str, cmd: &str| Run {
             id: id.into(),
@@ -237,6 +298,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            facts: None,
         };
         let pts = |v: &[(&str, f64)]| v.iter().enumerate().map(|(i, (k, x))| compute::MetricPoint { step: i as f64, key: k.to_string(), value: *x, t: 0 }).collect::<Vec<_>>();
         let a = (run("run_a", "python t.py --lr 0.1"), pts(&[("val_loss", 0.9), ("val_loss", 0.4), ("val_loss", 0.5), ("acc", 0.7)]));

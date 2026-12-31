@@ -1,7 +1,7 @@
 // Chats: the open chat's transcript and composer. The chat's title and actions live in the top bar
 // (components/TopBar.tsx); model, permissions and tool approvals live in the composer.
 import { openModelPicker } from "../components/ModelPicker";
-import { Activity, BookOpen, Bug, Database, FileText, Rocket, SlidersHorizontal, Trophy, type LucideIcon } from "lucide-react";
+import { Activity, BookOpen, Bug, Database, FileText, GitCompare, NotebookPen, Rocket, RotateCw, SlidersHorizontal, Trophy, type LucideIcon } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TriangleAlert, Pause, Plus } from "lucide-react";
 import {
@@ -9,8 +9,11 @@ import {
 } from "../lib/api";
 import { LOCAL_AGENTS_ENABLED } from "../lib/features";
 import { useApp } from "../lib/store";
-import { useChats, type SubAgentWork } from "../lib/chats";
-import { isBusy, useChatStatus } from "../lib/status";
+import { useChats, type SubAgentWork, type WorkStep } from "../lib/chats";
+import { workSummary } from "../lib/jobs";
+import { describeTool } from "../components/chat/toolView";
+import { JobHeader } from "../components/mission/JobHeader";
+import { isWorking, useChatStatus } from "../lib/status";
 import { agentLabel } from "../lib/labels";
 import { Button, EmptyState, ErrorNote, MissingProviderNotice, Notice, Skeleton, cn, FOCUS_RING } from "../components/ui";
 import MessageView, { planItems } from "../components/MessageView";
@@ -20,9 +23,16 @@ import { Conversation, ConversationContent } from "@/components/ui/chatcn/conver
 import { ScrollToBottom } from "@/components/ui/chatcn/scroll-to-bottom";
 import { EmptyState as ChatEmptyState } from "@/components/ui/chatcn/empty-state";
 import { Suggestion, Suggestions } from "@/components/ui/chatcn/suggestions";
-import { ShimmerText } from "@/components/ui/chatcn/shimmer-text";
 import { useOpenChatFeed } from "../lib/openChatFeed";
 import type { ToolPart } from "../components/ApprovalBar";
+import { QueuedMessages } from "@/components/ui/chatcn/queued-messages";
+import { PlanStrip } from "../components/PlanChecklist";
+import { RunNext } from "../components/chat/RunNext";
+import { lastRunOf } from "../lib/chatFacts";
+import { launchedRun } from "../lib/steps";
+import { lastSentIn, noteSend, noteStop, useChatQueue, useQueue } from "../lib/messageQueue";
+import { HELD_TEXT } from "../lib/queueRules";
+import { projectSuggestions, type SuggestionKind } from "../lib/suggestions";
 
 interface Example { title: string; prompt: string; icon: LucideIcon }
 const EXAMPLES: Example[] = [
@@ -38,6 +48,13 @@ const INTERN_EXAMPLES: Example[] = [
   { title: "Pick the right dataset", icon: Database, prompt: "Find three Hub datasets for sentiment analysis, inspect their columns and sizes, and recommend one for this project." },
   { title: "Beat my best result", icon: Trophy, prompt: "Look at the research memory, propose the next experiment most likely to beat our best result, and run it." },
 ];
+
+const IDEA_ICONS: Record<SuggestionKind, LucideIcon> = {
+  continue: RotateCw, explain: Bug, notes: NotebookPen, readme: BookOpen, compare: GitCompare, code: BookOpen,
+};
+
+/** The Work panel opened by itself once already. */
+let workShown = false;
 
 /** Last known message count per chat, so reopening a chat picks its layout before the transcript loads. */
 const knownCounts = new Map<string, number>();
@@ -121,7 +138,7 @@ export default function ChatPage() {
   const chat = useMemo(() => chats?.find((c) => c.id === chatId) ?? null, [chats, chatId]);
   const status = useChatStatus(chatId);
   // A turn is running if we started it here or the backend says so (notice turns start on their own).
-  const isRunning = !!chatId && (running.has(chatId) || isBusy(status?.state));
+  const isRunning = !!chatId && (running.has(chatId) || isWorking(status));
 
   const loadChats = useCallback(async () => {
     if (projectId) await useChats.getState().load(projectId);
@@ -227,11 +244,17 @@ export default function ChatPage() {
   const heard = new Set(messages?.[messages.length - 1]?.parts.flatMap((p) => (p.type === "said" ? [p.id] : [])));
   const unread = (chatId ? waiting[chatId] ?? [] : []).filter((w) => !heard.has(w.id));
 
+  const queue = useChatQueue(chatId);
   // The last message sent, so a failed turn can be retried without retyping it.
-  const sentIn = useRef<Record<string, string>>({});
-  const lastSent = { get current() { return (chatId && sentIn.current[chatId]) || ""; }, set current(t: string) { if (chatId) sentIn.current[chatId] = t; } };
-  const send = async (text: string): Promise<boolean> => {
+  const lastSent = (chatId && lastSentIn[chatId]) || "";
+  /** Every message goes out through here, and only from something the user did: a key, a click. */
+  const send = async (text: string, after = false): Promise<boolean> => {
     if (!chatId) return false;
+    if (isRunning && (after || !chat || !isBuiltinAgent(chat.agent))) {
+      // Kept here until the turn ends, so it can still be changed.
+      useQueue.getState().add(chatId, text);
+      return true;
+    }
     if (isRunning) {
       try {
         const id = await api.say(chatId, text);
@@ -245,7 +268,7 @@ export default function ChatPage() {
         return false;
       }
     }
-    lastSent.current = text;
+    noteSend(chatId, text);
     setTurnError(null);
     setActionError(null);
     useChats.getState().setRunning(chatId, true);
@@ -263,7 +286,7 @@ export default function ChatPage() {
   // A failed send leaves its text and files in the box; once the retry goes through, the composer
   // clears them (only if the box still holds that message), so nothing is sent twice.
   const retry = async () => {
-    const text = lastSent.current;
+    const text = lastSent;
     if (!text || isRunning || !chatId) return;
     const id = chatId;
     if (await send(text)) useComposerBridge.getState().markSent(id, text);
@@ -280,17 +303,29 @@ export default function ChatPage() {
       action={
         <span className="flex gap-2">
           {modelFailed && chat && isBuiltinAgent(chat.agent) && <Button size="sm" variant="primary" disabled={isRunning} onClick={openModelPicker}>Choose another model</Button>}
-          {lastSent.current && <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => void retry()}>Retry</Button>}
+          {lastSent && <Button size="sm" variant="secondary" disabled={isRunning} onClick={() => void retry()}>Retry</Button>}
         </span>
       }
     >
-      {errorShown ? (modelFailed ? "This chat needs a model that answers." : "The answer stopped with an error.") : turnError}
+      {errorShown ? (modelFailed ? "This chat needs a model that answers." : "You can send the same message again.") : turnError}
     </Notice>
   );
+
+  /** "Send now" on a queued message: said to the agent that works, else a message of its own. */
+  const sendQueued = async (id: string) => {
+    const item = queue.items.find((q) => q.id === id);
+    if (!item || !chatId) return;
+    const q = useQueue.getState();
+    q.remove(chatId, id);
+    if (await send(item.text)) q.hold(chatId, null);
+    else q.set(chatId, [item, ...(useQueue.getState().byChat[chatId]?.items ?? [])]);
+  };
 
   /** Asks the backend to stop the turn; false when it could not (the composer lets Stop be pressed again). */
   const stop = async (): Promise<boolean> => {
     if (!chatId) return false;
+    // Noted before the turn can end: what is queued waits for the user then.
+    noteStop(chatId);
     try { await api.stopTurn(chatId); return true; } catch (e) { setActionError(`Could not stop: ${errText(e)}`); return false; }
   };
 
@@ -313,10 +348,16 @@ export default function ChatPage() {
     if (!chatId || !messages) { setWork(null); return; }
     let plan: ReturnType<typeof planItems> = [];
     const subAgents: SubAgentWork[] = [];
+    const steps: WorkStep[] = [];
     for (const m of messages) {
       for (const p of m.parts) {
         if (p.type !== "tool") continue;
         if (p.name === "update_plan" && p.status !== "error") plan = planItems(p as ToolPart);
+        if (p.name !== "update_plan" && p.status !== "pending_approval") {
+          const now = p.status === "running" && isRunning;
+          const [verb, what] = describeTool(p.name, p.input, now);
+          steps.push({ id: p.id, verb, what, state: now ? "running" : p.status === "error" || p.status === "denied" ? "failed" : "done", at: p.endedAt ?? p.startedAt ?? null });
+        }
         if (p.name === "delegate") {
           let a: { agent?: string; task?: string } = {};
           try { a = JSON.parse(p.input || "{}"); } catch { /* partial input while streaming */ }
@@ -325,14 +366,27 @@ export default function ChatPage() {
         }
       }
     }
-    setWork({ chatId, plan, subAgents: subAgents.slice(-20).reverse(), live: isRunning });
+    setWork({ chatId, plan, subAgents: subAgents.slice(-20).reverse(), live: isRunning, steps: steps.slice(-6).reverse(), summary: workSummary(messages) });
   }, [messages, chatId, isRunning]);
   useEffect(() => () => useChats.getState().setWork(null), []);
+
+  // The first job that starts opens the Work panel, where there is room and no other tab is in use. Closing
+  // it is remembered until Labmoss closes.
+  // The plan is in the panel then, unless one of its pages is open.
+  const planInPanel = useApp((s) => s.panel === "tasks" && !s.page);
+  useEffect(() => {
+    if (!isRunning || workShown || window.innerWidth < 1200) return;
+    workShown = true;
+    if (useApp.getState().panel === null) useApp.getState().openPanel("tasks");
+  }, [isRunning]);
 
   // Buttons of a proposed plan card: Run switches Plan to Auto and starts; Revise prefills the box.
   const planAction = useChats((s) => s.planAction);
   useEffect(() => {
-    if (!planAction || planAction.chatId !== chatId || !chat) return;
+    if (!planAction) return;
+    // A click meant for a chat that is not open is dropped: kept, it would run when that chat opens.
+    if (planAction.chatId !== chatId) { useChats.setState({ planAction: null }); return; }
+    if (!chat) return;
     // Taken once: a click that stayed in the store would run the plan again each time this page opens.
     useChats.setState({ planAction: null });
     if (planAction.kind === "revise") {
@@ -354,7 +408,7 @@ export default function ChatPage() {
           setActionError(`Could not switch to Auto: ${errText(e)}`);
           return;
         }
-        if (arWasOn) setPlanNote("Running the plan in Auto with AutoResearch off. Turn AutoResearch on from the effort menu to keep iterating after it.");
+        if (arWasOn) setPlanNote("Running the plan in Auto with AutoResearch off. Turn AutoResearch on next to the effort menu to keep iterating after it.");
       }
       await send("Run the plan you proposed above, step by step. Keep the plan checklist current with update_plan.");
     })();
@@ -363,18 +417,14 @@ export default function ChatPage() {
 
   const last = messages?.[messages.length - 1];
   const waitingFirstToken = isRunning && (!last || last.role === "user");
-  // One "thinking" cue, in the transcript: trailing dots while nothing in the live message shows
-  // progress itself (a running step, live reasoning or streaming text already does).
+  // Trailing dots where the next words will come, while nothing in the live message shows progress itself
+  // (a running step, live reasoning or streaming text already does). What it does is in the job header.
   const lastShowsProgress = !!last && last.role !== "user" && !last.hidden && (
     last.parts.some((p) => p.type === "tool" && (p.status === "running" || p.status === "pending_approval"))
     || (() => { const t = last.parts[last.parts.length - 1]; return !!t && (t.type === "text" || t.type === "reasoning") && !!t.text.trim(); })()
   );
   const showThinking = isRunning && !!messages && status?.state !== "waiting_run" && status?.state !== "waiting_approval"
     && (waitingFirstToken || !lastShowsProgress);
-  // What the agent is doing while nothing streams, in the backend's words ("Running run_shell", "2 sub-agents
-  // working", "Reconnecting", "train.py: no output for 5 min"), else plain "Thinking".
-  const waitLabel = (status?.state === "thinking" || status?.state === "running_tools") && status.message?.trim()
-    ? status.message.trim() : "Thinking";
   useEffect(() => { if (chatId && messages) knownCounts.set(chatId, messages.length); }, [chatId, messages]);
   const draft = (chatId && drafts[chatId]) || "";
   const setDraft = (s: string) => { if (chatId) setDrafts((d) => ({ ...d, [chatId]: s })); };
@@ -387,6 +437,31 @@ export default function ChatPage() {
   const known = chatId ? knownCounts.get(chatId) : undefined;
   const probablyEmpty = !!chat && (known != null ? known === 0 : chat.createdAt === chat.updatedAt || chat.title === "New chat");
   const empty = !isRunning && !msgError && (messages ? messages.length === 0 : probablyEmpty);
+  // The plan of the turn that runs, kept in view above the message box.
+  const livePlan = useMemo(() => {
+    if (!isRunning || !last || last.role === "user") return [];
+    const p = last.parts.filter((x): x is ToolPart => x.type === "tool" && x.name === "update_plan" && x.status !== "error").pop();
+    return p ? planItems(p) : [];
+  }, [isRunning, last]);
+  const nextRun = useMemo(() => (!isRunning && messages ? lastRunOf(messages) : null), [isRunning, messages]);
+
+  // What a new chat suggests, read from the project when the page shows it. Null until it is known.
+  const [ideas, setIdeas] = useState<Example[] | null>(null);
+  const interned = chat?.agent === "mlintern";
+  useEffect(() => {
+    setIdeas(null);
+    if (!empty || !projectId) return;
+    let alive = true;
+    // One agent does both: code and ML starters, interleaved (old ML Intern chats lead with ML).
+    const general = interned ? INTERN_EXAMPLES : EXAMPLES.flatMap((ex, i) => (INTERN_EXAMPLES[i] ? [ex, INTERN_EXAMPLES[i]] : [ex])).slice(0, 4);
+    Promise.all([api.listRuns(projectId).catch(() => []), api.listDir(projectId, "").catch(() => [])]).then(([runs, files]) => {
+      if (!alive) return;
+      const own = projectSuggestions(runs, files.filter((f) => !f.dir).map((f) => f.name));
+      setIdeas(own.length ? own.map((s) => ({ title: s.title, prompt: s.prompt, icon: IDEA_ICONS[s.kind] })) : files.length ? EXAMPLES.slice(0, 1) : general);
+    });
+    return () => { alive = false; };
+  }, [empty, projectId, interned]);
+
   const notes = chat && (
     <>
       {noProviders && (
@@ -413,12 +488,12 @@ export default function ChatPage() {
     if (chats === null && !listError) {
       return (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="mx-auto w-full max-w-[760px] flex-1 px-8 pt-8"><TranscriptSkeleton /></div>
+          <div className="mx-auto w-full max-w-[760px] flex-1 px-6 pt-8"><TranscriptSkeleton /></div>
         </div>
       );
     }
     return (
-      <div className="flex min-h-0 flex-1 items-center justify-center px-8">
+      <div className="flex min-h-0 flex-1 items-center justify-center px-6">
         {chats === null ? (
           <div className="w-full max-w-[480px]"><ErrorNote error={listError} /></div>
         ) : (
@@ -434,20 +509,16 @@ export default function ChatPage() {
     );
   }
 
-  // One agent does both: code and ML suggestions, interleaved (old ML Intern chats lead with ML).
-  const examples = chat.agent === "mlintern"
-    ? INTERN_EXAMPLES
-    : EXAMPLES.flatMap((ex, i) => (INTERN_EXAMPLES[i] ? [ex, INTERN_EXAMPLES[i]] : [ex])).slice(0, 4);
-
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {!empty && project && <JobHeader key={chat.id} chat={chat} project={project} running={isRunning} />}
       {/* chatcn's stick-to-bottom: follows while at the bottom, lets go on the first scroll up, and
           brings a newly sent question near the top. Keyed so a loaded transcript starts at its end. */}
       <Conversation key={`${chat.id}:${messages ? "on" : "off"}`} anchor="[data-lf-turn=user]" className="min-h-0 flex-1">
         <ConversationContent
           label="Transcript"
           viewportClassName="[scrollbar-gutter:stable_both-edges]"
-          className={cn("max-w-[760px] px-8 pt-8 sm:px-8", empty ? "min-h-full animate-lf-rise justify-end gap-3 pb-7" : "gap-6 pb-8")}
+          className={cn("max-w-[760px] px-6 pt-8", empty ? "min-h-full animate-lf-rise justify-end gap-3 pb-7" : "gap-6 pb-8")}
         >
           {empty ? (
             <>
@@ -490,11 +561,12 @@ export default function ChatPage() {
                 </Fragment>
               ))}
               {showThinking && (
-                <div className="flex h-6 min-w-0 animate-lf-fade items-center text-[13px]" role="status" aria-live="polite">
-                  <ShimmerText className="max-w-full truncate font-normal">{waitLabel}</ShimmerText>
+                <div aria-hidden className="flex h-6 animate-lf-fade items-center gap-1.5 pl-0.5">
+                  {[0, 1, 2].map((i) => <span key={i} style={{ animationDelay: `${i * 180}ms` }} className="size-1.5 rounded-full bg-fg-subtle motion-safe:animate-pulse" />)}
                 </div>
               )}
               {turnNote}
+              {nextRun && <RunNext key={nextRun} runId={nextRun} chatId={chat.id} carded={!!last?.parts.some((p) => p.type === "tool" && launchedRun(p) === nextRun)} />}
               {status?.state === "paused" && !isRunning && messages && (
                 <Notice
                   tone="neutral"
@@ -502,7 +574,7 @@ export default function ChatPage() {
                   icon={<Pause />}
                   action={<Button size="sm" variant="secondary" onClick={() => void send("Continue from where you stopped.")}>Continue</Button>}
                 >
-                  <span className="text-fg">Paused.</span> {status.message ? `${status.message}. ` : ""}Nothing runs until you continue.
+                  {status.message ? `${status.message.replace(/\.$/, "")}. ` : ""}Nothing goes on until you continue.
                 </Notice>
               )}
               {planNote && <Notice tone="neutral" role="status">{planNote}</Notice>}
@@ -514,6 +586,23 @@ export default function ChatPage() {
       </Conversation>
 
       <div className={empty ? "flex min-h-0 flex-1 flex-col" : "shrink-0"}>
+        {((livePlan.length > 0 && !planInPanel) || queue.items.length > 0) && (
+          <div className="px-6">
+            <div className="mx-auto max-w-[760px] space-y-2">
+              {livePlan.length > 0 && !planInPanel && <PlanStrip key={chat.id} items={livePlan} />}
+              {queue.items.length > 0 && (
+                <QueuedMessages
+                  key={chat.id}
+                  items={queue.items.map((q) => ({ ...q, mode: "after-run" as const }))}
+                  onItemsChange={(items) => useQueue.getState().set(chat.id, items.map(({ id, text }) => ({ id, text })))}
+                  onSendNow={!isRunning || isBuiltinAgent(chat.agent) ? (id) => void sendQueued(id) : undefined}
+                  hint={queue.held ? HELD_TEXT[queue.held] : isRunning ? "Sent when the agent finishes." : "Send it when you are ready."}
+                  className="max-h-48 overflow-y-auto"
+                />
+              )}
+            </div>
+          </div>
+        )}
         <Composer
           chat={chat}
           project={project}
@@ -533,11 +622,11 @@ export default function ChatPage() {
           centered={empty}
         />
         {empty && (
-          <div className="mx-auto w-full max-w-[760px] animate-lf-fade px-8 pb-8">
+          <div className="mx-auto w-full max-w-[760px] animate-lf-fade px-6 pb-8">
             {(turnError || actionError) && <div className="mb-3 space-y-2">{turnNote}<ErrorNote error={actionError} /></div>}
             {/* Starters go into the box (after anything typed), never straight to the agent. */}
-            <Suggestions variant="cards" label="Suggestions" className="px-1 [&>[role=group]]:-mx-1">
-              {examples.map((ex) => (
+            {ideas && <Suggestions variant="cards" label="Suggestions" className="px-1 [&>[role=group]]:-mx-1">
+              {ideas.map((ex) => (
                 <Suggestion
                   key={ex.prompt}
                   icon={<ex.icon aria-hidden />}
@@ -549,7 +638,7 @@ export default function ChatPage() {
                   {ex.title}
                 </Suggestion>
               ))}
-            </Suggestions>
+            </Suggestions>}
           </div>
         )}
       </div>

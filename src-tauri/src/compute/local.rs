@@ -6,6 +6,10 @@
 //! concurrently and appended to the run log in ~200 ms batches (whole lines, so
 //! `::lf::` metric lines are never split). Receipts in the run dir follow the
 //! runner protocol: `started`, then `exit.json` written atomically.
+//!
+//! A run belongs to its own background process (`run_host`), so it goes on when Labmoss closes and
+//! `watch` connects to it again. Only when that process cannot be started does the run live inside
+//! Labmoss, like the commands `run_shell` moved to the background, and end with it.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::compute::{self, resources, Run, RunPatch};
 use crate::db::{self, Project};
 use crate::proc;
+use crate::run_host::{self, write_atomic, Exit};
 use crate::state::SharedState;
 use crate::shell;
 
@@ -208,6 +213,13 @@ pub async fn free_disk_async(path: &Path) -> Option<u64> {
     tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || free_disk(&p))).await.ok()?.ok()?
 }
 
+/// A run deleted while it was starting: the checks and their log lines made its folder again.
+fn clear_deleted(st: &SharedState, id: &str) {
+    if compute::valid_run_id(id) && compute::is_deleted(st, id) {
+        let _ = std::fs::remove_dir_all(st.run_dir(id));
+    }
+}
+
 /// Start the process and hand it to the supervisor.
 async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> anyhow::Result<()> {
     let cwd = PathBuf::from(&project.path);
@@ -227,28 +239,13 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         ),
     }
     let plan = shell::plan(&run.command, run.handle.get("shell").and_then(|s| s.as_str())).map_err(|e| anyhow::anyhow!(e))?;
-    let mut cmd = shell::command(&plan, &dir.join("command.ps1")).map_err(|e| anyhow::anyhow!(e))?;
-    shell::set_env(&mut cmd, &st, &cwd).await;
-    if run.handle.get("noTokens").and_then(|v| v.as_bool()) == Some(true) {
+    let no_tokens = run.handle.get("noTokens").and_then(|v| v.as_bool()) == Some(true);
+    if no_tokens {
         compute::append_log(&app, &st, &run.id, "[labmoss] the agent started this run without asking, so it does not get your Hugging Face or Kaggle tokens\n");
-    } else {
-        cmd.envs(shell::account_env(&st));
     }
-    cmd.current_dir(&cwd)
-        .env("LF_RUN_ID", &run.id)
-        .env("LF_OUT", &dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(false);
     if let Some((path, step)) = crate::resume::of(&run) {
         compute::append_log(&app, &st, &run.id, &format!("[labmoss] continuing from step {step}: {path}\n"));
-        cmd.env("LF_RESUME_FROM", path).env("LF_START_STEP", step.to_string());
     }
-    if !run.gpu {
-        cmd.env("CUDA_VISIBLE_DEVICES", "-1");
-    }
-
     compute::append_log(
         &app,
         &st,
@@ -266,11 +263,35 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
     // Stopped, given up on or deleted during the snapshot or the checks: start nothing.
     if !compute::is_live(&st, &run.id) {
         CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+        clear_deleted(&st, &run.id);
         return Ok(());
     }
+    let host = start_host(&app, &st, &run, &cwd, &dir, &plan).await;
+    // Stopped while its own process was starting.
+    if matches!(host, Err(HostError::NoHost(_))) && (crate::lifecycle::quitting() || !compute::is_live(&st, &run.id)) {
+        CANCEL_REQUESTED.lock().unwrap().remove(&run.id);
+        clear_deleted(&st, &run.id);
+        return Ok(());
+    }
+    match host {
+        Ok(()) => return Ok(()),
+        Err(HostError::Command(e)) => bail!(e),
+        Err(HostError::NoHost(e)) => compute::append_log(
+            &app,
+            &st,
+            &run.id,
+            &format!("[labmoss] this run could not get its own background process ({e:#}), so it ends when Labmoss closes\n"),
+        ),
+    }
+    // It lives in Labmoss from here on, so the next start must not look for its own process.
+    let _ = std::fs::remove_file(dir.join("host.json"));
+    let mut cmd = shell::command(&plan, &dir.join("command.ps1")).map_err(|e| anyhow::anyhow!(e))?;
+    set_run_env(&mut cmd, &st, &run, &cwd, &dir).await;
+    cmd.current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(false);
     let mut child = shell::spawn(&mut cmd, plan.shell).await.map_err(|e| anyhow::anyhow!(e))?;
     let pid = child.id().unwrap_or(0);
     proc::tie_to_app(Some(pid));
+    shell::track(Some(pid));
     let started_at = db::now_ms();
     let token = compute::watcher_token(&st, &run.id);
     // The process is live from here on: problems below are logged, never returned,
@@ -294,7 +315,7 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
         // Stopped in the instant between the check and the start: the supervisor ends the tree.
         Ok(r) if r.is_terminal() => token.cancel(),
         Ok(_) => {}
-        Err(_) if compute::get_run(&st, &run.id).is_err() => token.cancel(),
+        Err(_) if compute::is_deleted(&st, &run.id) => token.cancel(),
         Err(e) => compute::append_log(&app, &st, &run.id, &format!("[labmoss] could not record the run as running: {e:#}\n")),
     }
 
@@ -310,6 +331,394 @@ async fn start(app: AppHandle, st: SharedState, run: Run, project: Project) -> a
     drop(tx);
     supervise(app, st, run.id.clone(), child, pid, token, rx, readers);
     Ok(())
+}
+
+/// What a run's command finds in its environment, tokens included.
+async fn set_run_env(cmd: &mut tokio::process::Command, st: &SharedState, run: &Run, cwd: &Path, dir: &Path) {
+    shell::set_env(cmd, st, cwd).await;
+    if run.handle.get("noTokens").and_then(|v| v.as_bool()) != Some(true) {
+        cmd.envs(shell::account_env(st));
+    }
+    cmd.env("LF_RUN_ID", &run.id).env("LF_OUT", dir);
+    if let Some((path, step)) = crate::resume::of(run) {
+        cmd.env("LF_RESUME_FROM", path).env("LF_START_STEP", step.to_string());
+    }
+    if !run.gpu {
+        cmd.env("CUDA_VISIBLE_DEVICES", "-1");
+    }
+}
+
+// ---------- runs in their own background process ----------
+
+enum HostError {
+    /// The background process did not start and nothing ran.
+    NoHost(anyhow::Error),
+    /// It started, but the command itself could not.
+    Command(String),
+}
+
+/// How long a new background process may take to start its command (a first start is scanned by antivirus).
+const HOST_START: Duration = Duration::from_secs(60);
+
+/// How long one that is still starting may take to end itself.
+const HOST_STOP: Duration = Duration::from_secs(10);
+
+/// Whether the run goes on when Labmoss closes.
+pub fn is_hosted(run: &Run) -> bool {
+    run.handle.get("hosted").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn merged(handle: &serde_json::Value, add: serde_json::Value) -> serde_json::Value {
+    let mut h = if handle.is_object() { handle.clone() } else { serde_json::json!({}) };
+    for (k, v) in add.as_object().into_iter().flatten() {
+        h[k] = v.clone();
+    }
+    h
+}
+
+async fn start_host(app: &AppHandle, st: &SharedState, run: &Run, cwd: &Path, dir: &Path, plan: &shell::Plan) -> Result<(), HostError> {
+    let (data, d) = (st.data_dir.clone(), dir.to_path_buf());
+    // Copies the program the first time, which can take a moment.
+    let cmd = tokio::task::spawn_blocking(move || run_host::command(&data, &d)).await;
+    let mut cmd = cmd.map_err(|e| HostError::NoHost(e.into()))?.map_err(HostError::NoHost)?;
+    set_run_env(&mut cmd, st, run, cwd, dir).await;
+    // Copying the program and reading the environment took a moment.
+    if crate::lifecycle::quitting() || !compute::is_live(st, &run.id) {
+        return Err(HostError::NoHost(anyhow::anyhow!("the run was stopped")));
+    }
+    let mut host = run_host::spawn(&mut cmd, dir, &run_host::Spec::new(&run.id, plan, cwd)).map_err(HostError::NoHost)?;
+    wait_started(&mut host, dir, || compute::is_live(st, &run.id), HOST_STOP).await?;
+    // Deleted in that time, and with it maybe the files that say which process it is: only here it is still known.
+    if compute::is_deleted(st, &run.id) {
+        end_host(&mut host, dir, HOST_STOP).await;
+        let _ = std::fs::remove_dir_all(dir);
+        return Ok(());
+    }
+    let token = compute::watcher_token(st, &run.id);
+    connect(app.clone(), st.clone(), run.id.clone(), token);
+    Ok(())
+}
+
+/// End a background process that this app started, and with it everything it runs.
+async fn end_host(host: &mut tokio::process::Child, dir: &Path, wait: Duration) {
+    let _ = run_host::kill_now(dir);
+    if tokio::time::timeout(wait, host.wait()).await.is_err() {
+        let _ = host.kill().await;
+    }
+}
+
+/// Its own process was started just before Labmoss closed, and is not known as such: it must not go on unseen.
+fn end_unknown_host(dir: &Path) {
+    if dir.join("host.json").exists() {
+        let _ = run_host::kill_now(dir);
+    }
+}
+
+/// Wait until the background process has started its command, or has ended. `live`: the run is still wanted.
+async fn wait_started(host: &mut tokio::process::Child, dir: &Path, live: impl Fn() -> bool, stop_wait: Duration) -> Result<(), HostError> {
+    let since = Instant::now();
+    let mut stopped: Option<Instant> = None;
+    while !dir.join("started").exists() && !dir.join("exit.json").exists() {
+        // Stopped or deleted meanwhile: the process ends itself, or is ended when it does not answer.
+        if stopped.is_none() && !live() {
+            stopped = Some(Instant::now());
+        }
+        // Again when it is gone: deleting a run also removes files from this folder.
+        if stopped.is_some() && !dir.join("kill.request").exists() {
+            let _ = run_host::kill_now(dir);
+        }
+        if stopped.is_some_and(|t| t.elapsed() > stop_wait) {
+            let _ = host.kill().await;
+            return Err(HostError::NoHost(anyhow::anyhow!("the run was stopped")));
+        }
+        let dead = matches!(host.try_wait(), Ok(Some(_)));
+        if dead && !dir.join("started").exists() && !dir.join("exit.json").exists() {
+            return Err(HostError::NoHost(anyhow::anyhow!("it ended at once")));
+        }
+        if since.elapsed() > HOST_START {
+            let _ = host.kill().await;
+            return Err(HostError::NoHost(anyhow::anyhow!("it did not answer within {} s", HOST_START.as_secs())));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if let Some(e) = run_host::read_json::<run_host::Exit>(&dir.join("exit.json")).and_then(|x| x.error) {
+        return Err(HostError::Command(e));
+    }
+    Ok(())
+}
+
+/// Written before a batch of output goes into the log: where the batch ends, and how long the files were.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Batch {
+    next: u64,
+    log: u64,
+    metrics: u64,
+}
+
+fn file_len(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+fn begin_batch(dir: &Path, next: u64) {
+    let b = Batch { next, log: file_len(&dir.join("run.log")), metrics: file_len(&dir.join("metrics.jsonl")) };
+    let _ = write_atomic(&dir.join("output.batch"), &serde_json::to_string(&b).unwrap_or_default());
+}
+
+/// Labmoss ended between writing a batch and noting that it was done: take it out again, since it is read once
+/// more from `offset`. Returns whether something was cut.
+fn undo_half_batch(dir: &Path, offset: u64) -> bool {
+    let Some(b) = run_host::read_json::<Batch>(&dir.join("output.batch")).filter(|b| b.next > offset) else { return false };
+    let mut cut = false;
+    for (name, len) in [("run.log", b.log), ("metrics.jsonl", b.metrics)] {
+        let p = dir.join(name);
+        // Never longer than it is: that would fill it with zeros.
+        if file_len(&p) > len {
+            cut |= std::fs::OpenOptions::new().write(true).open(&p).and_then(|f| f.set_len(len)).is_ok();
+        }
+    }
+    let _ = std::fs::remove_file(dir.join("output.batch"));
+    cut
+}
+
+/// Follow a run that lives in its own process: record it as running, bring its output into the log (also
+/// what it printed while Labmoss was closed, with the times it was printed) and settle it when it ends.
+fn connect(app: AppHandle, st: SharedState, run_id: String, token: CancellationToken) {
+    let dir = compute::run_dir(&st, &run_id);
+    let at = dir.join("output.offset");
+    let mut offset: u64 = std::fs::read_to_string(&at).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    // Before anything is added to the log.
+    if undo_half_batch(&dir, offset) {
+        // Points and facts are worked out again from the shorter file.
+        compute::forget_metrics(&run_id);
+    }
+    let started: Option<run_host::Started> = run_host::read_json(&dir.join("started"));
+    let (pid, host_pid) = started.as_ref().map(|s| (s.pid, s.host_pid)).unwrap_or((0, 0));
+    if let (Some(s), Ok(now)) = (&started, compute::get_run(&st, &run_id)) {
+        let at = (s.started_at * 1000.0) as i64;
+        match compute::update_run(&app, &st, &run_id, RunPatch {
+            status: Some("running".into()),
+            handle: Some(merged(&now.handle, serde_json::json!({ "hosted": true, "pid": pid, "hostPid": host_pid }))),
+            started_at: now.started_at.is_none().then_some(at),
+            ..Default::default()
+        }) {
+            // Stopped in the instant between the check and the start.
+            Ok(r) if r.is_terminal() => token.cancel(),
+            Err(_) if compute::is_deleted(&st, &run_id) => token.cancel(),
+            Err(e) => compute::append_log(&app, &st, &run_id, &format!("[labmoss] could not record the run as running: {e:#}\n")),
+            _ => {}
+        }
+    } else if compute::is_deleted(&st, &run_id) {
+        // Deleted while its process was starting: that must not train on with nobody watching.
+        token.cancel();
+    }
+    let host_started = started.as_ref().map(|s| s.host_started_at).unwrap_or(0);
+    let stop_sampler = spawn_resource_sampler(app.clone(), st.clone(), run_id.clone(), started.as_ref().map(sampled_pid).unwrap_or(0));
+    tauri::async_runtime::spawn(async move {
+        let mut looked = Instant::now();
+        let mut killed: Option<Instant> = None;
+        let exit = loop {
+            if crate::lifecycle::quitting() {
+                stop_sampler.store(true, Ordering::SeqCst);
+                return; // the next start goes on from the saved offset
+            }
+            // Asked before the output is read: what was printed before the end is then all there.
+            let exit: Option<run_host::Exit> = run_host::read_json(&dir.join("exit.json"));
+            let gone = exit.is_none() && looked.elapsed() > Duration::from_secs(3) && {
+                looked = Instant::now();
+                // Deleted without a word to this watcher (in the moment it took over from the start).
+                if compute::is_deleted(&st, &run_id) {
+                    token.cancel();
+                }
+                !tokio::task::spawn_blocking(move || host_alive(host_pid, host_started)).await.unwrap_or(true) && !dir.join("exit.json").exists()
+            };
+            loop {
+                let (chunks, next) = run_host::read_output(&dir, offset);
+                if next == offset {
+                    break;
+                }
+                if compute::get_run(&st, &run_id).is_ok() {
+                    begin_batch(&dir, next);
+                    compute::append_log_timed(&app, &st, &run_id, &chunks);
+                    let _ = write_atomic(&at, &next.to_string());
+                } else if !compute::is_deleted(&st, &run_id) {
+                    // Not readable right now: this output is read again, or by the next start.
+                    if crate::lifecycle::quitting() {
+                        stop_sampler.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                offset = next;
+                tokio::task::yield_now().await;
+            }
+            if exit.is_some() || gone {
+                break exit;
+            }
+            if token.is_cancelled() {
+                let since = *killed.get_or_insert_with(Instant::now);
+                // Again when it is gone: deleting a run also removes files from this folder.
+                if !dir.join("kill.request").exists() {
+                    let _ = run_host::kill_now(&dir);
+                }
+                if since.elapsed() > HOST_STOP {
+                    killed = Some(Instant::now());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if host_alive(host_pid, host_started) {
+                            proc::kill_tree(host_pid);
+                        }
+                    })
+                    .await;
+                }
+            }
+            tokio::time::sleep(FLUSH_EVERY).await;
+        };
+        stop_sampler.store(true, Ordering::SeqCst);
+        // Deleted while running: leave nothing behind.
+        let run = loop {
+            match compute::get_run(&st, &run_id) {
+                Ok(r) => break r,
+                Err(_) if compute::is_deleted(&st, &run_id) => {
+                    st.run_watchers.lock().unwrap().remove(&run_id);
+                    let _ = std::fs::remove_dir_all(st.run_dir(&run_id));
+                    return;
+                }
+                // Not readable right now: its files stay, and it is asked again, if need be by the next start.
+                Err(_) if crate::lifecycle::quitting() => return,
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        };
+        settle(&app, &st, &run, &dir, exit);
+        st.run_watchers.lock().unwrap().remove(&run_id);
+    });
+}
+
+/// Record how a run in its own process ended. `exit` is None when that process is gone without a word:
+/// the PC went down, or something ended it.
+fn settle(app: &AppHandle, st: &SharedState, run: &Run, dir: &Path, exit: Option<run_host::Exit>) {
+    let ended = run.is_terminal();
+    // Before anything is logged below: a log line is not a sign of life.
+    let last = run_host::last_sign(dir).or(run.started_at).unwrap_or(run.created_at);
+    let why = run.handle.get("stopReason").and_then(|v| v.as_str());
+    let (status, code, ended_at, note, line) = match &exit {
+        Some(Exit { cancelled: true, exit_code, ended_at, .. }) => {
+            let code = exit_code.unwrap_or(-1);
+            ("cancelled", *exit_code, (*ended_at * 1000.0) as i64, Some(why.unwrap_or("cancelled by user")), format!("cancelled (exit code {code})"))
+        }
+        Some(x) => {
+            let code = x.exit_code.unwrap_or(-1);
+            (final_status(code, false), Some(code), (x.ended_at * 1000.0) as i64, x.error.as_deref(), format!("exited with code {code}"))
+        }
+        None => ("cancelled", None, last, Some(why.unwrap_or(STOPPED_BY_CLOSE)), STOPPED_BY_CLOSE.to_string()),
+    };
+    compute::append_log(app, st, &run.id, &format!("\n[labmoss] {line}\n"));
+    let _ = compute::update_run(app, st, &run.id, RunPatch {
+        // Given up on or stopped by other means first: that status stays.
+        status: (!ended).then(|| status.into()),
+        exit_code: code,
+        note: note.filter(|_| !ended).map(str::to_string),
+        ended_at: (!ended).then_some(ended_at),
+        ..Default::default()
+    });
+    // Its lines are in the run's log now.
+    let _ = std::fs::remove_file(dir.join("output.jsonl"));
+}
+
+/// Whether the background process that wrote `started_ms` when it began still runs (a slow PC may take a
+/// while between starting a process and its first line).
+fn host_alive(pid: u32, started_ms: i64) -> bool {
+    process_start(pid).is_some_and(|s| (-5..=90).contains(&(started_ms / 1000 - s as i64)))
+}
+
+/// The process whose tree is measured: the run's command while it lives, else 0. When it ended while Labmoss was
+/// closed, its pid may belong to another program by now.
+fn sampled_pid(s: &run_host::Started) -> u32 {
+    if host_alive(s.pid, (s.started_at * 1000.0) as i64) { s.pid } else { 0 }
+}
+
+/// Seconds a stopped run gets to save before it is ended.
+fn stop_grace(st: &SharedState) -> u64 {
+    db::get_setting::<u64>(st, "compute.stopGrace").unwrap_or(60).min(3600)
+}
+
+/// Whether to press Ctrl+C rather than Ctrl+Break. Ctrl+C is what Python turns into KeyboardInterrupt and
+/// what training libraries listen for; Ctrl+Break is only right for a script that names it.
+fn prefers_ctrl_c(command: &str, cwd: &Path) -> bool {
+    let names_break = |p: PathBuf| std::fs::read_to_string(p).is_ok_and(|s| s.contains("SIGBREAK"));
+    !command.split_whitespace().map(|w| w.trim_matches(['"', '\''])).filter(|w| w.to_ascii_lowercase().ends_with(".py")).any(|w| names_break(cwd.join(w)))
+}
+
+/// Ask a run in its own process to end; it stays "running" until it has saved and ended.
+fn ask_to_stop(app: &AppHandle, st: &SharedState, run: &Run, reason: &str) -> anyhow::Result<()> {
+    if let Some(patch) = stop_request(st, run, reason)? {
+        compute::update_run(app, st, &run.id, patch)?;
+    }
+    Ok(())
+}
+
+/// Leave the request where the run's process finds it. Returns what to note about the run; None when it has ended
+/// meanwhile and nothing is left to stop.
+fn stop_request(st: &SharedState, run: &Run, reason: &str) -> anyhow::Result<Option<RunPatch>> {
+    if compute::get_run(st, &run.id)?.is_terminal() {
+        return Ok(None);
+    }
+    let grace = stop_grace(st);
+    let ctrl_c = db::get_project(st, &run.project_id).map(|p| prefers_ctrl_c(&run.command, Path::new(&p.path))).unwrap_or(true);
+    run_host::ask_to_stop(&st.run_dir(&run.id), grace, ctrl_c)?;
+    let now = compute::get_run(st, &run.id)?;
+    Ok(Some(RunPatch {
+        handle: Some(merged(&now.handle, serde_json::json!({ "stoppingAt": db::now_ms(), "stopGrace": grace, "stopReason": reason }))),
+        note: Some(compute::SAVING_NOTE.into()),
+        ..Default::default()
+    }))
+}
+
+/// End a run at once and wait until it is gone. An error means it is still running.
+pub async fn cancel_now(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
+    if run.is_terminal() {
+        return Ok(());
+    }
+    if !is_hosted(&run) {
+        return stop_in_app(app, st, run).await;
+    }
+    let dir = st.run_dir(&run.id);
+    run_host::kill_now(&dir)?;
+    let started: Option<run_host::Started> = run_host::read_json(&dir.join("started"));
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(20) {
+        if compute::get_run(&st, &run.id).map(|r| r.is_terminal()).unwrap_or(true) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The background process does not answer: ending it ends everything it started.
+    if let Some(s) = started {
+        let alive = move || host_alive(s.host_pid, s.host_started_at);
+        let still = tokio::task::spawn_blocking(move || {
+            if alive() {
+                proc::kill_tree(s.host_pid);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            alive()
+        });
+        if still.await.unwrap_or(true) {
+            bail!("the run's process (pid {}) did not end", s.pid);
+        }
+    }
+    compute::update_run(&app, &st, &run.id, RunPatch { status: Some("cancelled".into()), note: Some("cancelled by user".into()), ..Default::default() })?;
+    Ok(())
+}
+
+/// Ended runs whose end time is when Labmoss was opened again, not when they ended (0.6.1 and before):
+/// put it back to their last sign of life.
+pub fn correct_end_times(st: &SharedState) {
+    for r in compute::list_runs(st, None).unwrap_or_default() {
+        let (Some(end), true) = (r.ended_at, r.backend == "local" && r.note.as_deref() == Some(STOPPED_BY_CLOSE)) else { continue };
+        let Some(last) = run_host::last_sign(&st.run_dir(&r.id)).map(|t| t.max(r.started_at.unwrap_or(t))) else { continue };
+        if last + 60_000 < end {
+            let _ = st.db.lock().unwrap().execute("UPDATE runs SET ended_at=?2 WHERE id=?1 AND ended_at=?3", rusqlite::params![r.id, last, end]);
+        }
+    }
 }
 
 /// Output chunks from a child: (stream index 0 = stdout / 1 = stderr, bytes).
@@ -352,6 +761,7 @@ pub fn adopt_background(
         created_at: started_at,
         started_at: None,
         ended_at: None,
+        facts: None,
     };
     if let Err(e) = compute::insert_run(st, &run) {
         for r in &readers {
@@ -427,12 +837,11 @@ fn supervise(
         let status = tokio::select! {
             s = child.wait() => s.ok(),
             _ = token.cancelled() => {
-                if pid != 0 {
-                    let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
-                }
+                end_tree(&app, &st, &run_id, pid).await;
                 child.wait().await.ok()
             }
         };
+        let _ = tokio::task::spawn_blocking(move || shell::untrack(Some(pid))).await;
         stop_sampler.store(true, Ordering::SeqCst);
         let mut batcher = batcher;
         if tokio::time::timeout(DRAIN_GRACE, &mut batcher).await.is_err() {
@@ -446,7 +855,7 @@ fn supervise(
 
         let cancelled = CANCEL_REQUESTED.lock().unwrap().remove(&run_id);
         // Deleted while running: leave nothing behind.
-        if compute::get_run(&st, &run_id).is_err() {
+        if compute::is_deleted(&st, &run_id) {
             let _ = std::fs::remove_dir_all(st.run_dir(&run_id));
             return;
         }
@@ -649,7 +1058,29 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// Stop a run. In its own process it is asked first and may save; asked again, it ends at once.
 pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
+    if is_hosted(&run) {
+        let asked = run.handle.get("stoppingAt").is_some_and(|t| t.is_i64());
+        if asked || stop_grace(&st) == 0 {
+            return cancel_now(app, st, run).await;
+        }
+        return ask_to_stop(&app, &st, &run, "cancelled by user");
+    }
+    stop_in_app(app, st, run).await
+}
+
+/// Stop a run that waits or lives inside Labmoss.
+/// End a run's processes and wait until they are gone; what stays is named in the log, never kept quiet.
+async fn end_tree(app: &AppHandle, st: &SharedState, run_id: &str, pid: u32) {
+    let left = tokio::task::spawn_blocking(move || shell::end_tree(pid)).await.unwrap_or_default();
+    if !left.is_empty() {
+        let pids = left.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+        compute::append_log(app, st, run_id, &format!("[labmoss] still running after the stop: process {pids}. End it in Task Manager if it stays.\n"));
+    }
+}
+
+async fn stop_in_app(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result<()> {
     let pid = run.handle.get("pid").and_then(|p| p.as_u64()).map(|p| p as u32).filter(|p| *p != 0);
     let has_waiter = st.run_watchers.lock().unwrap().contains_key(&run.id);
     if has_waiter {
@@ -659,7 +1090,7 @@ pub async fn cancel(app: AppHandle, st: SharedState, run: Run) -> anyhow::Result
     if let Some(pid) = pid {
         // Only kill a pid we are still waiting on: after a restart the pid may be reused.
         if has_waiter {
-            tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await.ok();
+            end_tree(&app, &st, &run.id, pid).await;
         }
     }
     compute::update_run(&app, &st, &run.id, RunPatch {
@@ -676,6 +1107,12 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
         return;
     }
     let dir = st.run_dir(&run.id);
+    // It went on in its own process, or ended there while Labmoss was closed.
+    if is_hosted(&run) || (dir.join("host.json").exists() && dir.join("started").exists()) {
+        let token = compute::watcher_token(&st, &run.id);
+        connect(app, st, run.id.clone(), token);
+        return;
+    }
     let receipt = std::fs::read_to_string(dir.join("exit.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
@@ -700,10 +1137,14 @@ pub fn watch(app: AppHandle, st: SharedState, run: Run) {
                 follow_leftover(app, st, run, pid, start);
                 return;
             }
+            end_unknown_host(&dir);
+            // The end is the last sign of life, not this moment: the PC may have been off for days.
+            let last = run_host::last_sign(&dir).max(run.started_at).unwrap_or(run.created_at);
             compute::append_log(&app, &st, &run.id, &format!("\n[labmoss] {STOPPED_BY_CLOSE}\n"));
             let _ = compute::update_run(&app, &st, &run.id, RunPatch {
                 status: Some("cancelled".into()),
                 note: Some(STOPPED_BY_CLOSE.into()),
+                ended_at: Some(last),
                 ..Default::default()
             });
         }
@@ -715,14 +1156,19 @@ const STOPPED_BY_CLOSE: &str = "Stopped because Labmoss or the PC was closed whi
 /// Whether `pid` is the process this run started: alive, and created when the run was
 /// (a reused pid has another creation time).
 fn still_alive(pid: u32, started_at_ms: i64) -> bool {
+    process_start(pid).is_some_and(|s| same_start(s, started_at_ms))
+}
+
+/// When a live process started, in seconds since the epoch.
+fn process_start(pid: u32) -> Option<u64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     if pid == 0 {
-        return false;
+        return None;
     }
     let mut sys = System::new();
     let target = Pid::from_u32(pid);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[target]), true, ProcessRefreshKind::new());
-    sys.process(target).map(|p| same_start(p.start_time(), started_at_ms)).unwrap_or(false)
+    sys.process(target).map(|p| p.start_time())
 }
 
 fn same_start(process_start_s: u64, started_at_ms: i64) -> bool {
@@ -744,7 +1190,7 @@ fn follow_leftover(app: AppHandle, st: SharedState, run: Run, pid: u32, started_
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 _ = token.cancelled() => {
-                    let _ = tokio::task::spawn_blocking(move || proc::kill_tree(pid)).await;
+                    end_tree(&app, &st, &run.id, pid).await;
                     return;
                 }
             }
@@ -765,9 +1211,22 @@ fn follow_leftover(app: AppHandle, st: SharedState, run: Run, pid: u32, started_
     });
 }
 
-/// Stop a run because the app is quitting (blocking).
+/// The user chose to stop the runs that would otherwise go on without Labmoss. They get their time to
+/// save; the next start records how they ended.
+pub fn ask_to_stop_for_quit(app: &AppHandle, st: &SharedState, run: &Run) {
+    if run.handle.get("stoppingAt").is_some_and(|t| t.is_i64()) {
+        return;
+    }
+    if let Err(e) = ask_to_stop(app, st, run, "Stopped because you closed Labmoss") {
+        compute::append_log(app, st, &run.id, &format!("\n[labmoss] could not ask the run to stop: {e:#}\n"));
+        let _ = run_host::kill_now(&st.run_dir(&run.id));
+    }
+}
+
+/// Stop a run that lives inside Labmoss because the app is quitting (blocking).
 pub fn stop_for_quit(app: &AppHandle, st: &SharedState, run: &Run) {
     CANCEL_REQUESTED.lock().unwrap().insert(run.id.clone());
+    end_unknown_host(&st.run_dir(&run.id));
     compute::append_log(app, st, &run.id, "\n[labmoss] stopped: Labmoss was closed\n");
     let _ = compute::update_run(app, st, &run.id, RunPatch {
         status: Some("cancelled".into()),
@@ -793,14 +1252,6 @@ fn final_status(code: i64, cancelled: bool) -> &'static str {
     }
 }
 
-/// Write a file atomically (tmp + rename).
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("could not write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("could not write {}", path.display()))?;
-    Ok(())
-}
-
 /// Forward a child's output stream as (idx, bytes) chunks until EOF.
 pub async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, idx: usize, tx: mpsc::UnboundedSender<(usize, Vec<u8>)>) {
     let mut buf = vec![0u8; 16 * 1024];
@@ -816,7 +1267,57 @@ pub async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, idx: usize, tx: mps
     }
 }
 
-/// Per-stream line buffers, flushed as whole lines every FLUSH_EVERY.
+/// Per-stream line buffers: whole lines come out together, so that a line is never split between the two
+/// streams. A line that stays open (a progress bar) comes out after a moment.
+#[derive(Default)]
+pub struct Lines {
+    pending: [Vec<u8>; 2],
+    partial_since: [Option<Instant>; 2],
+    out: String,
+}
+
+impl Lines {
+    pub fn push(&mut self, idx: usize, bytes: &[u8]) {
+        let p = &mut self.pending[idx];
+        p.extend_from_slice(bytes);
+        if let Some(pos) = p.iter().rposition(|b| *b == b'\n') {
+            let rest = p.split_off(pos + 1);
+            let lines = std::mem::replace(p, rest);
+            self.out.push_str(&String::from_utf8_lossy(&lines));
+        }
+        self.partial_since[idx] = if p.is_empty() { None } else { self.partial_since[idx].or(Some(Instant::now())) };
+        // Very long partial lines (no newline) are flushed in pieces.
+        if p.len() > 256 * 1024 {
+            self.out.push_str(&take_utf8(p));
+            self.partial_since[idx] = None;
+        }
+    }
+
+    /// What is ready now.
+    pub fn tick(&mut self) -> String {
+        for idx in 0..2 {
+            if self.partial_since[idx].is_some_and(|t| t.elapsed() >= PARTIAL_LINE_AFTER) {
+                self.out.push_str(&take_utf8(&mut self.pending[idx]));
+                self.partial_since[idx] = None;
+            }
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    /// Everything that is left.
+    pub fn finish(&mut self) -> String {
+        for p in self.pending.iter_mut().filter(|p| !p.is_empty()) {
+            self.out.push_str(&String::from_utf8_lossy(p));
+            if !self.out.ends_with('\n') {
+                self.out.push('\n');
+            }
+            p.clear();
+        }
+        std::mem::take(&mut self.out)
+    }
+}
+
+/// Bring a child's output into the run log every FLUSH_EVERY.
 async fn batch_logs(
     app: AppHandle,
     st: SharedState,
@@ -824,57 +1325,20 @@ async fn batch_logs(
     mut rx: mpsc::UnboundedReceiver<(usize, Vec<u8>)>,
     stop: CancellationToken,
 ) {
-    let mut pending: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
-    let mut partial_since: [Option<Instant>; 2] = [None, None];
-    let mut out = String::new();
+    let mut lines = Lines::default();
     let mut tick = tokio::time::interval(FLUSH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             msg = rx.recv() => match msg {
-                Some((idx, bytes)) => {
-                    pending[idx].extend_from_slice(&bytes);
-                    if let Some(pos) = pending[idx].iter().rposition(|b| *b == b'\n') {
-                        let rest = pending[idx].split_off(pos + 1);
-                        let lines = std::mem::replace(&mut pending[idx], rest);
-                        out.push_str(&String::from_utf8_lossy(&lines));
-                    }
-                    partial_since[idx] = if pending[idx].is_empty() {
-                        None
-                    } else {
-                        partial_since[idx].or(Some(Instant::now()))
-                    };
-                    // Very long partial lines (no newline) are flushed in pieces.
-                    if pending[idx].len() > 256 * 1024 {
-                        out.push_str(&take_utf8(&mut pending[idx]));
-                        partial_since[idx] = None;
-                    }
-                }
+                Some((idx, bytes)) => lines.push(idx, &bytes),
                 None => break,
             },
-            _ = tick.tick() => {
-                for idx in 0..2 {
-                    if partial_since[idx].map(|t| t.elapsed() >= PARTIAL_LINE_AFTER).unwrap_or(false) {
-                        out.push_str(&take_utf8(&mut pending[idx]));
-                        partial_since[idx] = None;
-                    }
-                }
-                if !out.is_empty() {
-                    compute::append_log(&app, &st, &run_id, &std::mem::take(&mut out));
-                }
-            }
+            _ = tick.tick() => compute::append_log(&app, &st, &run_id, &lines.tick()),
             _ = stop.cancelled() => break,
         }
     }
-    for p in pending.iter_mut() {
-        if !p.is_empty() {
-            out.push_str(&String::from_utf8_lossy(p));
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            p.clear();
-        }
-    }
+    let out = lines.finish();
     if !out.is_empty() && compute::get_run(&st, &run_id).is_ok() {
         compute::append_log(&app, &st, &run_id, &out);
     }
@@ -931,6 +1395,7 @@ mod tests {
             created_at: t,
             started_at: None,
             ended_at: None,
+            facts: None,
         };
         let none = serde_json::json!({});
         let active = vec![
@@ -992,6 +1457,186 @@ mod tests {
         // Self-parented / cyclic entries do not loop.
         let cyc = vec![pi(5, Some(6), 0, 0.0), pi(6, Some(5), 0, 0.0)];
         assert_eq!(process_tree(&cyc, 5).len(), 2);
+    }
+
+    #[test]
+    fn lines_stay_whole_and_an_open_one_waits() {
+        let mut l = Lines::default();
+        l.push(0, b"a\nb");
+        l.push(1, b"err\n");
+        assert_eq!(l.tick(), "a\nerr\n");
+        l.push(0, b"c\n");
+        assert_eq!(l.tick(), "bc\n");
+        l.push(0, b"open");
+        assert_eq!(l.tick(), "");
+        assert_eq!(l.finish(), "open\n");
+    }
+
+    #[test]
+    fn only_a_script_that_names_ctrl_break_gets_it() {
+        let d = std::env::temp_dir().join(db::new_id("sig"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.py"), "signal.signal(signal.SIGBREAK, save)").unwrap();
+        std::fs::write(d.join("b.py"), "except KeyboardInterrupt: save()").unwrap();
+        assert!(!prefers_ctrl_c("python \"a.py\" --x 1", &d));
+        assert!(prefers_ctrl_c("python b.py", &d) && prefers_ctrl_c("python -m train", &d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_background_process_is_known_by_its_start() {
+        let me = process_start(std::process::id()).unwrap() as i64 * 1000;
+        assert!(host_alive(std::process::id(), me + 20_000), "slow to say its first word");
+        assert!(!host_alive(std::process::id(), me + 600_000) && !host_alive(std::process::id(), me - 60_000));
+        assert!(!host_alive(0, 0));
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(db::new_id(name));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn only_the_runs_own_live_process_is_measured() {
+        let me = process_start(std::process::id()).unwrap() as f64;
+        let s = |pid: u32, started_at: f64| run_host::Started { started_at, pid, host_pid: 0, host_started_at: 0 };
+        assert_eq!(sampled_pid(&s(std::process::id(), me + 1.0)), std::process::id());
+        assert_eq!(sampled_pid(&s(std::process::id(), me - 86_400.0)), 0, "its pid belongs to another program by now");
+        let mut c = proc::std_command("cmd.exe").args(["/d", "/c", "exit"]).spawn().unwrap();
+        let (pid, now) = (c.id(), db::now_ms() as f64 / 1000.0);
+        c.wait().unwrap();
+        drop(c);
+        assert_eq!(sampled_pid(&s(pid, now)), 0, "it has ended");
+        assert_eq!(sampled_pid(&s(0, 0.0)), 0);
+    }
+
+    /// The tests' own program as the run's background process, as `run_host` starts it.
+    #[cfg(windows)]
+    fn host(d: &Path, script: &str) -> tokio::process::Child {
+        std::fs::write(d.join("t.py"), script).unwrap();
+        let plan = shell::plan_with("python -u t.py", None, false).unwrap();
+        write_atomic(&d.join("host.json"), &serde_json::to_string(&run_host::Spec::new("run_t", &plan, d)).unwrap()).unwrap();
+        proc::command(std::env::current_exe().unwrap())
+            .args(["--exact", "run_host::tests::host_entry", "--nocapture"])
+            .env("LF_TEST_HOST_DIR", d)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_run_stopped_while_it_starts_does_not_run() {
+        const WAIT: Duration = Duration::from_secs(20);
+        // Stopped or deleted before the process began its command: it reads the request and starts nothing.
+        let d = folder("early");
+        let mut h = host(&d, "open('ran.txt', 'w')\nimport time; time.sleep(60)\n");
+        assert!(wait_started(&mut h, &d, || false, WAIT).await.is_ok());
+        h.wait().await.unwrap();
+        assert!(run_host::read_json::<Exit>(&d.join("exit.json")).unwrap().cancelled);
+        assert!(!d.join("started").exists() && !d.join("ran.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
+
+        // Deleted once it runs: the request ends the command, also when the folder went with the run.
+        let d = folder("late");
+        let mut h = host(&d, "import time; time.sleep(60)\n");
+        assert!(wait_started(&mut h, &d, || true, WAIT).await.is_ok());
+        let s: run_host::Started = run_host::read_json(&d.join("started")).unwrap();
+        assert_ne!(sampled_pid(&s), 0);
+        let t = Instant::now();
+        end_host(&mut h, &d, WAIT).await;
+        assert!(h.try_wait().unwrap().is_some() && t.elapsed() < WAIT);
+        assert!(process_start(s.pid).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+
+        // A process that never answers is ended, and the caller learns that nothing runs.
+        let d = folder("mute");
+        let mut c = proc::command("ping").args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let r = wait_started(&mut c, &d, || false, Duration::from_millis(300)).await;
+        assert!(matches!(r, Err(HostError::NoHost(_))) && c.try_wait().unwrap().is_some() && d.join("kill.request").exists());
+        // One that ends without a word, too.
+        let mut c = proc::command("cmd.exe").args(["/d", "/c", "exit"]).spawn().unwrap();
+        assert!(matches!(wait_started(&mut c, &d, || true, WAIT).await, Err(HostError::NoHost(_))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_a_process_nobody_knows_is_ended_unseen() {
+        let d = folder("unknown");
+        end_unknown_host(&d);
+        assert!(!d.join("kill.request").exists(), "this run has no process of its own");
+        std::fs::write(d.join("host.json"), "{}").unwrap();
+        end_unknown_host(&d);
+        assert!(d.join("kill.request").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_stays_until_its_run_is_deleted() {
+        let st = crate::llm::tests::test_state();
+        st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p','.')", []).unwrap();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run_d", "projectId": "p", "backend": "local", "command": "x", "status": "cancelled", "handle": {}, "metrics": {}, "gpu": false, "createdAt": 1
+        }))
+        .unwrap();
+        compute::insert_run(&st, &run).unwrap();
+        let dir = compute::run_dir(&st, "run_d");
+        clear_deleted(&st, "run_d");
+        assert!(dir.exists());
+        st.db.lock().unwrap().execute("DELETE FROM runs", []).unwrap();
+        clear_deleted(&st, "run_d");
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    #[test]
+    fn a_run_that_just_ended_is_not_asked_to_stop() {
+        let st = crate::llm::tests::test_state();
+        st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p','.')", []).unwrap();
+        // What the caller read a moment ago: still running.
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "run_s", "projectId": "p", "backend": "local", "command": "python t.py", "status": "running", "handle": {"hosted": true}, "metrics": {}, "gpu": false, "createdAt": 1
+        }))
+        .unwrap();
+        compute::insert_run(&st, &run).unwrap();
+        let dir = compute::run_dir(&st, &run.id);
+        let p = stop_request(&st, &run, "why").unwrap().unwrap();
+        let h = p.handle.unwrap();
+        assert!(h["stoppingAt"].is_i64() && h["hosted"] == true && h["stopReason"] == "why" && dir.join("cancel.request").exists());
+        std::fs::remove_file(dir.join("cancel.request")).unwrap();
+        st.db.lock().unwrap().execute("UPDATE runs SET status='succeeded'", []).unwrap();
+        assert!(stop_request(&st, &run, "why").unwrap().is_none());
+        assert!(!dir.join("cancel.request").exists());
+        assert!(stop_request(&st, &Run { id: "run_gone".into(), ..run }, "why").is_err());
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    #[test]
+    fn a_batch_cut_short_is_not_in_the_log_twice() {
+        let d = std::env::temp_dir().join(db::new_id("batch"));
+        std::fs::create_dir_all(&d).unwrap();
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap_or_default();
+        std::fs::write(d.join("run.log"), "one\n").unwrap();
+        begin_batch(&d, 20);
+        std::fs::write(d.join("run.log"), "one\ntwo\n").unwrap();
+        std::fs::write(d.join("metrics.jsonl"), "{}\n").unwrap();
+        // It was noted as done: everything stays.
+        assert!(!undo_half_batch(&d, 20));
+        assert_eq!((read("run.log").as_str(), read("metrics.jsonl").as_str()), ("one\ntwo\n", "{}\n"));
+        // It was not: both files are as before the batch, once.
+        assert!(undo_half_batch(&d, 10));
+        assert_eq!((read("run.log").as_str(), read("metrics.jsonl").as_str()), ("one\n", ""));
+        assert!(!undo_half_batch(&d, 10));
+        // Nothing of the batch had been written.
+        begin_batch(&d, 20);
+        std::fs::write(d.join("run.log"), "").unwrap();
+        assert!(!undo_half_batch(&d, 10));
+        assert_eq!(read("run.log"), "");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Typed bridge to the Rust core. Every Rust command is wrapped here; pages import only from this file.
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 // ---------- types (mirror Rust serde camelCase) ----------
@@ -91,7 +91,8 @@ export type Part =
   | { type: "notice"; runId?: string | null; kind: NoticeKind; title: string; detail: string };
 
 /** `started`: a Kaggle run left the queue and began running (it may have waited a long time). */
-export type NoticeKind = "terminal" | "attention" | "recovered" | "started" | "shell_done";
+/** `model`: another model answers, because the chosen one does not respond. */
+export type NoticeKind = "terminal" | "attention" | "recovered" | "started" | "shell_done" | "model";
 
 export interface Message {
   id: string; chatId: string; role: "user" | "assistant"; parts: Part[]; createdAt: number;
@@ -125,8 +126,27 @@ export interface Run {
   status: RunStatus; exitCode?: number | null; externalUrl?: string | null;
   handle: Record<string, unknown>; metrics: Record<string, number>; note?: string | null;
   gpu: boolean; createdAt: number; startedAt?: number | null; endedAt?: number | null;
+  /** What the run's own numbers say, computed by Labmoss (never by a model). */
+  facts?: RunFacts | null;
 }
-export interface MetricPoint { step: number; key: string; value: number; t: number }
+/** The step count went back. "restart": training began again. "phase": a new epoch or stage counts from its own start. "unclear": either one, the log does not say. */
+export interface StepReset { from: number; to: number; t: number; kind: "restart" | "phase" | "unclear" }
+/** NaN or infinite values of one metric in a row. */
+export interface InvalidValues { key: string; step?: number | null; count: number; recoveredAt?: number | null }
+export interface RunFacts {
+  firstStep?: number | null; lastStep?: number | null; maxStep?: number | null; points: number;
+  resets: StepReset[]; invalid: InvalidValues[];
+  /** The step this run was meant to go on from (Continue, Resume, or what its note claims). */
+  expectedStep?: number | null;
+  /** It was meant to continue, but its first step is far below expectedStep. */
+  startedOver: boolean;
+  /** One line that answers "is it working?". */
+  health: { level: "good" | "warn" | "bad" | "neutral"; text: string };
+}
+/** How a stopped run can go on. "checkpoint": Labmoss passes the file and step. "repeat": the same command again, for scripts that find their own checkpoint. */
+export interface ContinueInfo { how: "checkpoint" | "repeat"; step?: number | null; checkpoint?: RunCheckpoint | null; note?: string | null }
+/** In the order the script logged them. value is null for NaN or infinity; step is null when the line had none. */
+export interface MetricPoint { step: number; key: string; value: number | null; t: number }
 export interface LogChunk { text: string; offset: number; size: number }
 
 export interface Gpu { name: string; memoryMb?: number | null; driver?: string | null; cuda: boolean }
@@ -262,7 +282,24 @@ export interface RunFailure {
   attempt: number;
 }
 
-export interface UndoFile { path: string; created: boolean; changedSince: boolean }
+/** `undone`: put back already, so it can be done again. */
+export interface UndoFile { path: string; created: boolean; changedSince: boolean; undone: boolean }
+/** Lines an answer added and removed in a file, its first state against its last. `path`: relative to the project. */
+export interface AnswerChange { path: string; added: number; removed: number; created: boolean }
+
+/** What an open approval would do, worked out by Labmoss and not by the model. */
+export interface ApprovalInfo {
+  /** The shell a command would use, in words. */
+  shell?: string | null; backend?: Backend | null; gpu?: boolean | null;
+  /** The run a continue_run goes on from: the agent may have named it by its label. */
+  run?: string | null;
+  /** What "Always allow" would save, in words; null when this call cannot be allowed for good. */
+  rule?: string | null;
+  /** Unified diff when a whole file is replaced. */
+  diff?: string | null;
+}
+/** Something the user allowed for good in one project. */
+export interface PermissionRule { id: string; tool: string; pattern: string; label: string; createdAt: number }
 
 /** A problem read from a run's numbers. "stop": going on wastes the time. */
 export interface Finding { level: "stop" | "warn" | "info"; kind: string; title: string; detail: string; hint: string }
@@ -291,6 +328,8 @@ export interface LaunchInput {
   resumeFrom?: string;
   /** Path of the checkpoint the user confirmed, when it is outside the run's own output folder. */
   resumeOk?: string;
+  /** Id of an ended run to go on with: its own command again, whatever `command` says. */
+  continueFrom?: string;
 }
 export interface RunCheckpoint { runId: string; path: string; step?: number | null; /** Saved in a run's own output folder. */ own: boolean }
 
@@ -343,6 +382,8 @@ export interface Experiment {
   best?: number | null; last?: number | null;
   /** Why the result cannot be relied on; empty when it was checked. */
   doubt?: string | null;
+  /** Set when Labmoss recorded the run by itself ("max acc"); empty once an agent described it. */
+  scoredBy?: string | null;
 }
 export interface Lesson { id: string; text: string; experimentId?: string | null; createdAt: number }
 /** What the experiments so far say about the next one. */
@@ -357,6 +398,8 @@ export interface ResearchOverview {
   bestId?: string | null; suggestedParentId?: string | null; targetReached: boolean;
   /** The target in the unit the runs report. */
   target?: number | null; strategy?: Strategy | null;
+  /** Runs of its AutoResearch budget that each chat has used, also those that are in no experiment. */
+  chatRuns: Record<string, number>;
 }
 
 export interface Skill { name: string; description: string; scope: "global" | "project"; path: string; enabled: boolean; bundled: boolean }
@@ -371,6 +414,20 @@ export interface AgentDef { name: string; description: string; tools: string[]; 
 export interface RoleConfig { runsOn: ExternalAgentId | null; providerId: string | null; model: string | null; tools: string[] | null }
 /** Tools a custom sub-agent may use. */
 export const SUB_AGENT_TOOLS = ["list_files", "read_file", "search_papers", "get_paper", "web_search", "fetch_url", "hf_search", "find_dataset", "inspect_dataset", "use_skill", "run_status", "research_state", "write_file", "edit_file", "run_shell"];
+
+/** A configured service that can write speech down (dictation.rs). */
+export interface DictationEngine { id: string; name: string; host: string; model: string; /** Hands the audio on to another company. */ passesOn: boolean; allowed: boolean }
+
+/** A language this PC can write down by itself (speech.rs). */
+export interface SpeechLanguage {
+  id: string;
+  /** Its files are on this PC. */
+  here: boolean;
+  /** Left to download: its own files, and those that all languages share. */
+  bytes: number; shared: number;
+  /** Languages in the same files. */
+  with: string[];
+}
 
 export const api = {
   // settings
@@ -405,6 +462,31 @@ export const api = {
   testProvider: (id: string) => invoke<ProviderTest>("test_provider", { id }),
   checkModels: (providerId: string, again: boolean) => invoke<ModelCheck>("check_models", { providerId, again }),
 
+  // dictation
+  /** Services the user has a key for that can write speech down, best first. */
+  dictationEngines: () => invoke<DictationEngine[]>("dictation_engines"),
+  dictationAllow: (engine: string, allow: boolean) => invoke<void>("dictation_allow", { engine, allow }),
+  /** `audio` is base64. Rejects with { kind, message }. */
+  dictate: (engine: string, audio: string, mime: string, language: string, terms: string[]) => invoke<string>("dictate", { engine, audio, mime, language, terms }),
+  speechLanguages: () => invoke<SpeechLanguage[]>("speech_languages"),
+  /** Rejects with "stopped" after speechDownloadStop. */
+  speechDownload: (language: string, onProgress: (p: { done: number; total: number }) => void) => {
+    const channel = new Channel<{ done: number; total: number }>();
+    channel.onmessage = onProgress;
+    return invoke<void>("speech_download", { language, onProgress: channel });
+  },
+  speechDownloadStop: () => invoke<void>("speech_download_stop"),
+  speechRemove: (language: string) => invoke<void>("speech_remove", { language }),
+  /** Begins to write down on this PC; the pieces go to speechPush in order. All reject with { kind, message }. */
+  speechStart: (language: string, terms: string[]) => invoke<number>("speech_start", { language, terms }),
+  /** `pcm`: base64 of 16 kHz 16-bit samples. Resolves with the text so far. */
+  speechPush: (id: number, pcm: string) => invoke<string>("speech_push", { id, pcm }),
+  speechFinish: (id: number) => invoke<string>("speech_finish", { id }),
+  speechCancel: (id: number) => invoke<void>("speech_cancel", { id }),
+  /** Opens Windows voice typing (Win+H) for the box that has the focus. */
+  windowsVoiceTyping: () => invoke<void>("windows_voice_typing"),
+  openMicrophoneSettings: () => invoke<void>("open_microphone_settings"),
+
   // local agents
   detectAgents: () => invoke<AgentInfo[]>("detect_agents"),
   saveAgentConfig: (id: ExternalAgentId, config: AgentConfigInput) =>
@@ -435,11 +517,18 @@ export const api = {
   /** Tell the working agent something; null when it is not working any more. */
   say: (chatId: string, text: string) => invoke<string | null>("say", { chatId, text }),
   undoFiles: (messageId: string) => invoke<UndoFile[]>("undo_files", { messageId }),
-  undoAnswer: (chatId: string, messageId: string) => invoke<UndoFile[]>("undo_answer", { chatId, messageId }),
+  /** `path`: only this file. */
+  undoAnswer: (chatId: string, messageId: string, path?: string) => invoke<UndoFile[]>("undo_answer", { chatId, messageId, path: path ?? null }),
+  redoAnswer: (chatId: string, messageId: string, path?: string) => invoke<UndoFile[]>("redo_answer", { chatId, messageId, path: path ?? null }),
+  answerChanges: (messageId: string) => invoke<AnswerChange[]>("answer_changes", { messageId }),
   sendMessage: (chatId: string, text: string) => invoke<string>("send_message", { chatId, text }),
   stopTurn: (chatId: string) => invoke<void>("stop_turn", { chatId }),
-  approveTool: (chatId: string, callId: string, approved: boolean) =>
-    invoke<boolean>("approve_tool", { chatId, callId, approved }),
+  /** `always`: also save the rule that approvalInfo describes, for this project. */
+  approveTool: (chatId: string, callId: string, approved: boolean, always = false) =>
+    invoke<boolean>("approve_tool", { chatId, callId, approved, always }),
+  approvalInfo: (chatId: string, callId: string) => invoke<ApprovalInfo | null>("approval_info", { chatId, callId }),
+  listPermissionRules: (projectId: string) => invoke<PermissionRule[]>("list_permission_rules", { projectId }),
+  deletePermissionRule: (projectId: string, id: string) => invoke<void>("delete_permission_rule", { projectId, id }),
   runningTurns: () => invoke<string[]>("running_turns"),
   listNotices: (chatId?: string) => invoke<Notice[]>("list_notices", { chatId }),
   chatStatuses: () => invoke<ChatStatus[]>("chat_statuses"),
@@ -464,6 +553,8 @@ export const api = {
   /** `from`: how many points are here already; only later ones come back. */
   getRunMetrics: (id: string, from = 0) => invoke<MetricPoint[]>("get_run_metrics", { id, from }),
   runProgress: (id: string) => invoke<RunProgress>("run_progress", { id }),
+  /** How an ended run can go on; null when it cannot. */
+  continueInfo: (id: string) => invoke<ContinueInfo | null>("continue_info", { id }),
   runCheckpoint: (id: string) => invoke<RunCheckpoint | null>("run_checkpoint", { id }),
   /** Exactly what a launch resuming this run would load. */
   resumeSource: (id: string) => invoke<RunCheckpoint | null>("resume_source", { id }),
@@ -477,6 +568,7 @@ export const api = {
   /** Stop a Kaggle run and launch it again on another accelerator; null = CPU. */
   /** Stop a Kaggle run and start it again: on another Kaggle machine, or `to: "local"` on this PC. */
   moveRun: (id: string, accelerator: string | null, to?: "kaggle" | "local") => invoke<Run>("move_run", { id, accelerator, to: to ?? null }),
+  /** Asks the run to end and lets it save. Called again while it is stopping (handle.stoppingAt), it ends at once. */
   cancelRun: (id: string) => invoke<Run>("cancel_run", { id }),
   abandonRun: (id: string) => invoke<Run>("abandon_run", { id }),
   deleteRun: (id: string) => invoke<void>("delete_run", { id }),

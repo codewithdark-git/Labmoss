@@ -1,7 +1,7 @@
 // What the Overview panel shows about the open project, kept current while the agent works.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errText, events, type GitInfo, type Memory, type ResearchOverview, type Run } from "./api";
-import { useLive } from "./status";
+import { isTerminalRun, useLive } from "./status";
 import { isEdit } from "./steps";
 
 /** Load `get` now, after `deps` change and whenever `subscribe` calls back. A failed reload keeps the last value. */
@@ -46,8 +46,11 @@ export function useGit(projectId: string) {
       }
     }));
     const done = off(events.onChatDone(soon));
+    // A run writes files while it goes on and when it ends; an editor or a terminal does at any time.
+    const run = off(events.onRunUpdate((r) => { if (r.projectId === projectId && isTerminalRun(r.status)) soon(); }));
+    const poll = setInterval(() => { if (document.visibilityState === "visible" && document.hasFocus()) reload(); }, 20_000);
     window.addEventListener("focus", soon);
-    return () => { clearTimeout(timer); update(); done(); window.removeEventListener("focus", soon); };
+    return () => { clearTimeout(timer); clearInterval(poll); update(); done(); run(); window.removeEventListener("focus", soon); };
   });
 }
 

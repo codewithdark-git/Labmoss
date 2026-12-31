@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ChevronUp, ExternalLink, Heart, Star } from "lucide-react";
+import { Bug, ChevronUp, ExternalLink, Heart, Sparkles, Star } from "lucide-react";
 import { Button, Tooltip, cn } from "./ui";
 import { Modal } from "./dialog";
 import { MenuItem, Popover } from "./PermissionPicker";
@@ -36,7 +36,7 @@ export function SupportDialog({ onClose }: { onClose: () => void }) {
         </>
       }
     >
-      <p className="text-[14px] leading-relaxed text-fg">
+      <p className="text-read leading-relaxed text-fg">
         Labmoss is free and open source, with no ads. Supporters fund its maintenance, release
         infrastructure and new features directly.
       </p>
@@ -68,7 +68,7 @@ export function AppVersion({ className }: { className?: string }) {
           align="start"
           triggerLabel={`${v ? `Labmoss v${v}` : "Labmoss"}. Support and source`}
           triggerClass={cn(
-            "tabular h-7 gap-1 px-2 text-[11px] text-fg-subtle hover:bg-chrome-hover hover:text-fg-muted active:bg-chrome-selected aria-expanded:bg-chrome-selected aria-expanded:text-fg-muted",
+            "tabular h-7 gap-1 px-2 text-micro text-fg-subtle hover:bg-chrome-hover hover:text-fg-muted active:bg-chrome-selected aria-expanded:bg-chrome-selected aria-expanded:text-fg-muted",
             className,
           )}
           trigger={
@@ -80,6 +80,9 @@ export function AppVersion({ className }: { className?: string }) {
           panelClass="w-56"
         >
           <MenuItem icon={<Heart />} label="Support Labmoss…" onSelect={() => { setMenu(false); setSupport(true); }} />
+          <MenuItem icon={<Sparkles />} label="What's new" onSelect={() => { setMenu(false); void openUrl(v ? `${REPO_URL}/releases/tag/v${v}` : `${REPO_URL}/releases`); }} />
+          {/* Only the version goes along: no paths, names or logs. */}
+          <MenuItem icon={<Bug />} label="Report a problem" onSelect={() => { setMenu(false); void openUrl(`${REPO_URL}/issues/new?body=${encodeURIComponent(`What happened:\n\nWhat you expected:\n\nLabmoss ${v ?? ""} on Windows`)}`); }} />
           <MenuItem icon={<ExternalLink />} label="View source on GitHub" onSelect={() => { setMenu(false); void openUrl(REPO_URL); }} />
         </Popover>
       </Tooltip>

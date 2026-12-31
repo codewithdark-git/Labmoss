@@ -1,5 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
 @import "./themes.css";
 
 @custom-variant dark (&:is(.dark *));
@@ -25,9 +27,17 @@
   --color-good: var(--lf-good);
   --color-warn: var(--lf-warn);
   --color-danger: var(--lf-danger);
-  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, monospace;
+  /* Geist is bundled. Scripts it has no letters for (Pashto, Arabic, Chinese ...) come from Windows. */
+  --font-sans: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Geist Variable", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", "Cascadia Mono", Consolas, monospace;
+  /* The type scale: six sizes and one for the start page. Nothing else (docs/releases/0.6.2/UI-UX-REDESIGN.md). */
+  --text-micro: 11px; --text-micro--line-height: 16px;
+  --text-xs: 12px; --text-xs--line-height: 16px;
+  --text-ui: 13px; --text-ui--line-height: 20px;
+  --text-read: 14px; --text-read--line-height: 22px;
+  --text-title: 15px; --text-title--line-height: 20px; --text-title--letter-spacing: -0.006em;
+  --text-page: 18px; --text-page--line-height: 24px; --text-page--letter-spacing: -0.014em;
   --shadow-pop: 0 0 0 1px var(--lf-border), 0 2px 4px rgb(0 0 0 / 0.08), 0 12px 32px -8px rgb(0 0 0 / 0.32);
   --shadow-composer: 0 0 0 1px var(--lf-border), 0 1px 2px rgb(0 0 0 / 0.06), 0 8px 24px -12px rgb(0 0 0 / 0.35);
   --shadow-sheet: 0 0 0 1px var(--lf-border), 0 1px 3px rgb(0 0 0 / 0.10);
@@ -355,18 +365,10 @@
 }
 
 /* The colours themselves are in themes.css: six themes, each for light and dark. */
-:root { --lf-ring: color-mix(in oklab, var(--lf-accent) 55%, transparent); --chatcn-duration-instant: 0ms; --chatcn-duration-press: 100ms; --chatcn-duration-tooltip: 125ms; --chatcn-duration-fast: 150ms; --chatcn-duration-popover: 180ms; --chatcn-duration-dialog: 220ms; --chatcn-duration-panel: 280ms; --chatcn-duration-toast: 400ms; --chatcn-duration-sheet: 500ms; --chatcn-ease-out: cubic-bezier(0.23, 1, 0.32, 1); --chatcn-ease-out-soft: cubic-bezier(0.25, 0.46, 0.45, 0.94); --chatcn-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1); --chatcn-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1); --chatcn-ease-standard: ease; --chatcn-press-scale: 0.97; --chatcn-press-scale-icon: 0.94; --chatcn-enter-scale: 0.96; --chatcn-exit-scale: 0.98; --chatcn-radius-xs: 4px; --chatcn-radius-sm: 6px; --chatcn-radius-md: 8px; --chatcn-radius-lg: 12px; --chatcn-radius-xl: 16px; --chatcn-radius-2xl: 24px; --chatcn-bg: oklch(1 0 0); --chatcn-bg-subtle: oklch(0.985 0 0); --chatcn-surface: oklch(1 0 0); --chatcn-card: oklch(1 0 0); --chatcn-inset: oklch(0.975 0 0); --chatcn-on-media: oklch(1 0 0); --chatcn-on-media-shadow: oklch(0 0 0 / 0.55); --chatcn-scrim: oklch(0 0 0 / 0.32); --chatcn-red: oklch(0.560 0.200 27); --chatcn-amber: oklch(0.555 0.125 60); --chatcn-green: oklch(0.530 0.130 150); --chatcn-blue: oklch(0.550 0.180 258); --chatcn-purple: oklch(0.530 0.190 300); --chatcn-teal: oklch(0.540 0.095 195); --chatcn-red-bg: oklch(0.970 0.016 20); --chatcn-red-border: oklch(0.890 0.055 20); --chatcn-amber-bg: oklch(0.975 0.028 85); --chatcn-amber-border: oklch(0.890 0.075 80); --chatcn-green-bg: oklch(0.970 0.024 155); --chatcn-green-border: oklch(0.880 0.065 155); --chatcn-blue-bg: oklch(0.970 0.016 250); --chatcn-blue-border: oklch(0.880 0.055 255); --chatcn-purple-bg: oklch(0.972 0.018 300); --chatcn-purple-border: oklch(0.890 0.055 300); --chatcn-teal-bg: oklch(0.972 0.018 195); --chatcn-teal-border: oklch(0.880 0.045 195); --chatcn-diff-add-bg: oklch(0.720 0.170 150 / 0.13); --chatcn-diff-add-word-bg: oklch(0.720 0.170 150 / 0.32); --chatcn-diff-add-gutter: oklch(0.720 0.170 150 / 0.22); --chatcn-diff-add-fg: oklch(0.500 0.130 150); --chatcn-diff-del-bg: oklch(0.660 0.200 25 / 0.10); --chatcn-diff-del-word-bg: oklch(0.660 0.200 25 / 0.26); --chatcn-diff-del-gutter: oklch(0.660 0.200 25 / 0.18); --chatcn-diff-del-fg: oklch(0.540 0.200 27); --chatcn-chart-1: oklch(0.560 0.170 255); --chatcn-chart-2: oklch(0.700 0.150 70); --chatcn-chart-3: oklch(0.600 0.120 170); --chatcn-chart-4: oklch(0.580 0.200 340); --chatcn-chart-5: oklch(0.640 0.170 40); --chatcn-chart-6: oklch(0.540 0.160 295); --chatcn-chart-tint-lift: 0; --chatcn-syntax-keyword: oklch(0.540 0.190 25); --chatcn-syntax-string: oklch(0.400 0.120 255); --chatcn-syntax-constant: oklch(0.480 0.160 255); --chatcn-syntax-function: oklch(0.500 0.200 300); --chatcn-syntax-type: oklch(0.500 0.120 55); --chatcn-syntax-tag: oklch(0.480 0.120 150); --chatcn-syntax-comment: oklch(0.525 0 0); --chatcn-syntax-plain: var(--chatcn-fg); --chatcn-syntax-punctuation: var(--chatcn-fg-muted); --chatcn-syntax-attribute: var(--chatcn-syntax-constant); --chatcn-gray-100: oklch(0.970 0 0); --chatcn-gray-200: oklch(0.950 0 0); --chatcn-gray-300: oklch(0.930 0 0); --chatcn-gray-400: oklch(0.910 0 0); --chatcn-gray-500: oklch(0.860 0 0); --chatcn-gray-600: oklch(0.800 0 0); --chatcn-gray-700: oklch(0.700 0 0); --chatcn-gray-800: oklch(0.525 0 0); --chatcn-gray-900: oklch(0.440 0 0); --chatcn-gray-1000: oklch(0.145 0 0); --chatcn-alpha-100: oklch(0 0 0 / 0.03); --chatcn-alpha-200: oklch(0 0 0 / 0.05); --chatcn-alpha-300: oklch(0 0 0 / 0.08); --chatcn-alpha-400: oklch(0 0 0 / 0.1); --chatcn-alpha-500: oklch(0 0 0 / 0.14); --chatcn-alpha-600: oklch(0 0 0 / 0.2); --chatcn-fg: var(--chatcn-gray-1000); --chatcn-fg-muted: var(--chatcn-gray-900); --chatcn-fg-subtle: var(--chatcn-gray-800); --chatcn-fg-faint: var(--chatcn-gray-700); --chatcn-border: var(--chatcn-gray-400); --chatcn-border-hover: var(--chatcn-gray-500); --chatcn-border-strong: var(--chatcn-gray-600); --chatcn-fill: var(--chatcn-gray-100); --chatcn-fill-hover: var(--chatcn-gray-200); --chatcn-fill-active: var(--chatcn-gray-300); --chatcn-scrollbar: var(--chatcn-alpha-500); --chatcn-scrollbar-hover: var(--chatcn-alpha-600); --chatcn-accent: var(--chatcn-gray-1000); --chatcn-accent-fg: var(--chatcn-bg); --chatcn-primary: var(--chatcn-gray-1000); --chatcn-primary-fg: var(--chatcn-bg); --chatcn-primary-hover: var(--chatcn-gray-900); --chatcn-shadow-border: 0 0 0 1px oklch(0 0 0 / 0.08); --chatcn-shadow-xs: 0 0 0 1px oklch(0 0 0 / 0.08), 0 1px 2px oklch(0 0 0 / 0.04); --chatcn-shadow-sm: 0 0 0 1px oklch(0 0 0 / 0.06), 0 1px 2px -1px oklch(0 0 0 / 0.06), 0 2px 4px oklch(0 0 0 / 0.04); --chatcn-shadow-sm-hover: 0 0 0 1px oklch(0 0 0 / 0.08), 0 1px 2px -1px oklch(0 0 0 / 0.08), 0 2px 4px oklch(0 0 0 / 0.06); --chatcn-shadow-md: 0 0 0 1px oklch(0 0 0 / 0.06), 0 2px 4px -1px oklch(0 0 0 / 0.06), 0 8px 16px -4px oklch(0 0 0 / 0.08); --chatcn-shadow-lg: 0 0 0 1px oklch(0 0 0 / 0.06), 0 4px 8px -2px oklch(0 0 0 / 0.06), 0 16px 32px -8px oklch(0 0 0 / 0.12); --chatcn-shadow-xl: 0 0 0 1px oklch(0 0 0 / 0.06), 0 8px 16px -4px oklch(0 0 0 / 0.08), 0 32px 64px -12px oklch(0 0 0 / 0.18); --chatcn-shadow-input-focus: 0 0 0 1px var(--chatcn-gray-900), 0 0 0 4px var(--chatcn-alpha-300); }
+:root { --lf-ring: color-mix(in oklab, var(--lf-accent) 80%, transparent); --chatcn-duration-instant: 0ms; --chatcn-duration-press: 100ms; --chatcn-duration-tooltip: 125ms; --chatcn-duration-fast: 150ms; --chatcn-duration-popover: 180ms; --chatcn-duration-dialog: 220ms; --chatcn-duration-panel: 280ms; --chatcn-duration-toast: 400ms; --chatcn-duration-sheet: 500ms; --chatcn-ease-out: cubic-bezier(0.23, 1, 0.32, 1); --chatcn-ease-out-soft: cubic-bezier(0.25, 0.46, 0.45, 0.94); --chatcn-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1); --chatcn-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1); --chatcn-ease-standard: ease; --chatcn-press-scale: 0.97; --chatcn-press-scale-icon: 0.94; --chatcn-enter-scale: 0.96; --chatcn-exit-scale: 0.98; --chatcn-radius-xs: 4px; --chatcn-radius-sm: 6px; --chatcn-radius-md: 8px; --chatcn-radius-lg: 12px; --chatcn-radius-xl: 16px; --chatcn-radius-2xl: 24px; --chatcn-bg: oklch(1 0 0); --chatcn-bg-subtle: oklch(0.985 0 0); --chatcn-surface: oklch(1 0 0); --chatcn-card: oklch(1 0 0); --chatcn-inset: oklch(0.975 0 0); --chatcn-on-media: oklch(1 0 0); --chatcn-on-media-shadow: oklch(0 0 0 / 0.55); --chatcn-scrim: oklch(0 0 0 / 0.32); --chatcn-red: oklch(0.560 0.200 27); --chatcn-amber: oklch(0.555 0.125 60); --chatcn-green: oklch(0.530 0.130 150); --chatcn-blue: oklch(0.550 0.180 258); --chatcn-purple: oklch(0.530 0.190 300); --chatcn-teal: oklch(0.540 0.095 195); --chatcn-red-bg: oklch(0.970 0.016 20); --chatcn-red-border: oklch(0.890 0.055 20); --chatcn-amber-bg: oklch(0.975 0.028 85); --chatcn-amber-border: oklch(0.890 0.075 80); --chatcn-green-bg: oklch(0.970 0.024 155); --chatcn-green-border: oklch(0.880 0.065 155); --chatcn-blue-bg: oklch(0.970 0.016 250); --chatcn-blue-border: oklch(0.880 0.055 255); --chatcn-purple-bg: oklch(0.972 0.018 300); --chatcn-purple-border: oklch(0.890 0.055 300); --chatcn-teal-bg: oklch(0.972 0.018 195); --chatcn-teal-border: oklch(0.880 0.045 195); --chatcn-diff-add-bg: oklch(0.720 0.170 150 / 0.13); --chatcn-diff-add-word-bg: oklch(0.720 0.170 150 / 0.32); --chatcn-diff-add-gutter: oklch(0.720 0.170 150 / 0.22); --chatcn-diff-add-fg: oklch(0.500 0.130 150); --chatcn-diff-del-bg: oklch(0.660 0.200 25 / 0.10); --chatcn-diff-del-word-bg: oklch(0.660 0.200 25 / 0.26); --chatcn-diff-del-gutter: oklch(0.660 0.200 25 / 0.18); --chatcn-diff-del-fg: oklch(0.540 0.200 27); --chatcn-chart-1: oklch(0.560 0.170 255); --chatcn-chart-2: oklch(0.700 0.150 70); --chatcn-chart-3: oklch(0.600 0.120 170); --chatcn-chart-4: oklch(0.580 0.200 340); --chatcn-chart-5: oklch(0.640 0.170 40); --chatcn-chart-6: oklch(0.540 0.160 295); --chatcn-chart-tint-lift: 0; --chatcn-syntax-keyword: oklch(0.540 0.190 25); --chatcn-syntax-string: oklch(0.400 0.120 255); --chatcn-syntax-constant: oklch(0.480 0.160 255); --chatcn-syntax-function: oklch(0.500 0.200 300); --chatcn-syntax-type: oklch(0.500 0.120 55); --chatcn-syntax-tag: oklch(0.480 0.120 150); --chatcn-syntax-comment: oklch(0.525 0 0); --chatcn-syntax-plain: var(--chatcn-fg); --chatcn-syntax-punctuation: var(--chatcn-fg-muted); --chatcn-syntax-attribute: var(--chatcn-syntax-constant); --chatcn-gray-100: oklch(0.970 0 0); --chatcn-gray-200: oklch(0.950 0 0); --chatcn-gray-300: oklch(0.930 0 0); --chatcn-gray-400: oklch(0.910 0 0); --chatcn-gray-500: oklch(0.860 0 0); --chatcn-gray-600: oklch(0.800 0 0); --chatcn-gray-700: oklch(0.700 0 0); --chatcn-gray-800: oklch(0.525 0 0); --chatcn-gray-900: oklch(0.440 0 0); --chatcn-gray-1000: oklch(0.145 0 0); --chatcn-alpha-100: oklch(0 0 0 / 0.03); --chatcn-alpha-200: oklch(0 0 0 / 0.05); --chatcn-alpha-300: oklch(0 0 0 / 0.08); --chatcn-alpha-400: oklch(0 0 0 / 0.1); --chatcn-alpha-500: oklch(0 0 0 / 0.14); --chatcn-alpha-600: oklch(0 0 0 / 0.2); --chatcn-fg: var(--chatcn-gray-1000); --chatcn-fg-muted: var(--chatcn-gray-900); --chatcn-fg-subtle: var(--chatcn-gray-800); --chatcn-fg-faint: var(--chatcn-gray-700); --chatcn-border: var(--chatcn-gray-400); --chatcn-border-hover: var(--chatcn-gray-500); --chatcn-border-strong: var(--chatcn-gray-600); --chatcn-fill: var(--chatcn-gray-100); --chatcn-fill-hover: var(--chatcn-gray-200); --chatcn-fill-active: var(--chatcn-gray-300); --chatcn-scrollbar: var(--chatcn-alpha-500); --chatcn-scrollbar-hover: var(--chatcn-alpha-600); --chatcn-accent: var(--chatcn-gray-1000); --chatcn-accent-fg: var(--chatcn-bg); --chatcn-primary: var(--chatcn-gray-1000); --chatcn-primary-fg: var(--chatcn-bg); --chatcn-primary-hover: var(--chatcn-gray-900); --chatcn-shadow-border: 0 0 0 1px oklch(0 0 0 / 0.08); --chatcn-shadow-xs: 0 0 0 1px oklch(0 0 0 / 0.08), 0 1px 2px oklch(0 0 0 / 0.04); --chatcn-shadow-sm: 0 0 0 1px oklch(0 0 0 / 0.06), 0 1px 2px -1px oklch(0 0 0 / 0.06), 0 2px 4px oklch(0 0 0 / 0.04); --chatcn-shadow-sm-hover: 0 0 0 1px oklch(0 0 0 / 0.08), 0 1px 2px -1px oklch(0 0 0 / 0.08), 0 2px 4px oklch(0 0 0 / 0.06); --chatcn-shadow-md: 0 0 0 1px oklch(0 0 0 / 0.06), 0 2px 4px -1px oklch(0 0 0 / 0.06), 0 8px 16px -4px oklch(0 0 0 / 0.08); --chatcn-shadow-lg: 0 0 0 1px oklch(0 0 0 / 0.06), 0 4px 8px -2px oklch(0 0 0 / 0.06), 0 16px 32px -8px oklch(0 0 0 / 0.12); --chatcn-shadow-xl: 0 0 0 1px oklch(0 0 0 / 0.06), 0 8px 16px -4px oklch(0 0 0 / 0.08), 0 32px 64px -12px oklch(0 0 0 / 0.18); --chatcn-shadow-input-focus: 0 0 0 1px var(--chatcn-gray-900), 0 0 0 4px var(--chatcn-alpha-300); }
 
-/* Pages stand on a faint light in the theme's two colours, strongest at the top. */
-.lf-glow {
-  background-image:
-    radial-gradient(60rem 24rem at 22% -9rem, color-mix(in oklab, var(--lf-accent) 22%, transparent), transparent 70%),
-    radial-gradient(48rem 20rem at 84% -8rem, color-mix(in oklab, var(--lf-accent-2) 20%, transparent), transparent 70%);
-  background-repeat: no-repeat;
-}
-
-/* A soft tile in one colour: `--tile` on a tint of itself. */
-.lf-tile { color: var(--tile); background: color-mix(in oklab, var(--tile) 16%, transparent); }
+/* A soft tile in one colour: `--tile` on a tint of itself. The letter takes some of the text colour, or it is too pale to read in light. */
+.lf-tile { color: color-mix(in oklab, var(--tile) 65%, var(--lf-fg)); background: color-mix(in oklab, var(--tile) 16%, transparent); }
 
 /* The main action of a screen: a solid ink chip, like the affectUI primary button. */
 .lf-primary { background: var(--lf-fg); color: var(--lf-bg); transition: background-color 140ms ease, transform 160ms var(--ease-out); }
@@ -389,7 +391,7 @@ body {
 /* Keyboard focus is always visible; mouse focus stays quiet. */
 :where(button, a, [role="switch"], [tabindex], summary, tr[tabindex]):focus-visible {
   outline: 2px solid var(--lf-ring);
-  outline-offset: 1px;
+  outline-offset: 0;
 }
 
 /* Scrollbars: thin, low-contrast, darker on hover. */
@@ -431,8 +433,11 @@ button, [role="tab"], [role="menuitem"], [role="menuitemradio"] { user-select: n
 .lf-row { transition: background-color 120ms ease, color 120ms ease; }
 .lf-row:active { transform: translateY(0.5px); }
 
+/* Icons are drawn finer than Lucide does by default: at these sizes 2px looks heavy beside the text. */
+.lucide { stroke-width: 1.75; }
+
 /* Display headings. */
-.font-display { font-family: var(--font-display); letter-spacing: -0.012em; }
+.font-display { font-family: var(--font-display); }
 
 /* Skeleton shimmer for loading states. */
 .lf-skeleton {
@@ -463,13 +468,13 @@ button, [role="tab"], [role="menuitem"], [role="menuitemradio"] { user-select: n
   }
   .lf-tip:active > [role="tooltip"] { display: none; }
 
-  /* Data tables: 12px subtle header, 36px rows with a hairline above each, hover tone. */
+  /* Data tables: 12px subtle header, 32px rows with a hairline above each, hover tone. */
   .lf-table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
   .lf-table th {
-    height: 32px; padding: 0 12px; text-align: left; vertical-align: middle;
+    height: 28px; padding: 0 10px; text-align: left; vertical-align: middle;
     font-size: 12px; font-weight: 500; color: var(--lf-fg-subtle); white-space: nowrap;
   }
-  .lf-table td { height: 36px; padding: 0 12px; vertical-align: middle; color: var(--lf-fg); border-top: 1px solid var(--lf-border); }
+  .lf-table td { height: 32px; padding: 0 10px; vertical-align: middle; color: var(--lf-fg); border-top: 1px solid var(--lf-border); }
   .lf-table th:first-child, .lf-table td:first-child { padding-left: 8px; }
   .lf-table th:last-child, .lf-table td:last-child { padding-right: 8px; }
   .lf-table tbody tr { transition: background-color 120ms ease; }
@@ -515,7 +520,7 @@ button, [role="tab"], [role="menuitem"], [role="menuitemradio"] { user-select: n
    (e.g. [&_.prose-lf]:text-[13px]) win without "!". Sizes sit on the type scale: body 14px, h1 16px,
    h2 15px, h3 14px; code blocks 12px on the recessed tone without a border. */
 @layer components {
-  .prose-lf { font-size: 14px; line-height: 1.68; overflow-wrap: anywhere; }
+  .prose-lf { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
   .prose-lf > :first-child { margin-top: 0; }
   .prose-lf > :last-child { margin-bottom: 0; }
   .prose-lf p { margin: 0.7em 0; }
@@ -656,6 +661,7 @@ button, [role="tab"], [role="menuitem"], [role="menuitemradio"] { user-select: n
   --chatcn-shadow-input-focus: 0 0 0 1px var(--chatcn-gray-800), 0 0 0 4px var(--chatcn-alpha-300);
 }
 
+/* The chat library names its steps after its own sizes; here they are drawn on the app's scale (12, 13, 14, 15, 18). */
 @utility chatcn-text-12 {
     font-size: 0.75rem;
     line-height: 1rem;
@@ -663,51 +669,51 @@ button, [role="tab"], [role="menuitem"], [role="menuitemradio"] { user-select: n
 }
 
 @utility chatcn-text-13 {
+    font-size: 0.75rem;
+    line-height: 1.125rem;
+    letter-spacing: 0em;
+}
+
+@utility chatcn-text-14 {
     font-size: 0.8125rem;
     line-height: 1.25rem;
     letter-spacing: 0em;
 }
 
-@utility chatcn-text-14 {
-    font-size: 0.875rem;
-    line-height: 1.25rem;
-    letter-spacing: -0.003em;
-}
-
 @utility chatcn-text-15 {
-    font-size: 0.9375rem;
-    line-height: 1.5rem;
-    letter-spacing: -0.006em;
+    font-size: 0.875rem;
+    line-height: 1.375rem;
+    letter-spacing: 0em;
 }
 
 @utility chatcn-text-16 {
-    font-size: 1rem;
-    line-height: 1.5rem;
-    letter-spacing: -0.01em;
+    font-size: 0.9375rem;
+    line-height: 1.25rem;
+    letter-spacing: -0.006em;
 }
 
 @utility chatcn-text-18 {
-    font-size: 1.125rem;
-    line-height: 1.625rem;
-    letter-spacing: -0.015em;
+    font-size: 0.9375rem;
+    line-height: 1.375rem;
+    letter-spacing: -0.006em;
 }
 
 @utility chatcn-text-20 {
-    font-size: 1.25rem;
-    line-height: 1.75rem;
-    letter-spacing: -0.018em;
+    font-size: 1.125rem;
+    line-height: 1.5rem;
+    letter-spacing: -0.014em;
 }
 
 @utility chatcn-text-24 {
-    font-size: 1.5rem;
-    line-height: 2rem;
-    letter-spacing: -0.022em;
+    font-size: 1.125rem;
+    line-height: 1.5rem;
+    letter-spacing: -0.014em;
 }
 
 @utility chatcn-text-32 {
-    font-size: 2rem;
-    line-height: 2.5rem;
-    letter-spacing: -0.028em;
+    font-size: 1.5rem;
+    line-height: 1.875rem;
+    letter-spacing: -0.018em;
 }
 
 @utility chatcn-text-40 {
@@ -891,5 +897,32 @@ button, [role="tab"], [role="menuitem"], [role="menuitemradio"] { user-select: n
   --chatcn-amber-border: color-mix(in oklab, var(--lf-warn) 32%, var(--lf-bg));
   --chatcn-green-bg: color-mix(in oklab, var(--lf-good) 10%, var(--lf-bg));
   --chatcn-green-border: color-mix(in oklab, var(--lf-good) 32%, var(--lf-bg));
-  --chatcn-shadow-input-focus: 0 0 0 1px var(--lf-border-strong), 0 0 0 4px var(--lf-ring);
+  --chatcn-shadow-input-focus: 0 0 0 1px var(--lf-ring), 0 0 0 4px color-mix(in oklab, var(--lf-accent) 40%, transparent);
+  /* The first line of a chart is the one that counts. */
+  --chatcn-chart-1: var(--lf-accent);
+}
+
+/* The moss character (components/mission/Presence.tsx). Poses bend into each other; each mood has one motion. */
+@keyframes lf-moss-grow { 0%, 55%, 100% { transform: none; } 25% { transform: scaleY(0.72); } }
+@keyframes lf-moss-bob { 0%, 70%, 100% { transform: none; } 35% { transform: scaleY(1.09); } }
+@keyframes lf-moss-sway { 0%, 100% { transform: rotate(-2.5deg); } 50% { transform: rotate(2.5deg); } }
+@keyframes lf-moss-hop { 0%, 100% { transform: none; } 20% { transform: scaleY(0.78); } 50% { transform: translateY(-2.4px) scaleY(1.08); } 78% { transform: scaleY(0.94); } }
+@keyframes lf-moss-wave { 0%, 60%, 100% { transform: none; } 10%, 30%, 50% { transform: rotate(13deg); } 20%, 40% { transform: rotate(-9deg); } }
+@keyframes lf-moss-sigh { 0%, 100% { transform: none; } 50% { transform: scaleY(0.93); } }
+@keyframes lf-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+@media (prefers-reduced-motion: no-preference) {
+  .lf-moss { transition: color 400ms var(--ease-out); }
+  .lf-moss-line { transition: d 550ms var(--ease-out); }
+  .lf-moss-head { transition: transform 550ms var(--ease-out); }
+  .lf-moss-line, .lf-moss-head { transition-delay: calc(var(--i) * 70ms); }
+  .lf-moss-stalk { animation-delay: calc(var(--i) * 180ms); }
+  .lf-moss[data-mood="grow"] .lf-moss-stalk { animation: lf-moss-grow 1.5s ease-in-out calc(var(--i) * 180ms) infinite; }
+  .lf-moss[data-mood="up"] .lf-moss-stalk { animation: lf-moss-bob 2.4s ease-in-out calc(var(--i) * 200ms) infinite; }
+  .lf-moss[data-mood="down"] .lf-moss-stalk { animation: lf-moss-bob 2.4s ease-in-out calc(var(--i) * 200ms) infinite; }
+  .lf-moss[data-mood="flat"] .lf-moss-stalk { animation: lf-moss-sway 3.6s ease-in-out infinite; }
+  .lf-moss[data-mood="worse"] .lf-moss-stalk, .lf-moss[data-mood="upset"] .lf-moss-stalk { animation: lf-moss-sigh 3.2s ease-in-out calc(var(--i) * 120ms) 3; }
+  .lf-moss[data-mood="cheer"] .lf-moss-stalk { animation: lf-moss-hop 620ms var(--ease-out) calc(var(--i) * 110ms) 2; }
+  .lf-moss[data-mood="ask"] .lf-moss-stalk:last-child { animation: lf-moss-wave 2.8s ease-in-out infinite; }
+  .lf-moss[data-still] .lf-moss-stalk { animation: none; }
+  .lf-moss-breathe { animation: lf-breathe 2.6s ease-in-out infinite; }
 }

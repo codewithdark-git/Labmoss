@@ -50,7 +50,6 @@ export function shortDuration(ms: number) {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
-/** Asked to stop, and still saving its files on Kaggle. Stop now ends it at once, without them. */
-export const isStopping = (run: Run) => !isTerminalRun(run.status) && typeof run.handle?.stoppingAt === "number";
+export { isStopping } from "./runFacts";
 /** Ended on Kaggle, but its files have not arrived here. */
 export const filesMissing = (run: Run) => isTerminalRun(run.status) && Array.isArray(run.handle?.filesOnKaggle);

@@ -1,26 +1,27 @@
-// The Overview panel. Project first (environment, improvement, context, changes), then the work under
-// way: the agent and its sub-agents, runs, downloads and other chats, then the compute in use.
-// The dashboard already shows the quota and notices, so they are left out there.
+// The Work panel: what the page beside it does not say. The plan, the team, the results so far, runs and downloads;
+// below that what changed on disk, the setup, and the compute in use. lib/oneplace.ts decides what is left out.
 import { isStopping, kaggleTiming, shortDuration } from "../lib/kaggleTiming";
 import { useMemo, useRef, useState } from "react";
-import { ChevronRight, FlaskConical, GraduationCap, Square } from "lucide-react";
+import { Square } from "lucide-react";
 import StatusBadge from "./StatusBadge";
 import { RunProgressLine, useRunProgress } from "./RunProgress";
 import { api, errText, type GpuSample, type Run, type RunStatus } from "../lib/api";
 import {
-  acceleratorLabel, collapseSamples, noticeSummary, openChatAnywhere, openRunAnywhere, refreshOverview, runCompute, runName,
+  acceleratorLabel, collapseSamples, isTerminalRun, noticeSummary, openChatAnywhere, openRunAnywhere, refreshOverview, runCompute, runName,
   RUN_STATUS_TEXT, useKaggleUse, useLive, useRunSamples,
 } from "../lib/status";
+import { jobState } from "../lib/jobs";
+import { useProjectRuns } from "../lib/projectState";
 import { useApp } from "../lib/store";
-import { useChats } from "../lib/chats";
-import { shortTime } from "../lib/projectState";
+import { cardedRuns, panelRuns } from "../lib/oneplace";
+import { useOpenChatFeed } from "../lib/openChatFeed";
 import { FinishedRow, ProjectSections } from "./Overview";
 import { LeadDot, LINE, ROW, Section } from "./PanelRow";
 import { KaggleQuotaBar, useQuotaRefresh } from "./GpuActivity";
 import { ResourcesPanel } from "../pages/Runs";
 import { BACKEND_LABEL } from "../lib/labels";
-import { Button, ErrorNote, IconButton, InlineConfirm, Meter, RelTime, Skeleton, Sparkline, formatMb, useNow, cn, REVEAL } from "./ui";
-import PlanChecklist from "./PlanChecklist";
+import { EmptyState, ErrorNote, IconButton, InlineConfirm, Meter, RelTime, Skeleton, Sparkline, formatMb, useNow, cn, REVEAL } from "./ui";
+import { JobSections, ResultsSection } from "./mission/WorkPanel";
 import { TransferRow, useTransfers } from "./Transfers";
 import { formatPct } from "./ResourceChart";
 import { BackgroundRunRow, type BackgroundRunStatus } from "@/components/ui/chatcn/background-run";
@@ -41,14 +42,14 @@ function LiveMeter({ run }: { run: Run }) {
   const kind = runCompute(run);
   const series = points.map((p) => (kind === "kaggle-gpu" ? p.gpuUtil ?? null : p.cpuPct ?? null));
   if (!last) {
-    return run.status === "running" ? <div className="text-[11px] text-fg-subtle">Waiting for the first usage sample</div> : null;
+    return run.status === "running" ? <div className="text-micro text-fg-subtle">Waiting for the first usage sample</div> : null;
   }
   const text = kind === "kaggle-gpu"
     ? [`GPU ${formatPct(last.gpuUtil)}`, last.powerW != null ? `${Math.round(last.powerW)} W` : null, last.gpuMemMb != null ? formatMb(last.gpuMemMb) : null]
     : [`CPU ${formatPct(last.cpuPct)}`, last.ramMb != null ? `RAM ${formatMb(last.ramMb)}` : null];
   return (
     <div className="flex items-center gap-2 pt-0.5">
-      <span className="tabular shrink-0 text-[11px] text-fg-muted">{text.filter(Boolean).join(" · ")}</span>
+      <span className="tabular shrink-0 text-micro text-fg-muted">{text.filter(Boolean).join(" · ")}</span>
       {series.length > 1 && <Sparkline values={series} height={12} className="min-w-0 flex-1 text-accent" label="Recent usage" />}
     </div>
   );
@@ -116,7 +117,7 @@ function GpuBlock({ gpu, history }: { gpu: GpuSample; history: (number | null)[]
       <Meter label="GPU" value={formatPct(gpu.utilPct)} pct={gpu.utilPct ?? null} history={history} />
       <Meter label="GPU memory" value={gpu.memUsedMb == null ? "–" : `${formatMb(gpu.memUsedMb)} / ${formatMb(gpu.memTotalMb)}`} pct={memPct} />
       {(gpu.powerW != null || gpu.tempC != null) && (
-        <div className="tabular flex justify-between text-[11px] text-fg-subtle">
+        <div className="tabular flex justify-between text-micro text-fg-subtle">
           <span>{gpu.powerW != null ? `${Math.round(gpu.powerW)} W${gpu.powerLimitW ? ` of ${Math.round(gpu.powerLimitW)}` : ""}` : ""}</span>
           <span>{gpu.tempC != null ? `${Math.round(gpu.tempC)} °C` : ""}</span>
         </div>
@@ -200,7 +201,7 @@ function NoticesSection() {
                   <LeadDot tone={v.tone} />
                   <span className="min-w-0 flex-1">
                     <span className={LINE}>
-                      <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{v.title}</span>
+                      <span className="min-w-0 flex-1 truncate text-ui text-fg">{v.title}</span>
                       <RelTime ms={n.createdAt} now={now} />
                     </span>
                     {v.detail && <span className="block truncate text-xs text-fg-subtle">{v.detail}</span>}
@@ -222,7 +223,6 @@ function RunResourcesSection({ run, now }: { run: Run; now: number }) {
   return (
     <Section title={gpu ? "This run · GPU" : run.backend === "kaggle" ? "This run · Kaggle CPU" : `This run · ${BACKEND_LABEL.local}`}>
       <div className="px-2">
-        <p className="mb-2 truncate text-[13px] text-fg" title={runName(run)}>{runName(run)}</p>
         <ResourcesPanel run={run} now={now} bare />
       </div>
     </Section>
@@ -230,41 +230,33 @@ function RunResourcesSection({ run, now }: { run: Run; now: number }) {
 }
 
 
-// ---------- agents at work ----------
+// ---------- paused chats ----------
 
-/** Chats whose agent is busy, waiting for approval or parked on a run, across all projects; the
- *  ones cut off by closing the app come after them, since nothing happens there until you write. */
-function AgentsSection() {
+/** Chats cut off by closing the app, where nothing happens until you write. Those of the open project say it in the
+ *  sidebar. What is at work is never here: the page, the sidebar's rows and its last line have it. */
+function PausedSection({ projectId }: { projectId: string | null }) {
   const byChat = useLive((s) => s.byChat);
   const chats = useLive((s) => s.chats);
   const projects = useApp((s) => s.projects);
-  // The chat on screen shows its own state.
-  const open = useApp((s) => (s.view === "chat" ? s.chatId : null));
-  const items = useMemo(
+  const shown = useMemo(
     () => Object.values(byChat)
-      .filter((st) => st.state !== "idle" && st.state !== "error" && chats[st.chatId] && st.chatId !== open)
-      .sort((a, b) => (a.state === "waiting_approval" ? -1 : b.state === "waiting_approval" ? 1 : b.updatedAt - a.updatedAt)),
-    [byChat, chats, open],
+      .filter((st) => jobState(st) === "paused" && chats[st.chatId] && chats[st.chatId].projectId !== projectId)
+      .sort((a, b) => b.updatedAt - a.updatedAt),
+    [byChat, chats, projectId],
   );
-  const paused = items.filter((st) => st.state === "paused");
-  const working = items.filter((st) => st.state !== "paused");
-  const list = (title: string, shown: typeof items) => !!shown.length && (
-    <Section title={title} count={shown.length}>
+  if (!shown.length) return null;
+  return (
+    <Section title={projectId ? "Paused in other projects" : "Paused chats"} count={shown.length}>
       <ul className="space-y-px">
         {shown.map((st) => {
           const c = chats[st.chatId];
-          const project = projects.find((p) => p.id === c.projectId);
-          const auto = !!c.autoresearch || c.permissionMode === "autoresearch";
-          const meta = [project?.name, auto ? "AutoResearch" : c.agent === "mlintern" ? "ML Intern" : null, st.message].filter(Boolean).join(" · ");
+          const meta = [projects.find((p) => p.id === c.projectId)?.name, st.message].filter(Boolean).join(" · ");
           return (
             <li key={st.chatId}>
               <button type="button" onClick={() => openChatAnywhere(c.id)} className={ROW} title={`${c.title || "New chat"}${meta ? ` · ${meta}` : ""}`}>
                 <span className="flex h-5 shrink-0 items-center"><StatusBadge status={st} variant="icon" /></span>
                 <span className="min-w-0 flex-1">
-                  <span className={cn(LINE, "gap-1.5")}>
-                    <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{c.title || "New chat"}</span>
-                    {auto ? <FlaskConical aria-hidden className="size-3.5 shrink-0 text-accent" /> : c.agent === "mlintern" ? <GraduationCap aria-hidden className="size-3.5 shrink-0 text-fg-subtle" /> : null}
-                  </span>
+                  <span className={LINE}><span className="min-w-0 flex-1 truncate text-ui text-fg">{c.title || "New chat"}</span></span>
                   {meta && <span className="block truncate text-xs text-fg-subtle">{meta}</span>}
                 </span>
               </button>
@@ -272,50 +264,6 @@ function AgentsSection() {
           );
         })}
       </ul>
-    </Section>
-  );
-  return <>{list("Other agents at work", working)}{list("Paused chats", paused)}</>;
-}
-
-/** The agent of the open chat: what it is doing, its plan and its sub-agents. */
-function OpenChatSection() {
-  const work = useChats((s) => s.work);
-  const view = useApp((s) => s.view);
-  const status = useLive((s) => (work ? s.byChat[work.chatId] : undefined));
-  const now = useNow(!!work?.live);
-  const [all, setAll] = useState(false);
-  if (!work || view !== "chat" || (!work.plan.length && !work.subAgents.length && !work.live)) return null;
-  const agents = all ? work.subAgents : work.subAgents.slice(0, 4);
-  return (
-    <Section title="This chat">
-      {work.live && (
-        <div className="flex items-center gap-2 px-2 py-1.5 text-[13px]">
-          <LeadDot tone="live" pulse /><span className="min-w-0 flex-1 truncate text-fg">{status?.message || "Thinking"}</span>
-        </div>
-      )}
-      {work.plan.length > 0 && <PlanChecklist items={work.plan} container="bare" className="px-2 pb-1" />}
-      <ul className="space-y-px">
-        {agents.map((a) => {
-          const took = a.startedAt ? (a.endedAt ?? (a.running ? now : a.startedAt)) - a.startedAt : 0;
-          const last = a.running ? a.output.trim().split("\n").pop() : "";
-          return (
-            <li key={a.id}>
-              <button type="button" className={ROW} title={a.task} onClick={() => useApp.getState().openPage({ kind: "agent", id: a.id })}>
-                <LeadDot tone={a.running ? "live" : a.failed ? "bad" : "good"} pulse={a.running} />
-                <span className="min-w-0 flex-1">
-                  <span className={LINE}>
-                    <span className="min-w-0 flex-1 truncate text-[13px] text-fg">{a.agent.charAt(0).toUpperCase() + a.agent.slice(1)}</span>
-                    <span className="tabular shrink-0 text-[11px] text-fg-subtle">{took >= 1000 ? shortTime(took) : a.running ? "Starting" : a.failed ? "Failed" : "Done"}</span>
-                    <ChevronRight aria-hidden className="size-3.5 shrink-0 text-fg-subtle" />
-                  </span>
-                  <span className="block truncate text-xs text-fg-subtle">{last || a.task}</span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-      {work.subAgents.length > 4 && <Button size="sm" variant="ghost" onClick={() => setAll((v) => !v)}>{all ? "Show fewer" : `Show ${work.subAgents.length - 4} more`}</Button>}
     </Section>
   );
 }
@@ -331,37 +279,45 @@ function TransfersSection() {
   );
 }
 
-/** The Overview panel's first page. */
+function RunRows({ runs, now }: { runs: Run[]; now: number }) {
+  return runs.length > 0 && <ul className="space-y-px">{runs.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>;
+}
+/** The live runs that the page does not show, and the way to the ended ones. */
+function ProjectRunsSection({ runs, projectId, now }: { runs: Run[]; projectId: string; now: number }) {
+  const ended = useProjectRuns(projectId).value?.some((r) => isTerminalRun(r.status));
+  if (!runs.length && !ended) return null;
+  return <Section title="Runs"><RunRows runs={runs} now={now} /><FinishedRow projectId={projectId} /></Section>;
+}
+
+/** The Work panel's first page. */
 export function TasksBody() {
   const runsMap = useLive((s) => s.runs);
   const runs = useMemo(() => Object.values(runsMap).sort((a, b) => b.createdAt - a.createdAt), [runsMap]);
   const now = useNow(runs.length > 0);
   const localRuns = runs.filter((r) => r.backend === "local");
-  const onDashboard = useApp((s) => s.view === "dashboard");
+  const view = useApp((s) => s.view);
+  const home = view === "dashboard";
   const railRun = useApp((s) => (s.view === "runs" ? s.railRun : null));
-  // The open run has its own section above: do not list it twice.
   const project = useApp((s) => (s.projectOpen ? s.projects.find((p) => p.id === s.projectId) ?? null : null));
-  const others = railRun ? runs.filter((r) => r.id !== railRun.id) : runs;
+  const messages = useOpenChatFeed((s) => s.messages);
+  const carded = useMemo(() => (view === "chat" && runs.length ? cardedRuns(messages) : new Set<string>()), [view, runs.length, messages]);
+  const listed = panelRuns(runs, { view, projectId: project?.id ?? null, carded });
   return (
-    <div className="min-h-0 flex-1 animate-lf-fade overflow-y-auto overflow-x-hidden pb-6">
-      {project && <ProjectSections key={project.id} project={project} />}
-      <OpenChatSection />
+    <div className="flex min-h-0 flex-1 animate-lf-fade flex-col overflow-y-auto overflow-x-hidden pb-6">
+      <JobSections />
+      {project && <ResultsSection key={`r${project.id}`} project={project} />}
       {railRun && railRun.backend !== "colab" && <RunResourcesSection run={railRun} now={now} />}
-      {(others.length > 0 || !railRun) && (
-        <Section title={railRun ? "Other runs" : "Runs"} count={others.length}>
-          {others.length === 0 ? (
-            <p className="px-2 py-1 text-xs text-fg-subtle">Nothing is running.</p>
-          ) : (
-            <ul className="space-y-px">{others.map((r) => <RunRow key={r.id} run={r} now={now} />)}</ul>
-          )}
-          {project && <FinishedRow key={project.id} projectId={project.id} />}
-        </Section>
-      )}
+      {/* The Runs page has the project's own runs, live and ended. */}
+      {project && view !== "runs" ? <ProjectRunsSection key={`u${project.id}`} runs={listed} projectId={project.id} now={now} />
+        : listed.length > 0 && <Section title={project ? "Runs in other projects" : "Runs"}><RunRows runs={listed} now={now} /></Section>}
       <TransfersSection />
-      <AgentsSection />
+      <PausedSection projectId={project?.id ?? null} />
+      {project && <ProjectSections key={project.id} project={project} />}
       {localRuns.length > 0 && <ThisPcSection useGpu={localRuns.some((r) => r.gpu)} />}
-      {!onDashboard && <QuotaSection />}
-      {!onDashboard && !project && <NoticesSection />}
+      {!home && <QuotaSection />}
+      {!home && !project && <NoticesSection />}
+      {/* Home has the jobs, the runs and the compute itself. */}
+      {home && <div className="hidden flex-1 flex-col justify-center px-6 pb-12 only:flex"><EmptyState compact title="Nothing more to show here">Open a job to see its plan, its results and what it changed.</EmptyState></div>}
     </div>
   );
 }

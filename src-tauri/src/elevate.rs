@@ -21,15 +21,15 @@ pub fn app_is_admin() -> bool {
 }
 
 /// Start Labmoss again with administrator rights and close this one. Refused while work is running here,
-/// because closing ends it.
+/// because closing ends it (a run with its own process goes on).
 #[tauri::command]
 pub async fn restart_as_admin(app: AppHandle, st: tauri::State<'_, crate::state::SharedState>) -> Result<(), String> {
     if is_admin() {
         return Ok(());
     }
-    let local = crate::compute::list_active_runs(&st).map_err(|e| format!("{e:#}"))?.iter().filter(|r| r.backend == "local").count();
+    let local = crate::compute::list_active_runs(&st).map_err(|e| format!("{e:#}"))?.iter().filter(|r| r.backend == "local" && !crate::compute::local::is_hosted(r)).count();
     if local > 0 || !st.turns.lock().unwrap().is_empty() {
-        return Err("An agent or a run is still working on this PC, and a restart would end it. Stop it or wait until it is done.".into());
+        return Err("An agent, a waiting run or a background command is still working on this PC, and a restart would end it. Stop it or wait until it is done.".into());
     }
     let exe = std::env::current_exe().map_err(|e| format!("Could not find the Labmoss program: {e}"))?;
     tokio::task::spawn_blocking(move || run_elevated(&exe, &format!("{WAIT_FOR}{}", std::process::id())))

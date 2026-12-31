@@ -1,6 +1,7 @@
 // The order a turn is shown in: a group of steps, what the agent said, the next group of steps.
 // Pure functions, tested in tests/steps.test.ts.
 import type { Part } from "./api";
+import { hideToolText } from "./toolText.ts";
 
 export type ToolPart = Extract<Part, { type: "tool" }>;
 
@@ -17,16 +18,17 @@ export type Segment =
   | { type: "block"; key: string; part: Part };
 
 /** Splits a message into segments in the order things happened. */
-export function segments(parts: Part[]): Segment[] {
+export function segments(parts: Part[], live = false): Segment[] {
   const out: Segment[] = [];
   let planShown = false;
   parts.forEach((p, i) => {
     const key = (p.type === "tool" && p.id) || String(i);
     const last = out[out.length - 1];
     if (p.type === "text") {
-      if (!p.text.trim()) return;
-      if (last?.type === "text") last.text += `\n\n${p.text}`;
-      else out.push({ type: "text", key, text: p.text });
+      const text = hideToolText(p.text, live && i === parts.length - 1);
+      if (!text.trim()) return;
+      if (last?.type === "text") last.text += `\n\n${text}`;
+      else out.push({ type: "text", key, text });
       return;
     }
     if (p.type === "reasoning" && !p.text.trim()) return;
@@ -52,7 +54,7 @@ export function segments(parts: Part[]): Segment[] {
 
 /** The run a finished launch_run started. */
 export function launchedRun(p: ToolPart): string | null {
-  if (p.name !== "launch_run" || p.status !== "done") return null;
+  if ((p.name !== "launch_run" && p.name !== "continue_run") || p.status !== "done") return null;
   return /\brun_[A-Za-z0-9_]+/.exec(p.output ?? "")?.[0] ?? null;
 }
 
@@ -67,6 +69,7 @@ const KINDS: { test: (n: string) => boolean; say: (names: string[]) => string }[
   { test: isRead, say: (n) => { const f = unique(n); return f.length === 1 && f[0] ? `read ${f[0]}` : `read ${count(f.length, "file")}`; } },
   { test: (n) => /^(list_files|ls|glob|grep|search_files)$/i.test(n), say: () => "looked through the project" },
   { test: (n) => /^(search_papers|get_paper|hf_search|find_dataset|web_?search|fetch_url|web_?fetch)$/i.test(n), say: (n) => `searched ${count(n.length, "source")}` },
+  { test: (n) => n === "continue_run", say: (n) => (n.length === 1 ? "continued a run" : `continued ${n.length} runs`) },
   { test: (n) => n === "launch_run", say: (n) => (n.length === 1 ? "launched a run" : `launched ${n.length} runs`) },
   { test: (n) => /^(run_status|wait_for_run)$/.test(n), say: () => "checked runs" },
   { test: (n) => n === "delegate", say: (n) => `asked ${count(n.length, "sub-agent")}` },

@@ -1,0 +1,115 @@
+1
+00:00:01,250 --> 00:00:02,313
+Research shouldn't stop
+
+2
+00:00:02,313 --> 00:00:03,653
+at asking questions.
+
+3
+00:00:05,750 --> 00:00:07,190
+Meet Labmoss.
+
+4
+00:00:07,190 --> 00:00:09,767
+An AI research lab on your desktop.
+
+5
+00:00:12,850 --> 00:00:14,553
+Open a project, and everything
+
+6
+00:00:14,553 --> 00:00:16,710
+it needs is in one workspace.
+
+7
+00:00:16,710 --> 00:00:19,177
+Files, runs, papers and notes.
+
+8
+00:00:20,500 --> 00:00:22,820
+Tell the agent what you want to learn.
+
+9
+00:00:22,820 --> 00:00:24,589
+It reads your code first, then
+
+10
+00:00:24,589 --> 00:00:26,888
+proposes a plan you can check.
+
+11
+00:00:30,700 --> 00:00:31,747
+Approve it, and the
+
+12
+00:00:31,747 --> 00:00:33,620
+experiment runs for real.
+
+13
+00:00:33,620 --> 00:00:35,000
+Live logs.
+
+14
+00:00:35,000 --> 00:00:36,200
+Live metrics.
+
+15
+00:00:36,200 --> 00:00:38,553
+And a plain-language report when it ends.
+
+16
+00:00:43,100 --> 00:00:44,634
+Run on your own PC, or
+
+17
+00:00:44,634 --> 00:00:46,934
+send it to a Kaggle GPU.
+
+18
+00:00:50,450 --> 00:00:52,258
+Then turn on AutoResearch.
+
+19
+00:00:52,950 --> 00:00:54,467
+It sets a baseline, tries
+
+20
+00:00:54,467 --> 00:00:56,530
+an idea, and measures it.
+
+21
+00:00:56,530 --> 00:00:58,270
+The numbers decide what stays.
+
+22
+00:00:58,270 --> 00:00:59,534
+And every result shapes
+
+23
+00:00:59,534 --> 00:01:01,128
+the next experiment.
+
+24
+00:01:02,800 --> 00:01:05,680
+Papers, datasets, skills and sub-agents.
+
+25
+00:01:05,680 --> 00:01:06,591
+All connected.
+
+26
+00:01:08,250 --> 00:01:09,133
+Your research.
+
+27
+00:01:09,133 --> 00:01:09,824
+Your lab.
+
+28
+00:01:09,824 --> 00:01:10,477
+Your AI.
+
+29
+00:01:11,300 --> 00:01:13,771
+Labmoss is free and open source.

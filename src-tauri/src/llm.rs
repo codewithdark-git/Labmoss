@@ -513,10 +513,37 @@ impl std::fmt::Display for TooLong {
 }
 impl std::error::Error for TooLong {}
 
+/// This one model cannot answer, although its provider can be reached with this key. Another model may.
+#[derive(Debug)]
+pub struct ModelDown {
+    pub why: DownWhy,
+    pub message: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownWhy {
+    /// It does not answer, or its servers fail.
+    Silent,
+    /// Too many requests, for longer than we wait.
+    Busy,
+    /// This account cannot use it.
+    Gone,
+}
+impl std::fmt::Display for ModelDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ModelDown {}
+fn down(why: DownWhy, message: String) -> anyhow::Error {
+    anyhow::Error::new(ModelDown { why, message })
+}
+
 /// Setting that keeps the window a server named when it refused a request.
 fn learned_context_key(provider: &Provider, model: &str) -> String {
     format!("llm.contextLearned.{}.{model}", provider.id)
 }
+
+const SILENT: &str = "No data arrived";
 
 /// A stream that broke before its end.
 #[derive(Debug)]
@@ -549,8 +576,8 @@ fn on_this_pc(base: &str) -> bool {
 /// `model_limits`, and per-endpoint finish-reason counters.
 ///
 /// Each kind of re-ask (empty reply, invalid arguments) happens at most once per call,
-/// so one guarded call makes at most three requests. Text from a discarded attempt
-/// has already been streamed to `on`; the returned `Completion` is the final attempt.
+/// so one guarded call makes at most three requests. A discarded attempt is taken back with
+/// `Restart`; the returned `Completion` is the final attempt, and its text is what was streamed.
 pub async fn stream_chat_guarded(
     st: &SharedState,
     provider: &Provider,
@@ -578,24 +605,45 @@ pub async fn stream_chat_guarded_effort(
 ) -> anyhow::Result<Completion> {
     use crate::llm_guard as g;
     let endpoint = provider.base_url.as_str();
-    let known = g::tool_names(tools);
     let mut msgs: Vec<Value> = messages.to_vec();
     g::normalize_history(&mut msgs);
     let mut empty_reasked = false;
     let mut schema_reasked = false;
     loop {
-        let mut c = stream_chat_effort(st, provider, model, &msgs, tools, effort, cancel, &mut on).await?;
-        let mut repairs: Vec<&str> = Vec::new();
-
-        // (1) tool calls leaked into content
-        if c.tool_calls.is_empty() && !known.is_empty() {
-            if let Some((calls, cleaned)) = g::extract_leaked_calls(&c.content, &known) {
-                c.tool_calls = calls;
-                c.content = cleaned;
-                c.finish_reason = Some("tool_calls".into());
-                repairs.push("leaked_calls");
-                g::bump(endpoint, model, g::Counter::LeakedRepaired);
+        // (1) tool calls written as text: held back from the chat, and run as calls
+        let mut filter = g::CallFilter::new(tools);
+        let mut c = stream_chat_effort(st, provider, model, &msgs, tools, effort, cancel, |ev| match ev {
+            StreamEvent::Text(t) => {
+                let show = filter.push(&t);
+                if !show.is_empty() {
+                    on(StreamEvent::Text(show));
+                }
             }
+            StreamEvent::Restart => {
+                filter.reset();
+                on(StreamEvent::Restart);
+            }
+            ev => on(ev),
+        })
+        .await?;
+        let mut repairs: Vec<&str> = Vec::new();
+        // A call cut off by the output limit would be cut off again: the caller explains instead.
+        let cut = c.finish_reason.as_deref() == Some("length");
+        let written = filter.finish(cut);
+        if !written.tail.is_empty() {
+            on(StreamEvent::Text(written.tail));
+        }
+        // Exactly what was shown.
+        c.content = filter.shown().to_string();
+        let mut unreadable = written.dropped;
+        if !c.tool_calls.is_empty() {
+            unreadable = false;
+        } else if !written.calls.is_empty() && !tools.is_empty() {
+            c.tool_calls = written.calls;
+            c.finish_reason = Some("tool_calls".into());
+            unreadable = false;
+            repairs.push("leaked_calls");
+            g::bump(endpoint, model, g::Counter::LeakedRepaired);
         }
         // Small slips in names and types are put right here instead of asking again.
         if !tools.is_empty() {
@@ -630,9 +678,8 @@ pub async fn stream_chat_guarded_effort(
                 .collect()
         };
 
-        let will_reask_empty = empty && !empty_reasked;
-        // A call cut off by the output limit would be cut off again: the caller explains instead.
-        let cut = c.finish_reason.as_deref() == Some("length");
+        let unreadable = unreadable && !tools.is_empty() && !cut;
+        let will_reask_empty = (empty || unreadable) && !empty_reasked;
         let will_reask_schema = !errors.is_empty() && !schema_reasked && !cut;
         if empty {
             g::bump(endpoint, model, g::Counter::EmptyStop);
@@ -649,11 +696,19 @@ pub async fn stream_chat_guarded_effort(
 
         if will_reask_empty {
             empty_reasked = true;
-            msgs.push(json!({"role": "user", "content": "Your last reply was empty. Continue: either call a tool or answer."}));
+            on(StreamEvent::Restart);
+            msgs.push(json!({"role": "user", "content": if unreadable {
+                "Your last reply contained a tool call written as text that could not be read, so nothing ran. Use the tool-call format of this API, with complete arguments."
+            } else if tools.is_empty() {
+                "Your last reply was empty. Answer in plain text. No tools can be called now."
+            } else {
+                "Your last reply was empty. Continue: either call a tool or answer."
+            }}));
             continue;
         }
         if will_reask_schema {
             schema_reasked = true;
+            on(StreamEvent::Restart);
             push_schema_reask(&mut msgs, &c, &errors);
             continue;
         }
@@ -670,7 +725,7 @@ fn push_schema_reask(msgs: &mut Vec<Value>, c: &Completion, errors: &[(usize, St
             .iter()
             .map(|t| json!({"id": t.id, "type": "function", "function": {"name": t.name, "arguments": t.arguments}}))
             .collect();
-        let content = if c.content.trim().is_empty() { Value::Null } else { json!(c.content) };
+        let content = if c.content.trim().is_empty() { Value::Null } else { json!(c.content.trim()) };
         msgs.push(json!({"role": "assistant", "content": content, "tool_calls": calls}));
         for (i, t) in c.tool_calls.iter().enumerate() {
             let text = match err_for(i) {
@@ -886,7 +941,10 @@ async fn stream_chat_effort(
                 Err(_) => {
                     stalls += 1;
                     if stalls > MAX_STALLS {
-                        bail!("{} did not respond within 120 s, {stalls} times in a row. The model may be overloaded; try another one.", provider.name);
+                        return Err(down(
+                            DownWhy::Silent,
+                            format!("{} did not respond within 120 s, {stalls} times in a row. The model may be overloaded; try another one.", provider.name),
+                        ));
                     }
                     on(StreamEvent::Waiting(format!("{} is slow to answer. Asking again", provider.name)));
                     continue;
@@ -924,6 +982,11 @@ async fn stream_chat_effort(
                     ),
                 }));
             }
+            // NVIDIA answers 400 for a model whose servers are down. Its text names a "function", which the
+            // checks below would take for tools.
+            if (400..600).contains(&code) && text.to_lowercase().contains("degraded") {
+                return Err(down(DownWhy::Silent, format!("{} returned {}. {model} is not running there right now.", provider.name, http_error_message(status, &text))));
+            }
             // 500 is often a real refusal, so it gets fewer tries than an overloaded server.
             if matches!(code, 429 | 502 | 503 | 504 | 520..=524 | 529) || (code == 500 && retries < 3) {
                 if code == 429 {
@@ -953,7 +1016,7 @@ async fn stream_chat_effort(
                 } else {
                     ". The provider is temporarily unavailable; try again in a few minutes."
                 });
-                bail!(msg);
+                return Err(down(if code == 429 { DownWhy::Busy } else { DownWhy::Silent }, msg));
             }
             let lower = text.to_lowercase();
             if (code == 400 || code == 422) && ask_usage && lower.contains("stream_options") {
@@ -999,10 +1062,16 @@ async fn stream_chat_effort(
             }
             let mut msg = format!("{} returned {}", provider.name, http_error_message(status, &text));
             match status.as_u16() {
+                // The key works, but not for this model.
+                403 if lower.contains("model") && !lower.contains("api key") => {
+                    crate::model_check::learned(st, &provider.id, model, Some("Your key has no access to it"));
+                    return Err(down(DownWhy::Gone, format!("{msg}. Your key has no access to {model}.")));
+                }
                 401 | 403 => msg.push_str(". Check the API key in Settings → LLM providers."),
                 404 | 410 if lower.contains("model") || lower.contains("function") => {
                     crate::model_check::learned(st, &provider.id, model, Some("Not available on your account"));
-                    msg = format!("{model} is not available on your {} account. Choose another model for this chat.", provider.name);
+                    let msg = format!("{model} is not available on your {} account. Choose another model for this chat.", provider.name);
+                    return Err(down(DownWhy::Gone, msg));
                 }
                 404 => {
                     msg.push_str(&format!(". Check the base URL and that the model '{model}' exists."))
@@ -1025,6 +1094,14 @@ async fn stream_chat_effort(
         on(StreamEvent::Resumed);
         let mut c = match read_completion(resp, cancel, &mut on).await {
             Ok(c) => c,
+            // Connected, but the model says nothing at all: that is the model, not the line.
+            Err(e) if e.is::<Dropped>() && e.to_string().starts_with(SILENT) => {
+                stalls += 1;
+                if stalls >= MAX_STALLS {
+                    return Err(down(DownWhy::Silent, format!("{model} at {} took the request {stalls} times but did not answer. {e}.", provider.name)));
+                }
+                reconnect!(e.to_string())
+            }
             Err(e) if e.is::<Dropped>() => reconnect!(e.to_string()),
             Err(e) if e.is::<StreamFault>() && stalls < MAX_STALLS => {
                 stalls += 1;
@@ -1034,6 +1111,7 @@ async fn stream_chat_effort(
                 g::backoff_sleep(Duration::from_secs(2), cancel).await?;
                 continue;
             }
+            Err(e) if e.is::<StreamFault>() => return Err(down(DownWhy::Silent, e.to_string())),
             Err(e) => return Err(e),
         };
         c.tools_unsupported = tools_unsupported;
@@ -1219,7 +1297,7 @@ async fn read_completion(
             n = tokio::time::timeout(limit, stream.next()) => n,
         };
         let chunk = match next {
-            Err(_) => return Err(anyhow::Error::new(Dropped(format!("No data arrived for {} s", limit.as_secs())))),
+            Err(_) => return Err(anyhow::Error::new(Dropped(format!("{SILENT} for {} s", limit.as_secs())))),
             Ok(None) => break,
             // The answer was complete; only the closing bytes were lost.
             Ok(Some(Err(_))) if acc.finish_reason.is_some() => break,
@@ -1502,6 +1580,55 @@ pub(crate) mod tests {
         assert_eq!((stats.requests, stats.http_429, stats.empty_stops, stats.leaked_calls_repaired, stats.schema_reasks), (4, 1, 1, 1, 1));
         let log = std::fs::read_to_string(st.data_dir.join("diagnostics").join("llm.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 3);
+    }
+
+    fn mock_provider(base: &str) -> Provider {
+        Provider {
+            id: format!("test-{}", uuid::Uuid::new_v4().simple()), name: "Mock".into(), preset: "custom".into(), base_url: base.into(),
+            default_model: None, models: vec![], has_key: false, enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_is_down_is_told_from_a_wrong_key() {
+        for (status, body, want) in [
+            (400, r#"{"detail":"DEGRADED function cannot be invoked"}"#, Some(DownWhy::Silent)),
+            (404, r#"{"detail":"Function 'x': Not found for account"}"#, Some(DownWhy::Gone)),
+            (403, r#"{"error":{"message":"No access to this model"}}"#, Some(DownWhy::Gone)),
+            (200, "{\"error\":{\"message\":\"worker died\"}}", Some(DownWhy::Silent)),
+            // Another model would fail the same way.
+            (401, r#"{"error":{"message":"bad key"}}"#, None),
+            (402, r#"{"error":{"message":"no credit"}}"#, None),
+        ] {
+            let (base, _) = mock_server(vec![(status, "", body.to_string()); 4]).await;
+            let (st, provider) = (test_state(), mock_provider(&base));
+            let tools = vec![json!({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{}}}})];
+            let e = stream_chat_guarded(&st, &provider, "a/m", &[json!({"role":"user","content":"hi"})], &tools, &CancellationToken::new(), |_| {}).await.unwrap_err();
+            assert_eq!(e.downcast_ref::<ModelDown>().map(|d| d.why), want, "{status}: {e:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_written_as_text_runs_and_is_not_streamed() {
+        let text = "The run started.\n<tool_call> <function=wait_for_run>\n<parameter=run_id>\nrun_1\n</parameter>\n</function>\n</tool_call>";
+        let half = "One moment.\n<function=wait_for_run>\n<parameter=run_id>\nrun_";
+        let script = vec![(200, "", msg_body(json!(half), Value::Null, "stop")), (200, "", msg_body(json!(text), Value::Null, "stop"))];
+        let (base, seen) = mock_server(script).await;
+        let (st, provider) = (test_state(), mock_provider(&base));
+        let tools = vec![json!({"type":"function","function":{"name":"wait_for_run","parameters":{"type":"object","properties":{"run_id":{"type":"string"}}}}})];
+        let mut shown = String::new();
+        let c = stream_chat_guarded(&st, &provider, "a/nemotron-9b", &[json!({"role":"user","content":"go"})], &tools, &CancellationToken::new(), |e| match e {
+            StreamEvent::Text(t) => shown.push_str(&t),
+            StreamEvent::Restart => shown.clear(),
+            _ => {}
+        })
+        .await
+        .unwrap();
+        assert_eq!((c.tool_calls.len(), c.tool_calls[0].name.as_str(), c.tool_calls[0].arguments.as_str()), (1, "wait_for_run", r#"{"run_id":"run_1"}"#));
+        assert_eq!((shown.trim(), shown == c.content), ("The run started.", true));
+        // The half call was asked for again, with the reason.
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[1]["messages"].to_string().contains("could not be read"));
     }
 
     #[test]

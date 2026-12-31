@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 use crate::llm::ToolCall;
 use crate::state::AppState;
 
+mod text_calls;
+pub use text_calls::CallFilter;
+
 // ---------------------------------------------------------------------------
 // Tool-call ids
 // ---------------------------------------------------------------------------
@@ -202,8 +205,8 @@ fn args_string(v: Option<&Value>) -> String {
     }
 }
 
-/// Interpret one JSON value as tool call(s), if it is shaped like one and names known tools.
-fn value_to_calls(v: &Value, known: &HashSet<String>) -> Option<Vec<(String, String)>> {
+/// Interpret one JSON value as tool call(s), if it is shaped like one and names known tools (None = any name).
+fn value_to_calls(v: &Value, known: Option<&HashSet<String>>) -> Option<Vec<(String, String)>> {
     match v {
         Value::Array(a) if !a.is_empty() => {
             let mut out = Vec::new();
@@ -221,7 +224,7 @@ fn value_to_calls(v: &Value, known: &HashSet<String>) -> Option<Vec<(String, Str
             }
             let name = o.get("name").or_else(|| o.get("tool")).or_else(|| o.get("tool_name")).and_then(|n| n.as_str())?;
             let name = clean_name(name);
-            if !known.contains(&name) {
+            if known.is_some_and(|k| !k.contains(&name)) {
                 return None;
             }
             let args = ["arguments", "parameters", "args", "input"].iter().find_map(|k| o.get(*k));
@@ -233,25 +236,6 @@ fn value_to_calls(v: &Value, known: &HashSet<String>) -> Option<Vec<(String, Str
         }
         _ => None,
     }
-}
-
-/// `s` consists only of whitespace, separators and JSON tool calls → those calls.
-fn whole_text_calls(s: &str, known: &HashSet<String>) -> Option<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let b = s.as_bytes();
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_whitespace() || c == b',' || c == b';' {
-            i += 1;
-            continue;
-        }
-        let end = json_span(s, i)?;
-        let v: Value = serde_json::from_str(&s[i..end]).ok()?;
-        out.extend(value_to_calls(&v, known)?);
-        i = end;
-    }
-    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Parse a python-style kwargs list: `path="a", n=3, flag=true`.
@@ -315,70 +299,8 @@ fn parse_kwargs(s: &str) -> Option<Value> {
     Some(Value::Object(obj))
 }
 
-fn arg_value(raw: &str) -> Value {
-    let t = raw.trim();
-    serde_json::from_str::<Value>(t).ok().filter(|v| !v.is_string() || t.starts_with('"')).unwrap_or_else(|| Value::String(t.to_string()))
-}
-
-static RE_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<(tool_call|tool_calls|function_call|toolcall)>(.*?)(?:</(?:tool_call|tool_calls|function_call|toolcall)>|\z)").unwrap()
-});
-static RE_FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)```[ \t]*[A-Za-z_\-]*[ \t]*\r?\n?(.*?)```").unwrap());
-static RE_KIMI: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)<\|tool_call_begin\|>\s*(?:functions\.)?([\w.\-]+?)(?::\d+)?\s*<\|tool_call_argument_begin\|>(.*?)<\|tool_call_end\|>").unwrap()
-});
-static RE_XML_FN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<function=([\w.\-]+)>(.*?)</function>").unwrap());
-static RE_XML_PARAM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<parameter=([\w\-]+)>(.*?)</parameter>").unwrap());
-static RE_ARG_KV: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>").unwrap());
 static RE_FUNCTIONS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"functions\.([A-Za-z_][\w\-]*)(?::\d+)?\s*([({])").unwrap());
-static RE_BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n(?:[ \t]*\n)+").unwrap());
-
-const SPECIAL_TOKENS: &[&str] = &[
-    "[TOOL_CALLS]",
-    "<|python_tag|>",
-    "<|tool_calls_section_begin|>",
-    "<|tool_calls_section_end|>",
-    "<|eom_id|>",
-    "<|eot_id|>",
-    "<|im_end|>",
-];
-
-/// Calls in a tag/fence body: JSON, GLM arg_key/arg_value, Qwen `<function=…>`, or `functions.x(...)`.
-fn inner_calls(inner: &str, known: &HashSet<String>) -> Option<Vec<(String, String)>> {
-    let t = inner.trim();
-    if let Some(c) = whole_text_calls(t, known) {
-        return Some(c);
-    }
-    // GLM: name\n<arg_key>k</arg_key><arg_value>v</arg_value>…
-    if let Some(first) = t.find("<arg_key>") {
-        let name = clean_name(&t[..first]);
-        if known.contains(&name) {
-            let mut obj = serde_json::Map::new();
-            for cap in RE_ARG_KV.captures_iter(t) {
-                obj.insert(cap[1].trim().to_string(), arg_value(&cap[2]));
-            }
-            return Some(vec![(name, Value::Object(obj).to_string())]);
-        }
-    }
-    // Bare name with no arguments (GLM) inside an explicit tool-call tag.
-    let bare = clean_name(t);
-    if known.contains(&bare) {
-        return Some(vec![(bare, "{}".into())]);
-    }
-    let (calls, rest) = functions_style(t, known);
-    if !calls.is_empty() && rest.trim().is_empty() {
-        return Some(calls);
-    }
-    let (calls, rest) = xml_function_style(t, known);
-    if !calls.is_empty() && rest.trim().is_empty() {
-        return Some(calls);
-    }
-    None
-}
 
 fn remove_spans(s: &str, spans: &[(usize, usize)]) -> String {
     let mut out = String::with_capacity(s.len());
@@ -391,25 +313,6 @@ fn remove_spans(s: &str, spans: &[(usize, usize)]) -> String {
     }
     out.push_str(&s[last..]);
     out
-}
-
-fn xml_function_style(s: &str, known: &HashSet<String>) -> (Vec<(String, String)>, String) {
-    let mut calls = Vec::new();
-    let mut spans = Vec::new();
-    for cap in RE_XML_FN.captures_iter(s) {
-        let name = clean_name(&cap[1]);
-        if !known.contains(&name) {
-            continue;
-        }
-        let mut obj = serde_json::Map::new();
-        for p in RE_XML_PARAM.captures_iter(&cap[2]) {
-            obj.insert(p[1].to_string(), arg_value(&p[2]));
-        }
-        let m = cap.get(0).unwrap();
-        spans.push((m.start(), m.end()));
-        calls.push((name, Value::Object(obj).to_string()));
-    }
-    (calls, remove_spans(s, &spans))
 }
 
 /// `functions.name({...})`, `functions.name(k=v, …)`, `functions.name:0 {...}`.
@@ -476,95 +379,6 @@ fn functions_style(s: &str, known: &HashSet<String>) -> (Vec<(String, String)>, 
         calls.push((name, args));
     }
     (calls, remove_spans(s, &spans))
-}
-
-/// Find tool calls written into `content` by models whose server-side parser
-/// missed them. Returns the calls and the content with the markup removed, or
-/// None when nothing call-shaped naming a known tool was found.
-pub fn extract_leaked_calls(content: &str, known: &HashSet<String>) -> Option<(Vec<ToolCall>, String)> {
-    if known.is_empty() || content.trim().is_empty() || content.len() > 512 * 1024 {
-        return None;
-    }
-    let mut found: Vec<(String, String)> = Vec::new();
-    let mut text = content.to_string();
-
-    // 1. Kimi special-token sections.
-    {
-        let mut spans = Vec::new();
-        for cap in RE_KIMI.captures_iter(&text) {
-            let name = clean_name(&cap[1]);
-            if known.contains(&name) {
-                let m = cap.get(0).unwrap();
-                spans.push((m.start(), m.end()));
-                found.push((name, args_string(Some(&Value::String(cap[2].to_string())))));
-            }
-        }
-        text = remove_spans(&text, &spans);
-    }
-    // 2. <tool_call> … </tool_call> (Hermes / Qwen / GLM).
-    {
-        let mut spans = Vec::new();
-        for cap in RE_TAG.captures_iter(&text) {
-            if let Some(c) = inner_calls(&cap[2], known) {
-                let m = cap.get(0).unwrap();
-                spans.push((m.start(), m.end()));
-                found.extend(c);
-            }
-        }
-        text = remove_spans(&text, &spans);
-    }
-    // 3. Fenced code blocks whose whole body is a call.
-    {
-        let mut spans = Vec::new();
-        for cap in RE_FENCE.captures_iter(&text) {
-            if let Some(c) = inner_calls(&cap[1], known) {
-                let m = cap.get(0).unwrap();
-                spans.push((m.start(), m.end()));
-                found.extend(c);
-            }
-        }
-        text = remove_spans(&text, &spans);
-    }
-    // 4. Qwen-coder XML outside tags, then functions.<name>( … ).
-    {
-        let (c, rest) = xml_function_style(&text, known);
-        found.extend(c);
-        text = rest;
-        let (c, rest) = functions_style(&text, known);
-        found.extend(c);
-        text = rest;
-    }
-    // 5. Bare JSON objects / arrays anywhere.
-    {
-        let mut spans = Vec::new();
-        let b = text.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'{' || b[i] == b'[' {
-                if let Some(end) = json_span(&text, i) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&text[i..end]) {
-                        if let Some(c) = value_to_calls(&v, known) {
-                            spans.push((i, end));
-                            found.extend(c);
-                            i = end;
-                            continue;
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        text = remove_spans(&text, &spans);
-    }
-    if found.is_empty() {
-        return None;
-    }
-    for t in SPECIAL_TOKENS {
-        text = text.replace(t, "");
-    }
-    let text = RE_BLANKS.replace_all(&text, "\n\n").trim().to_string();
-    let calls = found.into_iter().map(|(name, arguments)| ToolCall { id: String::new(), name, arguments }).collect();
-    Some((calls, text))
 }
 
 // ---------------------------------------------------------------------------
@@ -662,7 +476,11 @@ pub fn validate_call(call: &ToolCall, tools: &[Value]) -> Result<(), String> {
     let mut errs = Vec::new();
     let schema = if schema.is_object() { schema.clone() } else { json!({"type": "object"}) };
     check_value(&v, &schema, "", &mut errs, 0);
-    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+    match errs.is_empty() {
+        true => Ok(()),
+        false if call.name == "edit_file" => Err(format!("{}. {}", errs.join("; "), crate::llm_repair::EDIT_FORM)),
+        false => Err(errs.join("; ")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,85 +886,6 @@ mod tests {
             json!({"type":"function","function":{"name":"launch_run","parameters":{"type":"object","properties":{"target":{"type":"string","enum":["local","kaggle"]},"args":{"type":"array","items":{"type":"string"}},"gpu":{"type":"boolean"}},"required":["target"],"additionalProperties":false}}}),
         ]
     }
-    fn known() -> HashSet<String> {
-        tool_names(&tools())
-    }
-    fn one(content: &str) -> (Vec<ToolCall>, String) {
-        extract_leaked_calls(content, &known()).expect("expected a leaked call")
-    }
-    fn args(c: &ToolCall) -> Value {
-        serde_json::from_str(&c.arguments).unwrap()
-    }
-
-    #[test]
-    fn leaked_bare_json() {
-        let (c, rest) = one(r#"Let me look. {"name": "read_file", "arguments": {"path": "train.py"}}"#);
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].name, "read_file");
-        assert_eq!(args(&c[0])["path"], "train.py");
-        assert_eq!(rest, "Let me look.");
-        // "parameters" alias, string-encoded arguments, functions. prefix in name
-        let (c, _) = one(r#"{"name":"functions.read_file","parameters":"{\"path\":\"a\"}"}"#);
-        assert_eq!(c[0].name, "read_file");
-        assert_eq!(args(&c[0])["path"], "a");
-        // Mistral [TOOL_CALLS] array
-        let (c, rest) = one(r#"[TOOL_CALLS][{"name":"list_files","arguments":{}},{"name":"read_file","arguments":{"path":"b"}}]"#);
-        assert_eq!(c.len(), 2);
-        assert_eq!(rest, "");
-        // OpenAI shape in content
-        let (c, _) = one(r#"{"tool_calls":[{"type":"function","function":{"name":"list_files","arguments":"{}"}}]}"#);
-        assert_eq!(c[0].name, "list_files");
-    }
-
-    #[test]
-    fn leaked_tags_and_fences() {
-        let (c, rest) = one("Reading.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"x.py\"}}\n</tool_call>");
-        assert_eq!(c[0].name, "read_file");
-        assert_eq!(rest, "Reading.");
-        // unterminated tag at the end
-        let (c, _) = one("<tool_call>{\"name\":\"list_files\",\"arguments\":{}}");
-        assert_eq!(c[0].name, "list_files");
-        let (c, rest) = one("Plan:\n```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"y\"}}\n```\nthen more");
-        assert_eq!(args(&c[0])["path"], "y");
-        assert_eq!(rest, "Plan:\n\nthen more");
-        // GLM arg_key/arg_value
-        let (c, _) = one("<tool_call>read_file\n<arg_key>path</arg_key>\n<arg_value>z.py</arg_value>\n<arg_key>limit</arg_key>\n<arg_value>20</arg_value>\n</tool_call>");
-        assert_eq!(args(&c[0]), json!({"path":"z.py","limit":20}));
-        // Qwen-coder XML
-        let (c, _) = one("<tool_call>\n<function=read_file>\n<parameter=path>\nq.py\n</parameter>\n</function>\n</tool_call>");
-        assert_eq!(args(&c[0])["path"], "q.py");
-    }
-
-    #[test]
-    fn leaked_functions_styles() {
-        let (c, rest) = one(r#"I'll call functions.read_file({"path": "a.py"}) now."#);
-        assert_eq!(args(&c[0])["path"], "a.py");
-        assert_eq!(rest, "I'll call  now.");
-        let (c, _) = one(r#"functions.read_file(path="b.py", limit=5)"#);
-        assert_eq!(args(&c[0]), json!({"path":"b.py","limit":5}));
-        let (c, _) = one("functions.read_file(path='c.py')");
-        assert_eq!(args(&c[0])["path"], "c.py");
-        let (c, _) = one("functions.list_files()");
-        assert_eq!(c[0].arguments, "{}");
-        let (c, _) = one(r#"functions.read_file:0 {"path":"d.py"}"#);
-        assert_eq!(args(&c[0])["path"], "d.py");
-        // Kimi special tokens
-        let (c, rest) = one("ok <|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{\"path\":\"k.py\"}<|tool_call_end|><|tool_calls_section_end|>");
-        assert_eq!(args(&c[0])["path"], "k.py");
-        assert_eq!(rest, "ok");
-    }
-
-    #[test]
-    fn leaked_ignores_non_calls() {
-        let k = known();
-        assert!(extract_leaked_calls("The answer is {\"loss\": 0.3}.", &k).is_none());
-        assert!(extract_leaked_calls(r#"{"name":"delete_everything","arguments":{}}"#, &k).is_none());
-        assert!(extract_leaked_calls("call functions.unknown_tool(x=1)", &k).is_none());
-        assert!(extract_leaked_calls("```python\nprint('hi')\n```", &k).is_none());
-        assert!(extract_leaked_calls("anything", &HashSet::new()).is_none());
-        // {"name": ...} with other keys but no arguments is data, not a call
-        assert!(extract_leaked_calls(r#"{"name":"read_file","description":"reads"}"#, &k).is_none());
-    }
 
     #[test]
     fn schema_validation() {
@@ -1168,6 +907,10 @@ mod tests {
         assert!(e.contains("`args[1]` must be string"), "{e}");
         assert!(e.contains("unknown key `extra`"), "{e}");
         assert!(validate_call(&call("launch_run", r#"{"target":"kaggle","gpu":true}"#), &t).is_ok());
+        // edit_file is told its whole form, with an example.
+        let edit = crate::agents::builtin::tool_schemas();
+        let e = validate_call(&call("edit_file", r#"{"path":"a.py"}"#), &edit).unwrap_err();
+        assert!(e.contains("missing required key `edits`") && e.contains(r#""edits": [{"old_text": "lr = 1e-3", "new_text": "lr = 3e-4"}]"#), "{e}");
     }
 
     #[test]
