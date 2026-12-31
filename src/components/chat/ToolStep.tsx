@@ -21,9 +21,10 @@ import { useApp, type FileSpot } from "../../lib/store";
 import { EXPERIMENT_STATUS } from "../../lib/labels";
 import { toGroup } from "../../lib/searchResults";
 import type { ToolPart } from "../../lib/steps";
+import { syntaxErrorOf } from "../../lib/chatFacts";
 import { Status, cn } from "../ui";
 import {
-  codeMatches, describeTool, editOf, isEdit, isRead, isShell, parseInput, projectPath, readOf, shellOf, stepState, toolTiming,
+  codeMatches, describeTool, editOf, isEdit, madeFile, isRead, isShell, parseInput, projectPath, readOf, shellOf, stepState, toolTiming,
   trackTiming, verdictOf, type StepState,
 } from "./toolView";
 
@@ -109,6 +110,12 @@ export function ToolStep({ part, live }: { part: ToolPart; live: boolean }) {
   };
   const done = part.status === "done";
   const n = part.name;
+
+  // While its card is open above the message box, the step only points to it: the command is on screen once.
+  if (s.pending) {
+    const verb = isShell(n) ? "Run a command" : n === "launch_run" ? "Launch a run" : n === "continue_run" ? "Continue a run" : isEdit(n) ? "Change a file" : describeTool(n, "", false)[0];
+    return <ToolFallback {...base} name={n} title={verb} open={false} detail="see the request below" icon={toolIcon(n)} />;
+  }
 
   if (isShell(n)) {
     const sh = shellOf(part);
@@ -211,7 +218,8 @@ function EditStep({ part, base, s }: { part: ToolPart; base: ToolBaseProps; s: S
   const e = useMemo(() => editOf(part), [part]);
   // "Edited" and "+3 −1" are for what happened; a step that was denied, failed or never ran is an "Edit".
   const happened = part.status === "done" || s.running || s.pending;
-  const created = /^Created /.test(part.output ?? "");
+  const created = madeFile(part);
+  const broken = syntaxErrorOf(part);
   const title = !happened || s.pending ? (e.isWrite ? "Write" : "Edit")
     : s.running ? (e.isWrite ? "Writing" : "Editing")
       : e.isWrite ? (created ? "Created" : "Wrote") : "Edited";
@@ -219,7 +227,7 @@ function EditStep({ part, base, s }: { part: ToolPart; base: ToolBaseProps; s: S
   const preview = e.isWrite && e.content !== undefined
     ? (e.content ? <ToolCodePreview code={e.content} maxLines={12} /> : <p className="chatcn-text-13 text-chatcn-fg-subtle">Empty file</p>)
     : e.lines.length > 0 ? <DiffPreview lines={e.lines} /> : <p className="chatcn-text-13 text-chatcn-fg-subtle">No changes in this step.</p>;
-  return (
+  const step = (
     <ToolCall
       {...base}
       name={part.name}
@@ -239,4 +247,6 @@ function EditStep({ part, base, s }: { part: ToolPart; base: ToolBaseProps; s: S
       </div>
     </ToolCall>
   );
+  // Outside the fold: a file that does not parse is news, however many steps follow.
+  return broken ? <div>{step}<p className="ps-6 text-xs leading-relaxed text-danger [overflow-wrap:anywhere]">{broken}</p></div> : step;
 }

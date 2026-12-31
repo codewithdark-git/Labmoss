@@ -1,10 +1,10 @@
 // Right panel with tabs opened from the top bar: Files (project tree + viewer), Terminal (a shell in
 // the project folder), Overview (environment, context, changes, tasks), Ask about a run, and Sources
 // (the open chat's searches).
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject, type ReactNode } from "react";
 import {
-  ArrowLeft, ChevronRight, Code2, ExternalLink, File, FileCode2, FileImage, FileText, Folder, FolderOpen, Globe,
-  LayoutList, RefreshCw, Search, SquareTerminal, X,
+  ArrowLeft, ChevronRight, Code2, ExternalLink, File, FileCode2, FileImage, FileText, Folder, FolderOpen,
+  RefreshCw, Search, X,
 } from "lucide-react";
 import hljs from "highlight.js/lib/common";
 import { Terminal } from "@xterm/xterm";
@@ -15,10 +15,12 @@ import { api, errText, events, type FileEntry, type FilePreview, type Project } 
 import { diffLines } from "../lib/diff";
 import { ChangesView } from "./DiffView";
 import { parseNotebook, type NbCell } from "../lib/notebook";
+import { PANEL_TABS, small, useDrawer } from "./panelTabs";
 import { isEdit } from "../lib/steps";
 import { useApp, type FileSpot, type PanelTab } from "../lib/store";
 import { Markdown } from "./MessageView";
-import { MessageCircleQuestion } from "lucide-react";
+import { FileMarkdown } from "./chat/SafeMarkdown";
+import { escapeTaken } from "./ApprovalBar";
 import { TasksBody } from "./ActivityRail";
 import { PageBody, pageTitle } from "./OverviewPages";
 import RunAsk from "./RunAsk";
@@ -26,15 +28,6 @@ import SourcesPanel, { SourcesAutoShow } from "./SourcesPanel";
 import {
   Button, Collapse, EmptyState, ErrorNote, IconButton, Input, Notice, Skeleton, cn, formatMb, useDisclosure, FOCUS_RING,
 } from "./ui";
-
-/** The panel tabs and their shortcuts: the one table the top bar, the close button and App's key handler read. */
-export const PANEL_TABS: { id: PanelTab; label: string; icon: typeof Folder; needsProject: boolean; shortcut: string[] }[] = [
-  { id: "files", label: "Files", icon: FolderOpen, needsProject: true, shortcut: ["Ctrl", "Shift", "E"] },
-  { id: "terminal", label: "Terminal", icon: SquareTerminal, needsProject: true, shortcut: ["Ctrl", "`"] },
-  { id: "tasks", label: "Overview", icon: LayoutList, needsProject: false, shortcut: ["Ctrl", "."] },
-  { id: "ask", label: "Ask about a run", icon: MessageCircleQuestion, needsProject: false, shortcut: ["Ctrl", "Shift", "A"] },
-  { id: "sources", label: "Sources", icon: Globe, needsProject: false, shortcut: ["Ctrl", "Shift", "S"] },
-];
 
 /** "Ctrl+Shift+E" as an aria-keyshortcuts value ("Control+Shift+E"). */
 const ariaKeys = (keys: string[]) => keys.map((k) => (k === "Ctrl" ? "Control" : k)).join("+");
@@ -46,7 +39,7 @@ function PanelEmpty({ children }: { children: ReactNode }) {
 
 /** Panel rows: 28px, 13px, list hover / selected on the sheet. */
 const ROW =
-  `lf-row flex h-7 w-full min-w-0 items-center rounded-lg text-left text-[13px] ${FOCUS_RING}`;
+  `lf-row flex h-7 w-full min-w-0 items-center rounded-lg text-left text-ui ${FOCUS_RING}`;
 /** Toolbar under the panel title (Files tree and viewer share it, so swapping them never shifts). */
 const TOOLBAR = "flex h-9 shrink-0 items-center gap-1 px-2 pb-2";
 
@@ -235,7 +228,7 @@ function FileTree({ project, selected, onOpen }: { project: Project; selected: s
                     >
                       <Icon aria-hidden className="size-4 shrink-0 text-fg-subtle" />
                       <span className="min-w-0 max-w-full shrink-0 truncate">{h.name}</span>
-                      {dir && <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-fg-subtle" dir="rtl"><bdi dir="ltr">{dir}</bdi></span>}
+                      {dir && <span className="min-w-0 flex-1 truncate font-mono text-micro text-fg-subtle" dir="rtl"><bdi dir="ltr">{dir}</bdi></span>}
                     </button>
                   </li>
                 );
@@ -442,14 +435,14 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
           {slash > 0 && <span className="min-w-0 shrink-[2] truncate text-fg-subtle" dir="rtl"><bdi dir="ltr">{path.slice(0, slash + 1)}</bdi></span>}
           <span className="min-w-0 max-w-full shrink-0 truncate text-fg">{path.slice(slash + 1)}</span>
         </span>
-        {preview && <span className="tabular shrink-0 px-1 text-[11px] text-fg-subtle">{fmtSize(preview.size)}</span>}
+        {preview && <span className="tabular shrink-0 px-1 text-micro text-fg-subtle">{fmtSize(preview.size)}</span>}
         {counts && counts.add + counts.del > 0 && (
           <button
             type="button"
             aria-pressed={showChanges}
             onClick={() => setShowChanges((v) => !v)}
             title={showChanges ? "Show the file" : "Show what changed since you opened it"}
-            className={cn("tabular h-7 shrink-0 rounded-lg px-2 font-mono text-[11px] transition-[background-color,transform] duration-[160ms] ease-out hover:bg-surface-2 active:scale-[0.97]", showChanges && "bg-surface-2", FOCUS_RING)}
+            className={cn("tabular h-7 shrink-0 rounded-lg px-2 font-mono text-micro transition-[background-color,transform] duration-[160ms] ease-out hover:bg-surface-2 active:scale-[0.97]", showChanges && "bg-surface-2", FOCUS_RING)}
           >
             <span className="text-good">+{counts.add}</span> <span className="text-danger">−{counts.del}</span>
           </button>
@@ -484,7 +477,7 @@ function FileViewer({ project, path, onBack }: { project: Project; path: string;
           <div key={raw ? "raw" : "view"} className="flex shrink-0 grow animate-lf-fade flex-col">
             {showChanges && changes ? <ChangesView rows={changes} />
               : cells && !raw ? <NotebookView cells={cells} />
-              : isMd && !raw && !spot?.from ? <div className="px-4 pb-6 pt-1"><Markdown text={preview.text ?? ""} /></div>
+              : isMd && !raw && !spot?.from ? <div className="px-4 pb-6 pt-1"><FileMarkdown projectId={project.id} file={path} text={preview.text ?? ""} /></div>
               : isCsv && !raw ? <CsvView text={preview.text ?? ""} sep={ext === "tsv" ? "\t" : ","} />
               : <div className="pb-4"><CodeView text={preview.text ?? ""} ext={ext} spot={spot} /></div>}
           </div>
@@ -563,10 +556,20 @@ function TerminalTab({ project }: { project: Project }) {
     setEnded(false);
     setError(null);
     setLive(false);
-    const unData = events.onTermData((d) => { if (d.id === id) term.write(d.data); });
-    const unExit = events.onTermExit((d) => { if (d.id === id) setEnded(true); });
-    api.termOpen(project.id, term.cols, term.rows)
-      .then((tid) => { if (disposed) void api.termClose(tid); else { id = tid; setLive(true); term.focus(); } })
+    // The shell can speak before its id is known here. Its first words ask where the cursor is, and it waits for the
+    // answer: lost, the terminal would stay empty.
+    const early: { id: string; data?: string; exit?: boolean }[] = [];
+    const unData = events.onTermData((d) => { if (d.id === id) term.write(d.data); else if (id === null) early.push(d); });
+    const unExit = events.onTermExit((d) => { if (d.id === id) setEnded(true); else if (id === null) early.push({ ...d, exit: true }); });
+    Promise.all([unData, unExit]).then(() => (disposed ? null : api.termOpen(project.id, term.cols, term.rows)))
+      .then((tid) => {
+        if (tid === null) return;
+        if (disposed) { void api.termClose(tid); return; }
+        id = tid;
+        for (const d of early.splice(0)) if (d.id === tid) { if (d.exit) setEnded(true); else term.write(d.data ?? ""); }
+        setLive(true);
+        term.focus();
+      })
       .catch((e) => setError(errText(e)));
     const input = term.onData((data) => { if (id) void api.termWrite(id, data).catch(() => setEnded(true)); });
     const ro = new ResizeObserver(() => {
@@ -621,6 +624,64 @@ function TerminalTab({ project }: { project: Project }) {
 
 // ---------- panel ----------
 
+/** As a drawer the panel works like a dialog: it takes the focus, Escape closes it, and the focus goes back to what opened it. */
+function useDrawerFocus(box: RefObject<HTMLElement | null>, tab: PanelTab | null) {
+  const drawer = useDrawer();
+  const opener = useRef<HTMLElement | null>(null);
+  const last = useRef<PanelTab | null>(null);
+  const place = useApp((s) => `${s.view}:${s.projectId}:${s.chatId}:${s.runId}`);
+  const lastPlace = useRef(place);
+
+  useLayoutEffect(() => {
+    const at = document.activeElement as HTMLElement | null;
+    const free = !at || at === document.body || !!box.current?.contains(at);
+    if (drawer) {
+      last.current = tab;
+      if (!free) opener.current = at;
+      // The terminal takes the focus by itself once its shell is up.
+      if (!box.current?.contains(at)) box.current?.focus({ preventScroll: true });
+      return;
+    }
+    const from = opener.current, was = last.current;
+    opener.current = null;
+    last.current = null;
+    // Still open, now beside the page: the focus is where it belongs.
+    if (!was || tab || !free) return;
+    // What opened it can be gone (an item of a menu): then the panel's own button in the title bar.
+    const label = PANEL_TABS.find((t) => t.id === was)?.label;
+    const back = from?.isConnected ? from : document.querySelector<HTMLElement>(`[role="toolbar"][aria-label="Panels"] [aria-label="${label}"]`);
+    back?.focus({ preventScroll: true });
+  }, [drawer, tab, box]);
+
+  // Another page was asked for: the drawer would only cover it.
+  useEffect(() => {
+    if (lastPlace.current === place) return;
+    lastPlace.current = place;
+    const { panel, togglePanel } = useApp.getState();
+    if (small.matches && panel) togglePanel(panel);
+  }, [place]);
+
+  useEffect(() => {
+    if (!drawer) return;
+    // On the document: after the fields and rows of the page, which close their own things first, and before
+    // the window, where Escape would refuse the agent's request. Menus and dictation take the key before both.
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target instanceof Element ? e.target : null;
+      if (e.key !== "Escape" || e.isComposing || escapeTaken(e) || t?.closest(".xterm")) return;
+      // The field that had the key is gone: it used the key to close itself.
+      if (t && !t.isConnected) return;
+      const { panel, togglePanel } = useApp.getState();
+      if (!panel) return;
+      e.preventDefault();
+      e.stopPropagation();
+      togglePanel(panel);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [drawer]);
+  return drawer;
+}
+
 export default function RightPanel() {
   const panel = useApp((s) => s.panel);
   const width = useApp((s) => s.panelWidth);
@@ -652,9 +713,19 @@ export default function RightPanel() {
   // Every page is about the open project.
   const page = tab?.id === "tasks" && project ? wanted : null;
   const needsProject = !!tab?.needsProject && !project;
+  const box = useRef<HTMLElement>(null);
+  const drawer = useDrawerFocus(box, panel);
   return (
     <aside
-      className={cn("relative mb-2 mr-2 mt-px shrink-0", tab ? "flex" : "hidden")}
+      ref={box}
+      tabIndex={drawer ? -1 : undefined}
+      // Beside the page where there is room for both; in a window under 1200px it lies over the page, as a drawer
+      // under the title bar, whose buttons open and close it.
+      className={cn(
+        "relative mb-2 mr-2 mt-px focus-visible:outline-none! max-w-[calc(100vw-44rem)] shrink-0",
+        "max-[1199px]:absolute max-[1199px]:bottom-0 max-[1199px]:right-0 max-[1199px]:top-10 max-[1199px]:z-30 max-[1199px]:max-w-[calc(100vw-16rem)] max-[1199px]:animate-lf-slide-in",
+        tab ? "flex" : "hidden",
+      )}
       style={{ width }}
       aria-label={tab?.label ?? "Panel"}
     >
@@ -696,11 +767,11 @@ export default function RightPanel() {
         />
       </div>
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet">
+      <div data-perch="panel" className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet max-[1199px]:shadow-pop">
         {tab && (
-          <div className={cn("flex h-11 shrink-0 items-center gap-2 pr-2", page ? "pl-2" : "pl-4")}>
+          <div className={cn("flex h-10 shrink-0 items-center gap-2 pr-2", page ? "pl-2" : "pl-4")}>
             {page && <IconButton label="Back to the overview" tipSide="bottom" tipAlign="start" onClick={() => openPage(null)}><ArrowLeft className="size-4" /></IconButton>}
-            <h2 className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{page ? pageTitle(page) : tab.label}</h2>
+            <h2 className="min-w-0 flex-1 truncate text-ui font-medium text-fg">{page ? pageTitle(page) : tab.label}</h2>
             <IconButton
               label={`Close ${tab.label}`}
               shortcut={tab.shortcut}

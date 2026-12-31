@@ -130,7 +130,7 @@ export default function GoogleSetup({ onChange }: { onChange?: (s: GoogleStatus)
             <div className="flex min-h-11 items-center gap-3 py-2.5">
               <Avatar status={status} />
               <div className="min-w-0 flex-1">
-                <div className="truncate text-[13px] font-medium text-fg">{status.name || "Google account"}</div>
+                <div className="truncate text-ui font-medium text-fg">{status.name || "Google account"}</div>
                 <div className="truncate text-xs text-fg-subtle">{status.email}</div>
               </div>
               <Status tone="good">Signed in</Status>
@@ -255,7 +255,7 @@ function Guide({ open, mounted, onToggle }: { open: boolean; mounted: boolean; o
         type="button"
         onClick={onToggle}
         aria-expanded={open}
-        className={`lf-row flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left text-[13px] font-medium text-fg hover:bg-surface-2 ${FOCUS_RING}`}
+        className={`lf-row flex h-8 w-full items-center gap-1.5 rounded-lg px-2 text-left text-ui font-medium text-fg hover:bg-surface-2 ${FOCUS_RING}`}
       >
         <ChevronRight className={cn("size-3.5 shrink-0 text-fg-muted transition-transform duration-200 ease-out", open && "rotate-90")} aria-hidden />
         <span className="truncate">How to create a Google OAuth client</span>

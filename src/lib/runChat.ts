@@ -13,6 +13,8 @@ interface RunChatStore {
   turns: Record<string, RunTurn[]>;
   asking: Record<string, Asking | undefined>;
   setRun: (id: string | null) => void;
+  /** Another run is on screen: the questions move to it, unless one is being answered. */
+  follow: (id: string) => void;
   ask: (runId: string, question: string) => Promise<void>;
   /** Open the Ask tab with a full analysis of the run. */
   analyze: (runId: string) => void;
@@ -52,6 +54,7 @@ export const useRunChat = create<RunChatStore>((set, get) => {
   return {
     runId: null, turns: {}, asking: {},
     setRun: (runId) => set({ runId }),
+    follow: (id) => { const now = get().runId; if (now !== id && !(now && get().asking[now])) set({ runId: id }); },
     ask: (runId, question) => send(runId, question.trim(), false),
     analyze: (runId) => {
       set({ runId });

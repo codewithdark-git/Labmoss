@@ -1,0 +1,137 @@
+/* Mo, the moss creature (Mo.tsx): its colours, how its poses bend into each other, and its small motions.
+   While it stands nothing runs: a blink or a breath is started by data-beat and ends by itself. */
+.mo {
+  --mo-body: #58b87e; --mo-lit: #8ddba9; --mo-rim: #1f5437; --mo-foot: #2f8353; --mo-stem: #4aa870;
+  --mo-face: #f3faea; --mo-ink: #15241b; --mo-blush: #f2a7a0; --mo-ball: #83e3a6;
+  --mo-case: #2a3a32; --mo-case-rim: #55705f; --mo-wood: #97704b; --mo-glass: rgb(214 242 255 / 0.75);
+  --mo-gold: #f7c64a; --mo-gold-rim: #9a6a10; --mo-tear: #58b4ea; --mo-heart: #e8707c; --mo-huff: #6d8375;
+}
+.dark .mo { --mo-body: #54b47a; --mo-rim: #143524; --mo-stem: #5cc585; --mo-face: #eaf5e0; --mo-glass: rgb(214 242 255 / 0.45); --mo-huff: #a9c4b3; }
+/* The heads carry the news. */
+.mo[data-mood="up"], .mo[data-mood="down"] { --mo-ball: #6fe79c; }
+.mo[data-mood="cheer"] { --mo-ball: #ffd35c; }
+.mo[data-mood="flat"] { --mo-ball: #c5cfc8; }
+.mo[data-mood="worse"], .mo[data-mood="ask"] { --mo-ball: #f5b450; }
+.mo[data-mood="upset"] { --mo-ball: #ee6a70; --mo-body: #5aa37b; --mo-stem: #4d8f6b; }
+.mo[data-mood="sleep"] { --mo-ball: #a3c4b0; --mo-body: #58a67a; }
+.mo-ball { fill: var(--mo-ball); }
+.mo-shadow { fill: #000; opacity: 0.16; }
+.dark .mo-shadow { opacity: 0.4; }
+
+.mo-pose, .mo-body, .mo-foot, .mo-prop, .mo-blink, .mo-tear, .mo-z, .mo-spark, .mo-turn, .mo-heart, .mo-huff, .mo-leg, .mo-lag, .mo-stalk { transform-box: view-box; }
+.mo-pose, .mo-body { transform-origin: 32px 62px; }
+.mo-blink { transform-origin: 32px 48px; }
+.mo-turn { transform-origin: 32px 50px; transform: translateX(calc(var(--mo-turn, 0) * 4.4px)); }
+.mo-features { transform: translateX(calc(var(--mo-turn, 0) * 1.5px)); }
+.mo-look { transform: translate(var(--mo-x, 0px), var(--mo-y, 0px)); }
+.mo-cheeks { opacity: 0.75; }
+.mo[data-mood="sleep"] .mo-cheeks { opacity: 0.45; }
+.mo[data-feeling="pleased"] .mo-cheeks { opacity: 1; }
+
+/* Poses. */
+.mo[data-pose="sit"] .mo-body { transform: translateY(1px) scale(1.03, 0.95); }
+.mo[data-pose="hide"] .mo-body { transform: translateY(2px) scale(1.1, 0.72); }
+.mo[data-pose="hide"] .mo-lag { translate: 0 11px; scale: 0.9 1.35; }
+.mo[data-pose="stand"][data-mood="upset"] .mo-body, .mo[data-pose="stand"][data-mood="worse"] .mo-body { transform: scale(1.04, 0.94); }
+.mo[data-feeling="pleased"] .mo-body { transform: scale(1.06, 0.93) rotate(-2deg); }
+.mo[data-feeling="cross"] .mo-body { transform: rotate(calc(var(--mo-turn) * 1.6deg)); }
+.mo[data-act="peek"] { clip-path: inset(-100% -100% 4% -100%); }
+.mo[data-act="peek"] .mo-pose { transform: translateY(12px); }
+.mo-leaf { transform-origin: 32px 40px; }
+
+/* Hands: turned at the shoulder. Down is 0, up is 180; the left one turns outwards with +, the right one with -. */
+.mo-arm-a { transform: rotate(16deg); }
+.mo-arm-b { transform: rotate(-16deg); }
+.mo[data-arms="up"] .mo-arm-a, .mo[data-arms="flail"] .mo-arm-a { transform: rotate(142deg); }
+.mo[data-arms="up"] .mo-arm-b, .mo[data-arms="flail"] .mo-arm-b { transform: rotate(-142deg); }
+.mo[data-arms="wave"] .mo-arm-b { transform: rotate(-150deg); translate: 1.5px -4px; }
+.mo[data-arms="up"] .mo-arm, .mo[data-arms="flail"] .mo-arm { translate: 0 -2px; }
+.mo[data-arms="type"] .mo-arm-a { transform: translate(6.5px, 3px) rotate(-8deg); }
+.mo[data-arms="type"] .mo-arm-b { transform: translate(-6.5px, 3px) rotate(8deg); }
+.mo[data-arms="lens"] .mo-arm-b { transform: translate(-1px, 5px) rotate(2deg); }
+.mo[data-arms="glass"] .mo-arm-b { transform: rotate(-62deg); }
+.mo[data-arms="cross"] .mo-arm-a { transform: translate(13.5px, 9.5px) rotate(-84deg); }
+.mo[data-arms="cross"] .mo-arm-b { transform: translate(-12.5px, 8.5px) rotate(76deg); }
+.mo[data-arms="lap"] .mo-arm-a { transform: translate(3.5px, 1px) rotate(-26deg); }
+.mo[data-arms="lap"] .mo-arm-b { transform: translate(-3.5px, 1px) rotate(26deg); }
+.mo[data-arms="climb"] .mo-arm-a { transform: translate(3px, -7px) rotate(166deg); }
+.mo[data-arms="climb"] .mo-arm-b { transform: translate(-3px, -7px) rotate(-166deg); }
+.mo-star { transform: translate(calc((var(--i) - 1) * 17px), calc((var(--i) - 1) * (var(--i) - 1) * 3px)); }
+
+@keyframes mo-blink { 0%, 100% { transform: none; } 45%, 60% { transform: scaleY(0.08); } }
+@keyframes mo-glance { 0%, 100% { transform: translate(var(--mo-x, 0px), var(--mo-y, 0px)); } 18%, 76% { transform: translate(calc(var(--mo-side, 1) * 2.1px), 0.3px); } }
+@keyframes mo-breathe { 0%, 100% { transform: none; } 45% { transform: scale(0.985, 1.035); } }
+@keyframes mo-breathe-low { 0%, 100% { transform: translateY(1px) scale(1.03, 0.95); } 45% { transform: translateY(1px) scale(1.01, 1); } }
+@keyframes mo-hide { 0%, 100% { transform: translateY(2px) scale(1.1, 0.72); } 45% { transform: translateY(2px) scale(1.08, 0.78); } }
+@keyframes mo-sigh { 0%, 100% { transform: scale(1.04, 0.94); } 30% { transform: scale(0.99, 1.03); } 65% { transform: scale(1.08, 0.88); } }
+@keyframes mo-sway { 0%, 100% { transform: none; } 30% { transform: rotate(-5deg); } 70% { transform: rotate(4deg); } }
+@keyframes mo-grow { 0%, 100% { transform: none; } 30% { transform: scaleY(0.68); } 62% { transform: scaleY(1.07); } }
+@keyframes mo-wave { 0%, 100% { transform: rotate(-150deg); } 50% { transform: rotate(-196deg); } }
+@keyframes mo-type { 0%, 100% { transform: none; } 50% { transform: translateY(-2.6px); } }
+@keyframes mo-scan { 0%, 100% { transform: none; } 30% { transform: translate(-9px, 0.5px); } 65% { transform: translate(-4px, 2.5px); } }
+@keyframes mo-turn-glass { 0% { transform: none; } 70%, 100% { transform: rotate(180deg); } }
+@keyframes mo-tear { 0% { transform: none; opacity: 0; } 25% { opacity: 1; } 100% { transform: translateY(8px); opacity: 0; } }
+@keyframes mo-z { 0% { transform: translateY(5px); opacity: 0; } 40% { opacity: 1; } 100% { transform: translate(3px, -5px); opacity: 0; } }
+@keyframes mo-bob { 0%, 100% { transform: rotate(-3.5deg); } 25%, 75% { transform: translateY(-1.8px); } 50% { transform: rotate(3.5deg); } }
+@keyframes mo-step { 0%, 100% { transform: translate(calc(var(--mo-turn) * -3.5px), 0); } 25% { transform: translate(0, -4px); } 50% { transform: translate(calc(var(--mo-turn) * 3.5px), 0); } }
+@keyframes mo-swing { 0%, 100% { transform: rotate(34deg); } 50% { transform: rotate(-22deg); } }
+@keyframes mo-reach { 0%, 100% { translate: 0 0; } 50% { translate: 0 6px; } }
+@keyframes mo-flail { 0%, 100% { rotate: -14deg; } 50% { rotate: 16deg; } }
+@keyframes mo-kick { 0%, 100% { transform: rotate(-14deg); } 50% { transform: rotate(14deg); } }
+@keyframes mo-spin { to { transform: rotate(360deg); } }
+@keyframes mo-orbit {
+  0%, 100% { transform: translate(-18px, 0) scale(0.95); } 25% { transform: translate(0, 5px) scale(1.15); }
+  50% { transform: translate(18px, 0) scale(0.95); } 75% { transform: translate(0, -5px) scale(0.7); }
+}
+@keyframes mo-up { 0% { transform: translateY(6px) scale(0.6); opacity: 0; } 30% { opacity: 1; } 100% { transform: translateY(-9px); opacity: 0; } }
+@keyframes mo-huff { 0% { transform: translate(5px, 4px); opacity: 0; } 30% { opacity: 1; } 100% { transform: translate(-3px, -4px); opacity: 0; } }
+@keyframes mo-peek { from { transform: translateY(46px); } to { transform: translateY(12px); } }
+@keyframes mo-spark { 0% { transform: scale(0.7); opacity: 0; } 35% { opacity: 1; } 100% { transform: scale(1.15); opacity: 0; } }
+.mo-glass { transform-origin: 62.3px 54px; translate: -1px 0; }
+.mo-spark { transform-origin: 32px 34px; }
+.mo-heart { transform-origin: 55px 22px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .mo-line { transition: d 600ms var(--ease-out); }
+  .mo-head { transition: transform 600ms var(--ease-out); }
+  .mo-ball { transition: fill 400ms var(--ease-out); }
+  .mo-look { transition: transform 160ms var(--ease-out); }
+  .mo-turn, .mo-features { transition: transform 260ms var(--ease-out), opacity 160ms; }
+  .mo-arm, .mo-body { transition: transform 260ms var(--ease-out); }
+  .mo-lag { transition: scale 260ms var(--ease-out), translate 260ms var(--ease-out); }
+
+  .mo[data-beat="blink"] .mo-blink { animation: mo-blink 170ms linear; }
+  .mo[data-beat="blink2"] .mo-blink { animation: mo-blink 190ms linear 2; }
+  .mo[data-beat="glance"] .mo-look { animation: mo-glance 1.5s var(--ease-in-out); }
+  .mo[data-beat="breathe"] .mo-body { animation: mo-breathe 2.8s ease-in-out; }
+  .mo[data-beat="breathe"][data-pose="sit"] .mo-body { animation-name: mo-breathe-low; }
+  .mo[data-beat="breathe"][data-pose="hide"] .mo-body { animation-name: mo-hide; }
+  .mo[data-beat="breathe"] .mo-stalk { animation: mo-sway 2.5s ease-in-out calc(var(--i) * 110ms); }
+  .mo[data-beat="breathe"] .mo-z { animation: mo-z 2.8s ease-in-out; }
+  .mo[data-beat="sigh"] .mo-body { animation: mo-sigh 2.6s ease-in-out; }
+  .mo[data-beat="sigh"] .mo-tear { animation: mo-tear 2.4s ease-in; }
+  .mo[data-beat="wave"] .mo-arm-b { animation: mo-wave 420ms ease-in-out 4; }
+  .mo[data-beat="work"][data-arms="type"] .mo-limb { animation: mo-type 170ms linear 13; }
+  .mo[data-beat="work"] .mo-arm-b .mo-limb { animation-delay: 85ms; }
+  .mo[data-beat="work"] .mo-lens { animation: mo-scan 2.4s ease-in-out; }
+  .mo[data-beat="work"][data-mood="grow"] .mo-stalk { animation: mo-grow 1.1s ease-in-out calc(var(--i) * 190ms); }
+  .mo[data-beat="turn"] .mo-glass { animation: mo-turn-glass 1.3s var(--ease-in-out); }
+
+  .mo[data-act="walk"] .mo-body { animation: mo-bob 520ms ease-in-out infinite; }
+  .mo[data-act="walk"] .mo-foot { animation: mo-step 520ms linear infinite; }
+  .mo[data-act="walk"] .mo-foot-b, .mo[data-act="walk"] .mo-arm-b .mo-limb { animation-delay: -260ms; }
+  .mo[data-act="walk"] .mo-limb { animation: mo-swing 520ms ease-in-out infinite; }
+  .mo[data-act="climb"] .mo-limb, .mo[data-act="climb"] .mo-foot { animation: mo-reach 460ms ease-in-out infinite; }
+  .mo[data-act="climb"] .mo-arm-b .mo-limb, .mo[data-act="climb"] .mo-foot-a { animation-delay: -230ms; }
+  .mo[data-arms="flail"] .mo-limb { animation: mo-flail 300ms ease-in-out infinite; }
+  .mo[data-arms="flail"] .mo-arm-b .mo-limb { animation-delay: -110ms; }
+  .mo[data-pose="fly"] .mo-leg { animation: mo-kick 420ms ease-in-out infinite; }
+  .mo-leg-b { animation-delay: -210ms !important; }
+  .mo[data-pose="dangle"] .mo-leg { animation: mo-kick 1.5s ease-in-out 4; }
+  .mo-spin { animation: mo-spin 900ms linear infinite; }
+  .mo-star { animation: mo-orbit 1.3s linear calc(var(--i) * -433ms) infinite; }
+  .mo-heart { animation: mo-up 1.5s var(--ease-out) 2 both; }
+  .mo-huff { animation: mo-huff 1.2s var(--ease-out) 2 both; }
+  .mo-spark { animation: mo-spark 900ms var(--ease-out) 4 both; }
+  .mo[data-act="peek"] .mo-pose { animation: mo-peek 420ms var(--ease-out); }
+}

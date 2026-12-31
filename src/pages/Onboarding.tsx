@@ -105,8 +105,8 @@ export default function Onboarding({ onDone }: { onDone: () => void | Promise<vo
             <StepDots current={step} status={status} onGo={go} />
 
             <div key={current.id} className="animate-lf-rise">
-              <h1 className="mt-6 font-display text-[22px] font-semibold leading-tight text-fg">{current.title}</h1>
-              {current.subtitle && <p className="mt-1 text-[13px] leading-snug text-fg-muted">{current.subtitle}</p>}
+              <h1 className="mt-6 font-display text-page font-semibold leading-tight text-fg">{current.title}</h1>
+              {current.subtitle && <p className="mt-1 text-ui leading-snug text-fg-muted">{current.subtitle}</p>}
 
               <div className="mt-8">
                 {current.id === "welcome" && <Welcome />}
@@ -234,7 +234,7 @@ function Welcome() {
     <div className="space-y-8">
       <ol className="space-y-0.5">
         {items.map((s, i) => (
-          <li key={s.id} className="flex h-9 items-center gap-3 text-[13px]">
+          <li key={s.id} className="flex h-9 items-center gap-3 text-ui">
             <span className="tabular w-4 text-right text-xs text-fg-subtle">{i + 1}</span>
             <span className="w-32 shrink-0 truncate font-medium text-fg">{s.label}</span>
             <span className="min-w-0 flex-1 truncate text-fg-muted">{what[s.id]}</span>
@@ -324,10 +324,10 @@ function Finish({ snap, anyAgent, onJump }: { snap: Snapshot; anyAgent: boolean;
               type="button"
               onClick={() => onJump(row.step)}
               title={`Go to ${row.label}`}
-              className="lf-row flex h-11 w-full items-center gap-3 rounded-lg px-3 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
+              className="lf-row flex h-11 w-full items-center gap-3 rounded-lg px-3 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-ring"
             >
               <StatusIcon state={row.state} className="size-3.5" />
-              <span className="w-32 shrink-0 truncate text-[13px] font-medium text-fg">{row.label}</span>
+              <span className="w-32 shrink-0 truncate text-ui font-medium text-fg">{row.label}</span>
               <span className="min-w-0 flex-1 truncate text-xs text-fg-muted" title={row.text}>{row.text}</span>
             </button>
           </li>

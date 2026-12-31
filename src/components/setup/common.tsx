@@ -100,7 +100,7 @@ export function CommandLine({ cmd }: { cmd: string }) {
 /** Tail of a pip / CLI log. */
 export function LogBlock({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <pre className={cn("max-h-40 animate-lf-fade overflow-auto rounded-lg bg-surface-2 px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted whitespace-pre-wrap", className)}>
+    <pre className={cn("max-h-40 animate-lf-fade overflow-auto rounded-lg bg-surface-2 px-3 py-2 font-mono text-micro leading-relaxed text-fg-muted whitespace-pre-wrap", className)}>
       {children}
     </pre>
   );
@@ -137,7 +137,7 @@ export function CheckRow({
     <div className="py-2.5">
       <div className="flex min-h-8 items-center gap-4">
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-medium text-fg">{title}</div>
+          <div className="text-ui font-medium text-fg">{title}</div>
           {state === "loading" ? (
             <Skeleton className="mt-1.5 h-2.5 w-40" />
           ) : (

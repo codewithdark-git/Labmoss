@@ -3,17 +3,21 @@
 //! Shells: cmd.exe for plain program calls (arguments reach the program unchanged), Windows
 //! PowerShell for everything written in PowerShell, and the bash of Git for Windows, when it is
 //! installed, for Linux-style commands (grep, tail, `2>/dev/null`, ...). `plan` picks one from
-//! the command's own syntax unless the caller names it, and repairs the cases that otherwise
+//! the command's own syntax; a shell the caller names is only a hint. A shell that this PC does not
+//! let start is avoided when another one can run the same text, and Linux commands that no shell here
+//! can run are refused with their PowerShell form. `plan` also repairs the cases that otherwise
 //! fail silently: cmd.exe runs only the first line of a multi-line command and still exits
 //! 0, does nothing for `python -c '...'`, and Windows PowerShell has no `&&`. Python code given
 //! with `python -c` over several lines runs from a .py file, with no shell quoting in the way.
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::proc;
 use crate::state::SharedState;
 use crate::system;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shell {
     Cmd,
     PowerShell,
@@ -44,6 +48,149 @@ pub struct Plan {
     pub shell: Shell,
     pub text: String,
     pub program: String,
+}
+
+impl Plan {
+    /// The shell in words, for the user.
+    pub fn describe(&self) -> String {
+        match self.shell {
+            Shell::Cmd => "Command Prompt (cmd.exe)".into(),
+            Shell::PowerShell => format!("Windows PowerShell {}", version(Shell::PowerShell).unwrap_or_else(|| "5.1".into())),
+            Shell::Bash => match version(Shell::Bash) {
+                Some(v) => format!("Git Bash {v}"),
+                None => "Git Bash".into(),
+            },
+            Shell::Python => "None: Python runs the code from a file".into(),
+            Shell::Program => format!("None: {} starts directly", self.program),
+        }
+    }
+}
+
+// ---------- which shells work on this PC ----------
+
+/// Shells that Windows did not let start (security software is the usual cause), or that did not answer.
+static BLOCKED: Mutex<Vec<Shell>> = Mutex::new(Vec::new());
+static VERSIONS: Mutex<Vec<(Shell, String)>> = Mutex::new(Vec::new());
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+
+fn blocked() -> Vec<Shell> {
+    BLOCKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Remember that a shell does not start here, so `plan` avoids it where it can.
+pub fn mark_blocked(shell: Shell) {
+    let mut b = BLOCKED.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(shell, Shell::Cmd | Shell::PowerShell | Shell::Bash) && !b.contains(&shell) {
+        b.push(shell);
+    }
+}
+
+fn mark_works(shell: Shell) {
+    BLOCKED.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| *s != shell);
+}
+
+fn version(shell: Shell) -> Option<String> {
+    VERSIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(s, _)| *s == shell).map(|(_, v)| v.clone())
+}
+
+/// Start each shell once with a harmless command, off the UI thread. One that does not answer is tried
+/// again a minute later: right after a start the PC may only be slow.
+pub fn probe() {
+    std::thread::spawn(|| {
+        let mut left = vec![Shell::Cmd, Shell::PowerShell, Shell::Bash];
+        for round in 0..2 {
+            if round > 0 {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            left.retain(|s| match answers(*s) {
+                None => false,
+                Some(true) => {
+                    mark_works(*s);
+                    false
+                }
+                Some(false) => {
+                    mark_blocked(*s);
+                    true
+                }
+            });
+            if left.is_empty() {
+                return;
+            }
+        }
+        eprintln!("[shell] do not start on this PC: {left:?}");
+    });
+}
+
+/// Whether a shell starts and answers in time; None when it is not installed.
+fn answers(shell: Shell) -> Option<bool> {
+    let mut c = match shell {
+        Shell::Cmd if cfg!(windows) => {
+            let mut c = proc::std_command(cmd_exe());
+            c.args(["/d", "/c", "echo ok"]);
+            c
+        }
+        Shell::PowerShell if cfg!(windows) => {
+            let mut c = proc::std_command(powershell_exe());
+            c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"]);
+            c
+        }
+        Shell::Bash => {
+            let mut c = proc::std_command(git_bash()?);
+            c.args(["--noprofile", "--norc", "-c", "echo ${BASH_VERSION%%(*}"]);
+            c
+        }
+        _ => return None,
+    };
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let Ok(mut child) = c.spawn() else { return Some(false) };
+    let until = Instant::now() + PROBE_WAIT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                let mut said = String::new();
+                if let Some(mut o) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut o, &mut said);
+                }
+                let said = said.trim();
+                if s.success() && shell != Shell::Cmd && !said.is_empty() && said.len() < 40 {
+                    let mut v = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
+                    v.retain(|(x, _)| *x != shell);
+                    v.push((shell, said.to_string()));
+                }
+                return Some(s.success() && !said.is_empty());
+            }
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(false);
+            }
+        }
+    }
+}
+
+/// The shells of this PC, for the agent's instructions.
+pub fn on_this_pc() -> String {
+    let off = blocked();
+    let name = |s: Shell| {
+        let v = version(s);
+        let n = match s {
+            Shell::PowerShell => format!("Windows PowerShell {}", v.unwrap_or_else(|| "5.1".into())),
+            Shell::Bash => v.map(|v| format!("Git Bash {v}")).unwrap_or_else(|| "Git Bash".into()),
+            _ => "cmd.exe".into(),
+        };
+        if off.contains(&s) { format!("{n} (blocked on this PC, so avoided)") } else { n }
+    };
+    let bash = if git_bash().is_some() { name(Shell::Bash) } else { "no bash (Linux commands such as grep, head, tail and ls -la do not exist)".into() };
+    format!("{}, {}, {bash}", name(Shell::PowerShell), name(Shell::Cmd))
+}
+
+/// After a shell was refused by Windows: another plan for the same command, when one can run it.
+pub fn fallback(command: &str, requested: Option<&str>, failed: &Plan) -> Option<Plan> {
+    if !blocked().contains(&failed.shell) {
+        return None;
+    }
+    plan(command, requested).ok().filter(|p| p.shell != failed.shell)
 }
 
 /// The bash of Git for Windows, if it is installed. Looked up once.
@@ -145,10 +292,11 @@ fn is_powershell_strict(cmd: &str) -> bool {
 /// Linux-style commands: the tools and redirections of a Unix shell.
 fn is_bash(cmd: &str) -> bool {
     let u = unquoted(cmd);
-    re!(r"/dev/null|&>").is_match(&u)
+    re!(r"/dev/null|&>|<<").is_match(&u)
         || re!(r"(?m)(^|[|;&(]\s*)(grep|egrep|fgrep|head|tail|wc|sed|awk|xargs|which|touch|chmod|uname|nproc|du|df|export|source|basename|dirname|realpath|cut|tr|uniq|bash|sh)(\s|$)").is_match(&u)
         || re!(r"(?m)(^|[|;&(]\s*)ls\s+-[A-Za-z]").is_match(&u)
-        || re!(r"(?m)(^|[|;&(]\s*)(rm|cp|mv)\s+-[a-zA-Z]*[rfv]").is_match(&u)
+        || re!(r"(?m)(^|[|;&(]\s*)(rm|cp|mv)\s+-[rRfvpiau]{1,4}(\s|$)").is_match(&u)
+        || re!(r"(?m)(^|[|;&(]\s*)mkdir\s+-p(\s|$)").is_match(&u)
         || re!(r"(?m)(^|[|;&(]\s*)find\s+\S+\s+-(name|iname|type|maxdepth|mindepth|mtime|size|path)\b").is_match(&u)
         || re!(r"(?m)(^|[|;&(]\s*)[A-Z_][A-Z0-9_]*=\S*\s+[A-Za-z.]").is_match(&u)
         || re!(r"(?m)(^|[|;&(]\s*)\./\S+\.sh\b").is_match(&u)
@@ -165,48 +313,195 @@ fn python_code(command: &str) -> Option<(String, String)> {
     code.contains('\n').then(|| (c[1].to_string(), code))
 }
 
-/// Syntax only cmd.exe understands.
+/// Syntax of cmd.exe that PowerShell 5.1 does not have; `||` is also bash.
 fn is_cmd(cmd: &str) -> bool {
+    is_cmd_only(cmd) || unquoted(cmd).contains("||")
+}
+
+/// Syntax only cmd.exe understands.
+fn is_cmd_only(cmd: &str) -> bool {
     let u = unquoted(cmd);
     re!(r"(?i)%[a-z_][a-z0-9_]*%").is_match(cmd)
         || re!(r"(?im)(^|[&|]\s*)(set\s+[a-z_][a-z0-9_]*=|if\s+(not\s+)?(exist|errorlevel|defined)\b|for\s+(/\w\s+)?%|call\s)").is_match(&u)
         || re!(r"(?i)>\s*nul\b").is_match(&u)
         || re!(r"(?im)(^|[&|]\s*)(dir|del|erase|copy|move|rmdir|rd|xcopy|start|mklink|ver)\b[^&|\n]*\s/[a-z]").is_match(&u)
-        || u.contains("||")
 }
 
-/// Pick the shell for `command` and make the text safe to run there.
-/// `requested`: "cmd" | "powershell" | "bash" | anything else for automatic.
+/// Quotes and `;` that mean nothing to cmd.exe.
+fn needs_powershell(command: &str) -> bool {
+    let single = re!(r"(^|[\s=])'").is_match(command) && quoted_map(command).iter().any(|(c, q)| *q && *c == '\'');
+    single || has_quoted_newline(command) || re!(r";(\s|$)").is_match(&unquoted(command))
+}
+
+/// `\` at the end of a line continues it on Linux and means nothing here: the lines become one, so a
+/// `python train.py \` over several lines needs no Linux shell.
+fn join_lines(command: &str) -> String {
+    if !re!(r"[ \t]\\[ \t]*\n").is_match(command) || command.contains("<<") || is_powershell_strict(command) {
+        return command.to_string();
+    }
+    let map = quoted_map(command);
+    let mut out = String::with_capacity(command.len());
+    let mut i = 0;
+    while i < map.len() {
+        let (c, q) = map[i];
+        if c == '\\' && !q && out.ends_with([' ', '\t']) {
+            let mut k = i + 1;
+            while map.get(k).is_some_and(|(c, _)| matches!(c, ' ' | '\t')) {
+                k += 1;
+            }
+            if map.get(k).is_some_and(|(c, _)| *c == '\n') {
+                i = k + 1;
+                while map.get(i).is_some_and(|(c, _)| matches!(c, ' ' | '\t')) {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Linux commands in `command` that neither cmd.exe nor PowerShell has, each with what to write instead.
+fn linuxisms(command: &str, powershell: bool, has: &dyn Fn(&str) -> bool) -> Vec<(String, &'static str)> {
+    const FORMS: &[(&str, &str)] = &[
+        ("grep", "Select-String -Path <file> -Pattern \"<text>\", or: ... | Select-String \"<text>\""),
+        ("egrep", "Select-String -Pattern \"<text>\""),
+        ("fgrep", "Select-String -SimpleMatch \"<text>\""),
+        ("head", "Get-Content <file> -TotalCount 20, or: ... | Select-Object -First 20"),
+        ("tail", "Get-Content <file> -Tail 20, or: ... | Select-Object -Last 20"),
+        ("wc", "(Get-Content <file>).Count"),
+        ("du", "(Get-ChildItem <folder> -Recurse -File | Measure-Object Length -Sum).Sum"),
+        ("df", "Get-PSDrive -PSProvider FileSystem"),
+        ("which", "(Get-Command <name>).Source"),
+        ("touch", "New-Item <file>"),
+        ("uname", "[Environment]::OSVersion"),
+        ("nproc", "$env:NUMBER_OF_PROCESSORS"),
+        ("export", "$env:NAME = \"value\""),
+        ("uniq", "Select-Object -Unique"),
+        ("xargs", "ForEach-Object { ... $_ }"),
+        ("basename", "Split-Path <path> -Leaf"),
+        ("dirname", "Split-Path <path>"),
+        ("realpath", "(Resolve-Path <path>).Path"),
+    ];
+    let u = unquoted(command);
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut add = |what: &str, form: &'static str| {
+        if !out.iter().any(|(w, _)| w == what) {
+            out.push((what.to_string(), form));
+        }
+    };
+    for c in re!(r"(?m)(?:^|[|;&(]\s*)(grep|egrep|fgrep|head|tail|wc|sed|awk|xargs|which|touch|chmod|uname|nproc|du|df|export|source|basename|dirname|realpath|cut|tr|uniq|bash|sh)(?:\s|$)").captures_iter(&u) {
+        if !has(&c[1]) {
+            let form = FORMS.iter().find(|(n, _)| *n == &c[1]).map_or("a short Python script", |(_, f)| f);
+            add(&c[1], form);
+        }
+    }
+    let rules: [(bool, &str, &'static str); 9] = [
+        (re!(r"/dev/null|&>").is_match(&u), "/dev/null", "$null, as in 2>$null"),
+        (u.contains("<<"), "<<", "a script file: write it with write_file, then run it"),
+        (re!(r"(?m)(^|[|;&(]\s*)ls\s+-[A-Za-z]{1,4}(\s|$)").is_match(&u), "ls -la", "Get-ChildItem -Force"),
+        (re!(r"(?m)(^|[|;&(]\s*)rm\s+-[rRfvi]{1,4}(\s|$)").is_match(&u), "rm -rf", "Remove-Item -Recurse -Force <path>"),
+        (re!(r"(?m)(^|[|;&(]\s*)(cp|mv)\s+-[rRfvpiau]{1,4}(\s|$)").is_match(&u), "cp -r", "Copy-Item -Recurse <from> <to> (or Move-Item)"),
+        (re!(r"(?m)(^|[|;&(]\s*)mkdir\s+-p(\s|$)").is_match(&u), "mkdir -p", "New-Item -ItemType Directory -Force <folder>"),
+        (re!(r"(?m)(^|[|;&(]\s*)find\s+\S+\s+-(name|iname|type|maxdepth|mindepth|mtime|size|path)\b").is_match(&u), "find -name", "Get-ChildItem <folder> -Recurse -Filter \"*.py\""),
+        (re!(r"(?m)(^|[|;&(]\s*)[A-Z_][A-Z0-9_]*=\S*\s+[A-Za-z.]").is_match(&u), "NAME=value before a command", "$env:NAME = \"value\"; <command>"),
+        (powershell && u.contains("||"), "||", "<first>; if (-not $?) { <second> }"),
+    ];
+    for (hit, what, form) in rules {
+        if hit {
+            add(what, form);
+        }
+    }
+    out
+}
+
+/// A command of plain words means the same in PowerShell. Not with `,` (a list there), variables, blocks,
+/// or a quoted program at the start (a string there).
+fn plain_in_powershell(command: &str) -> bool {
+    let u = unquoted(command);
+    !command.contains(['$', '`', '^', '%']) && !u.contains([',', ';', '@', '{', '}', '(', ')', '#', '<']) && !u.contains("||")
+        && !re!(r#"(?m)(^|[&|]\s*)["']"#).is_match(command)
+        // Words of cmd.exe that mean something else there.
+        && !re!(r"(?im)(^|[&|]\s*)(set|start|call|if|for|dir|del|erase|copy|move|ren|md|rd|rmdir|where|sort|title|ver|type|mklink|assoc|ftype)(\s|$)").is_match(&u)
+}
+
+/// Whether `shell` can take `command` as it is written.
+fn fits(shell: Shell, command: &str, bash: bool) -> bool {
+    match shell {
+        Shell::Cmd => !is_powershell(command) && !is_bash(command) && !needs_powershell(command),
+        Shell::PowerShell => is_powershell_strict(command) || (!is_cmd(command) && !is_bash(command)),
+        // bash takes `\` in a path as an escape.
+        Shell::Bash => bash && !is_powershell_strict(command) && !is_cmd_only(command) && (is_bash(command) || !unquoted(command).contains('\\')),
+        Shell::Python | Shell::Program => false,
+    }
+}
+
+fn hinted(requested: Option<&str>) -> Option<Shell> {
+    match requested?.trim().to_ascii_lowercase().as_str() {
+        "cmd" | "cmd.exe" | "batch" => Some(Shell::Cmd),
+        "powershell" | "pwsh" | "ps" | "ps1" => Some(Shell::PowerShell),
+        "bash" | "sh" | "git-bash" => Some(Shell::Bash),
+        _ => None,
+    }
+}
+
+/// What a PC has to run commands with.
+struct Pc<'a> {
+    bash: bool,
+    blocked: &'a [Shell],
+    /// A program of this name is on PATH.
+    has: &'a dyn Fn(&str) -> bool,
+}
+
+/// Pick the shell for `command` and make the text safe to run there. `requested` ("cmd", "powershell",
+/// "bash") is a hint: it is ignored when the text is written for another shell or that shell does not start here.
 pub fn plan(command: &str, requested: Option<&str>) -> Result<Plan, String> {
-    plan_with(command, requested, git_bash().is_some())
+    plan_on(command, requested, &Pc { bash: git_bash().is_some(), blocked: &blocked(), has: &|n| proc::which(n).is_some() })
 }
 
 /// `plan` for a PC with (`bash`) or without the bash of Git for Windows.
 pub fn plan_with(command: &str, requested: Option<&str>, bash: bool) -> Result<Plan, String> {
-    let command = command.replace("\r\n", "\n");
+    plan_on(command, requested, &Pc { bash, blocked: &[], has: &|_| false })
+}
+
+fn plan_on(command: &str, requested: Option<&str>, pc: &Pc) -> Result<Plan, String> {
+    let command = join_lines(command.replace("\r\n", "\n").trim());
     let command = command.trim();
     if command.is_empty() {
         return Err("command is empty".into());
     }
-    let req = requested.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-    let explicit = matches!(req.as_str(), "powershell" | "pwsh" | "ps" | "ps1" | "bash" | "sh" | "git-bash");
-    if !explicit {
+    let off = |s: Shell| pc.blocked.contains(&s);
+    let hint = hinted(requested).filter(|s| !off(*s));
+    if !matches!(hint, Some(Shell::PowerShell | Shell::Bash)) {
         if let Some((program, code)) = python_code(command) {
             return Ok(Plan { shell: Shell::Python, text: code, program });
         }
     }
-    let shell = match req.as_str() {
-        "cmd" | "cmd.exe" | "batch" => Shell::Cmd,
-        "powershell" | "pwsh" | "ps" | "ps1" => Shell::PowerShell,
-        "bash" | "sh" | "git-bash" if bash => Shell::Bash,
-        "bash" | "sh" | "git-bash" => {
-            return Err("There is no bash on this PC (Git for Windows is not installed). Use cmd or PowerShell syntax, or a Python script.".into())
-        }
-        _ => auto(command, bash),
-    };
-    if shell == Shell::Cmd && !matches!(req.as_str(), "cmd" | "cmd.exe" | "batch") {
-        if let Some((program, args)) = direct(command, is_program) {
+    let mut shell = hint.filter(|s| fits(*s, command, pc.bash)).unwrap_or_else(|| auto(command, pc.bash));
+    if shell == Shell::Cmd && hint != Some(Shell::Cmd) {
+        // A Linux tool counts only where it is installed.
+        let unix = |n: &str| re!(r"^(grep|egrep|fgrep|head|tail|wc|sed|awk|xargs|which|touch|chmod|uname|nproc|du|df|ls|rm|cp|mv|mkdir|find|cat|bash|sh)$").is_match(n);
+        if let Some((program, args)) = direct(command, |n| is_program(n) && (!unix(n) || (pc.has)(n))) {
             return Ok(Plan { shell: Shell::Program, text: args, program });
+        }
+    }
+    if off(shell) {
+        let other = [Shell::PowerShell, Shell::Bash]
+            .into_iter()
+            .find(|s| !off(*s) && fits(*s, command, pc.bash) && (*s != Shell::PowerShell || plain_in_powershell(command)));
+        shell = other.unwrap_or(shell);
+    }
+    if matches!(shell, Shell::Cmd | Shell::PowerShell) {
+        let wrong = linuxisms(command, shell == Shell::PowerShell, pc.has);
+        if !wrong.is_empty() {
+            let forms: Vec<String> = wrong.iter().map(|(w, f)| format!("- {w}: {f}")).collect();
+            return Err(format!(
+                "Not run: this uses Linux syntax that Windows PowerShell and cmd.exe do not have{}. Write it for Windows PowerShell:\n{}\nTo look at files, read_file, list_files and search_files are simpler.",
+                if pc.bash { "" } else { ", and there is no Git Bash on this PC" },
+                forms.join("\n")
+            ));
         }
     }
     let program = String::new();
@@ -254,18 +549,14 @@ fn auto(command: &str, bash: bool) -> Shell {
         return Shell::Bash;
     }
     if is_powershell(command) {
-        return Shell::PowerShell;
+        // `ls || echo none`: words of both, but PowerShell 5.1 has no `||`.
+        let either = unquoted(command).contains("||") && fits(Shell::Bash, command, bash);
+        return if either { Shell::Bash } else { Shell::PowerShell };
     }
-    if is_cmd(command) {
+    if is_cmd(command) || !needs_powershell(command) {
         return Shell::Cmd;
     }
-    let u = unquoted(command);
-    // Strings in single quotes, strings over several lines and `;` mean nothing to cmd.exe.
-    let single = re!(r"(^|[\s=])'").is_match(command) && quoted_map(command).iter().any(|(c, q)| *q && *c == '\'');
-    if single || has_quoted_newline(command) || re!(r";(\s|$)").is_match(&u) {
-        return Shell::PowerShell;
-    }
-    Shell::Cmd
+    Shell::PowerShell
 }
 
 /// One command per line becomes one `&&` chain: every line runs, and the first failure stops it.
@@ -391,6 +682,16 @@ fn script(text: &str) -> String {
     )
 }
 
+fn cmd_exe() -> PathBuf {
+    std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cmd.exe"))
+}
+
+fn powershell_exe() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    let exe = root.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    if exe.is_file() { exe } else { PathBuf::from("powershell.exe") }
+}
+
 /// The process for a plan. `script_path` is written for PowerShell and must outlive the process.
 pub fn command(plan: &Plan, script_path: &Path) -> Result<tokio::process::Command, String> {
     let write = |path: &Path, text: &str| -> Result<(), String> {
@@ -423,8 +724,7 @@ pub fn command(plan: &Plan, script_path: &Path) -> Result<tokio::process::Comman
     #[cfg(windows)]
     match plan.shell {
         Shell::Cmd => {
-            let comspec = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cmd.exe"));
-            let mut c = proc::command(comspec);
+            let mut c = proc::command(cmd_exe());
             // /s: cmd strips the outer quotes and runs the rest verbatim.
             c.raw_arg(format!("/d /s /c \"{}\"", plan.text));
             Ok(c)
@@ -435,9 +735,7 @@ pub fn command(plan: &Plan, script_path: &Path) -> Result<tokio::process::Comman
             }
             std::fs::write(script_path, script(&plan.text))
                 .map_err(|e| format!("Could not write the command script {}: {e}", script_path.display()))?;
-            let root = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows"));
-            let exe = root.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-            let mut c = proc::command(if exe.is_file() { exe } else { PathBuf::from("powershell.exe") });
+            let mut c = proc::command(powershell_exe());
             c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(script_path);
             Ok(c)
         }
@@ -453,13 +751,19 @@ pub fn command(plan: &Plan, script_path: &Path) -> Result<tokio::process::Comman
 }
 
 /// Start the process; a refusal by Windows is tried once more after a short wait (security
-/// software sometimes blocks a start while it scans). The error says what to do.
+/// software sometimes blocks a start while it scans). A shell refused twice is remembered, so `fallback`
+/// and later plans use another one. The error says what to do.
 pub async fn spawn(cmd: &mut tokio::process::Command, shell: Shell) -> Result<tokio::process::Child, String> {
     match cmd.spawn() {
         Ok(c) => Ok(c),
         Err(_) => {
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            cmd.spawn().map_err(|e| spawn_error(&e, shell))
+            cmd.spawn().map_err(|e| {
+                if e.raw_os_error() == Some(5) {
+                    mark_blocked(shell);
+                }
+                spawn_error(&e, shell)
+            })
         }
     }
 }
@@ -483,6 +787,163 @@ pub fn spawn_error(e: &std::io::Error, shell: Shell) -> String {
         Some(2) | Some(3) => format!("{what} was not found on this PC ({e})."),
         _ => format!("could not start {what}: {e}"),
     }
+}
+
+// ---------- ending a command for real ----------
+
+/// The commands of this app that can be ended with everything they started, by the pid they began with.
+static JOBS: Mutex<Vec<(u32, proc::Job)>> = Mutex::new(Vec::new());
+/// How long a stopped command may take to disappear.
+const GONE_WAIT: Duration = Duration::from_secs(10);
+
+/// Closing a job ends what is in it, so one that still has processes is left open until Labmoss ends.
+fn let_go(job: proc::Job) {
+    if job.active() > 0 {
+        std::mem::forget(job);
+    }
+}
+
+/// Call right after starting a command, so that `end_tree` later finds everything it started.
+pub fn track(pid: Option<u32>) {
+    let Some(pid) = pid.filter(|p| *p != 0) else { return };
+    let job = proc::Job::new();
+    job.assign(pid);
+    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = jobs.iter().position(|(p, _)| *p == pid) {
+        let_go(jobs.swap_remove(i).1);
+    }
+    jobs.push((pid, job));
+}
+
+/// The command ended by itself: what it left running on purpose (a server) goes on.
+pub fn untrack(pid: Option<u32>) {
+    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = jobs.iter().position(|(p, _)| Some(*p) == pid) {
+        let_go(jobs.swap_remove(i).1);
+    }
+}
+
+/// End a command and everything it started, and wait until it is really gone (up to 10 s). Returns the
+/// pids that are still there. Blocking.
+pub fn end_tree(pid: u32) -> Vec<u32> {
+    if pid == 0 {
+        return Vec::new();
+    }
+    let job = {
+        let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.iter().position(|(p, _)| *p == pid).map(|i| jobs.swap_remove(i).1)
+    };
+    let mut watched = family(pid);
+    if let Some(j) = &job {
+        watched.extend(j.pids().into_iter().filter(|p| !watched.iter().any(|(w, _)| w == p)).map(|p| (p, None)).collect::<Vec<_>>());
+        j.terminate();
+    }
+    proc::kill_tree(pid);
+    let until = Instant::now() + GONE_WAIT;
+    loop {
+        let left = alive(&watched);
+        if left.is_empty() || Instant::now() >= until {
+            if let (Some(j), false) = (job, left.is_empty()) {
+                JOBS.lock().unwrap_or_else(|e| e.into_inner()).push((pid, j));
+            }
+            return left;
+        }
+        // A child whose parent ended first is out of reach of the tree kill.
+        std::thread::sleep(Duration::from_millis(400));
+        for p in alive(&watched) {
+            proc::kill_tree(p);
+        }
+    }
+}
+
+/// `pid` and its descendants now, with their start times (a pid can be used again).
+fn family(pid: u32) -> Vec<(u32, Option<u64>)> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    let Some(root) = sys.process(Pid::from_u32(pid)) else { return Vec::new() };
+    let mut out = vec![(pid, Some(root.start_time()))];
+    let mut i = 0;
+    while i < out.len() {
+        let (parent, start) = out[i];
+        for (p, x) in sys.processes() {
+            let p = p.as_u32();
+            // One that is older than its parent has the pid of a former parent.
+            if x.parent().map(Pid::as_u32) == Some(parent) && Some(x.start_time()) >= start && !out.iter().any(|(o, _)| *o == p) {
+                out.push((p, Some(x.start_time())));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn alive(watched: &[(u32, Option<u64>)]) -> Vec<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if watched.is_empty() {
+        return Vec::new();
+    }
+    let pids: Vec<Pid> = watched.iter().map(|(p, _)| Pid::from_u32(*p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, ProcessRefreshKind::new());
+    watched
+        .iter()
+        .filter(|(p, start)| sys.process(Pid::from_u32(*p)).is_some_and(|x| start.is_none_or(|s| s == x.start_time())))
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// A command that trains: it belongs in a tracked run, not in the shell.
+pub fn trains(command: &str) -> bool {
+    let quoted = quoted_map(command);
+    let mut parts = vec![String::new()];
+    for (c, q) in &quoted {
+        if !q && matches!(c, '&' | '|' | ';' | '\n') {
+            parts.push(String::new());
+        } else if let Some(p) = parts.last_mut() {
+            p.push(*c);
+        }
+    }
+    parts.iter().any(|p| {
+        let words: Vec<String> = p.split_whitespace().map(|w| w.trim_matches(['"', '\'']).replace('\\', "/").to_lowercase()).collect();
+        // `NAME=value` in front of a command.
+        let at = words.iter().take_while(|w| re!(r"^[a-z_][a-z0-9_]*=").is_match(w)).count();
+        let Some(program) = words.get(at) else { return false };
+        let name = program.rsplit('/').next().unwrap_or("").trim_end_matches(".exe");
+        let rest = &words[at + 1..];
+        if rest.iter().any(|w| matches!(w.as_str(), "-h" | "--help" | "--version")) {
+            return false;
+        }
+        match name {
+            "torchrun" | "deepspeed" => !rest.is_empty(),
+            "accelerate" => rest.first().is_some_and(|w| w == "launch"),
+            _ if matches!(name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'), "python" | "py") => {
+                let mut i = 0;
+                while let Some(w) = rest.get(i).filter(|w| w.starts_with('-')) {
+                    match w.as_str() {
+                        "-c" | "-" => return false,
+                        "-m" => {
+                            let m = rest.get(i + 1).map(String::as_str).unwrap_or("");
+                            return matches!(m, "torch.distributed.run" | "torch.distributed.launch" | "accelerate.commands.launch")
+                                || is_train_name(m.rsplit('.').next().unwrap_or(""));
+                        }
+                        "-x" | "-w" => i += 2,
+                        _ => i += 1,
+                    }
+                }
+                rest.get(i).and_then(|w| w.strip_suffix(".py")).is_some_and(|w| is_train_name(w.rsplit('/').next().unwrap_or("")))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// "train", "train_ladder", "run_train", "finetune-bert"; not "test_train" or "train_data_stats".
+fn is_train_name(stem: &str) -> bool {
+    let words: Vec<&str> = stem.split(['_', '-', '.']).collect();
+    let trains = |w: &&str| matches!(*w, "train" | "training" | "trainer" | "finetune" | "pretrain");
+    let other = |w: &&str| matches!(*w, "test" | "tests" | "check" | "data" | "dataset" | "plot" | "utils" | "config" | "stats" | "eval" | "log" | "logs");
+    (words.first().is_some_and(|w| trains(&w)) || words.last().is_some_and(|w| trains(&w))) && !words.iter().any(|w| other(&w))
 }
 
 /// A fresh script path for a short command; old ones are removed on the way.
@@ -578,7 +1039,7 @@ pub fn hint(shell: Shell, output: &str) -> Option<String> {
     };
     let name = re!(r"'([^'\r\n]{1,80})' is not recognized as an internal or external command").captures(&tail).map(|c| c[1].to_string());
     if let Some(n) = name {
-        return Some(format!("cmd.exe found no program \"{n}\". If it is a PowerShell command, pass shell: \"powershell\"; otherwise it is not installed or not on PATH."));
+        return Some(format!("cmd.exe found no program \"{n}\". It is not installed or not on PATH."));
     }
     let name = re!(r"The term '([^'\r\n]{1,80})' is not recognized as the name of a cmdlet").captures(&tail).map(|c| c[1].to_string());
     if let Some(n) = name {
@@ -588,10 +1049,10 @@ pub fn hint(shell: Shell, output: &str) -> Option<String> {
         return Some(format!("PowerShell found no command \"{n}\": it is not installed, not on PATH, or a Linux-only command."));
     }
     if tail.contains("The syntax of the command is incorrect") || tail.contains("was unexpected at this time") {
-        return Some("cmd.exe could not parse this command. Use shell: \"powershell\" or a script file.".into());
+        return Some("cmd.exe could not parse this command. Write it in PowerShell form, or put it in a script file.".into());
     }
     if shell == Shell::PowerShell && (tail.contains("ParserError") || tail.contains("is not a valid statement separator")) {
-        return Some("Windows PowerShell 5.1 could not parse this command, so nothing ran. For cmd syntax pass shell: \"cmd\".".into());
+        return Some("Windows PowerShell 5.1 could not parse this command, so nothing ran.".into());
     }
     if re!(r"(?i)access is denied|requires elevation|run as administrator|PermissionDenied|WinError 5\b").is_match(&tail) {
         return Some(if crate::elevate::is_admin() {
@@ -665,8 +1126,11 @@ mod tests {
         ] {
             assert_eq!(shell_of(c), Shell::PowerShell, "{c}");
         }
-        assert_eq!(plan("dir", Some("powershell")).unwrap().shell, Shell::PowerShell);
-        assert_eq!(plan("ls", Some("cmd")).unwrap().shell, Shell::Cmd);
+        assert_eq!(plan_with("dir", Some("powershell"), false).unwrap().shell, Shell::PowerShell);
+        // The hint does not win over the syntax.
+        assert_eq!(plan_with("ls", Some("cmd"), false).unwrap().shell, Shell::PowerShell);
+        assert_eq!(plan_with("dir /b && ver", Some("powershell"), false).unwrap().shell, Shell::Cmd);
+        assert_eq!(plan_with("echo hi", Some("bash"), false).unwrap().shell, Shell::Cmd);
         assert!(plan("  \n ", None).is_err());
     }
 
@@ -684,11 +1148,101 @@ mod tests {
         assert_eq!(on("python train.py --lr 1e-3"), Shell::Program);
         assert_eq!(on("python a.py || echo failed"), Shell::Cmd);
         assert_eq!(on("Get-Content a.txt | Select-Object -First 3"), Shell::PowerShell);
-        assert_eq!(on("Get-ChildItem | grep x"), Shell::PowerShell);
+        assert!(plan_with("Get-ChildItem | grep x", None, true).unwrap_err().contains("Select-String"));
         assert_eq!(on("ls"), Shell::PowerShell);
-        // Asked for by name, and refused where there is none.
+        assert_eq!(on("ls || echo none"), Shell::Bash);
+        assert_eq!(on("mkdir -p out/a"), Shell::Bash);
+        // Not Linux: the long names of PowerShell.
+        assert_eq!(on("rm -Force a.txt"), Shell::PowerShell);
         assert_eq!(plan_with("echo hi", Some("bash"), true).unwrap().shell, Shell::Bash);
-        assert!(plan_with("echo hi", Some("bash"), false).unwrap_err().contains("no bash"));
+        // bash would eat the backslashes.
+        assert_eq!(plan_with("cd sub\\dir && echo hi", Some("bash"), true).unwrap().shell, Shell::Cmd);
+    }
+
+    #[test]
+    fn linux_commands_are_refused_with_their_windows_form() {
+        let no = |c: &str| plan_with(c, None, false).unwrap_err();
+        for (c, form) in [
+            ("grep -r loss logs | sort", "Select-String"),
+            ("python a.py | head -5", "Select-Object -First"),
+            ("tail -n 20 log.txt", "-Tail"),
+            ("du -sh data", "Measure-Object"),
+            ("ls -la", "Get-ChildItem -Force"),
+            ("which python", "Get-Command"),
+            ("rm -rf out", "Remove-Item -Recurse"),
+            ("cat a.txt || echo none", "if (-not $?)"),
+            ("python a.py 2>/dev/null", "$null"),
+            ("export A=1 && python a.py", "$env:"),
+            ("python - <<'EOF'\nprint(1)\nEOF", "script file"),
+        ] {
+            let e = no(c);
+            assert!(e.starts_with("Not run") && e.contains(form), "{c}: {e}");
+        }
+        // What Windows has too, and a Linux tool that is installed, go ahead.
+        for c in ["cat a.txt", "ls", "rm a.txt", "python a.py || echo failed", "echo \"use grep | head\""] {
+            assert!(plan_with(c, None, false).is_ok(), "{c}");
+        }
+        assert!(plan_on("grep x a.txt | sort", None, &Pc { bash: false, blocked: &[], has: &|n| n == "grep" }).is_ok());
+    }
+
+    #[test]
+    fn a_line_that_goes_on_after_a_backslash_is_one_line() {
+        let p = plan_with("python train.py \\\n    --lr 1e-3 \\\n    --steps 10", None, false).unwrap();
+        assert_eq!((p.shell, p.text.as_str()), (Shell::Program, "train.py --lr 1e-3 --steps 10"));
+        assert_eq!(join_lines("echo \"a \\\nb\""), "echo \"a \\\nb\"");
+    }
+
+    #[test]
+    fn a_blocked_shell_is_avoided_when_another_can_run_the_text() {
+        let on = |c: &str, hint: Option<&str>, blocked: &[Shell], bash: bool| plan_on(c, hint, &Pc { bash, blocked, has: &|_| false }).unwrap().shell;
+        let cmd = [Shell::Cmd];
+        assert_eq!(on("pip install -q torch && python a.py", None, &cmd, false), Shell::PowerShell);
+        assert_eq!(on("python a.py", Some("cmd"), &cmd, false), Shell::Program);
+        assert_eq!(on("python a.py || echo failed", None, &cmd, true), Shell::Bash);
+        // PowerShell would read these differently, or not at all.
+        assert_eq!(on("python a.py --layers 1,2 && ver", None, &cmd, false), Shell::Cmd);
+        assert_eq!(on("dir /b && echo %PATH%", None, &cmd, true), Shell::Cmd);
+        assert_eq!(on("cat a.txt", None, &[Shell::PowerShell], true), Shell::Bash);
+        assert_eq!(on("Get-ChildItem", None, &[Shell::PowerShell], true), Shell::PowerShell);
+    }
+
+    #[test]
+    fn training_is_recognised() {
+        for c in [
+            "python train.py --lr 1", "python -u scripts/train_ladder.py", ".venv\\Scripts\\python.exe scripts\\train.py", "torchrun --nproc 2 x.py",
+            "accelerate launch run.py", "cd src && python run_train.py", "python -m torch.distributed.run a.py", "python -m pkg.train", "py -3 finetune-bert.py",
+        ] {
+            assert!(trains(c), "{c}");
+        }
+        for c in [
+            "python train.py --help", "python test_train.py", "python -c \"import train\"", "python -m py_compile train.py", "Get-Content train.py",
+            "git diff train.py", "accelerate env", "python train_data_stats.py", "python prepare.py --out train.py", "echo \"python train.py\"", "pytest train.py",
+        ] {
+            assert!(!trains(c), "{c}");
+        }
+    }
+
+    /// Everything a command started is gone when `end_tree` returns.
+    #[cfg(windows)]
+    #[test]
+    fn a_stopped_command_is_really_gone() {
+        let mut child = proc::std_command("cmd.exe").args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"]).spawn().unwrap();
+        let pid = child.id();
+        track(Some(pid));
+        std::thread::sleep(Duration::from_millis(800));
+        let all = family(pid);
+        assert!(all.len() >= 2, "{all:?}");
+        assert_eq!(end_tree(pid), Vec::<u32>::new());
+        assert_eq!(alive(&all), Vec::<u32>::new());
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shells_are_probed() {
+        assert!(answers(Shell::PowerShell).is_some());
+        assert_eq!(answers(Shell::Python), None);
+        assert!(on_this_pc().contains("PowerShell"));
     }
 
     #[test]
@@ -709,9 +1263,9 @@ mod tests {
         assert_eq!(plan("echo a\necho b", None).unwrap().text, "echo a && echo b");
         assert_eq!(plan("@echo off\nrem note\npython a.py ^\n  --x 1\r\necho done", None).unwrap().text, "python a.py    --x 1 && echo done");
         assert_eq!(plan("echo a &&\necho b", None).unwrap().text, "echo a && echo b");
-        assert!(plan("python -c 'print(1)'", Some("cmd")).is_err());
+        assert_eq!(plan("python -c 'print(1)'", Some("cmd")).unwrap().shell, Shell::PowerShell);
         assert_eq!(plan("python -c \"a\nb\"", Some("cmd")).unwrap().shell, Shell::Python);
-        assert!(plan("python a.py \"x\ny\"", Some("cmd")).is_err());
+        assert_eq!(plan("python a.py \"x\ny\"", Some("cmd")).unwrap().shell, Shell::PowerShell);
         // Values set on earlier lines reach later ones, with no trailing space.
         assert_eq!(
             plan("set WANDB_MODE=offline\nset \"DATA=d:\\x y\"\npython a.py --data %data% --m %WANDB_MODE%", Some("cmd")).unwrap().text,

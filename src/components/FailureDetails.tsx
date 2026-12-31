@@ -1,17 +1,18 @@
 // Why a run failed: what happened, the log line that shows it, the likely cause, what the agent can try
-// and what the user can do. Shown under the notice in chat and on the run page.
+// and what the user can do. Shown under the notice in chat and on the run page, where `onRead` also hands it to Fix with agent.
 import { useEffect, useState } from "react";
 import { api, type RunFailure } from "../lib/api";
 import { cn } from "./ui";
 
-export default function FailureDetails({ runId, className }: { runId: string; className?: string }) {
+export default function FailureDetails({ runId, className, onRead }: { runId: string; className?: string; onRead?: (f: RunFailure | null) => void }) {
   const [f, setF] = useState<RunFailure | null>(null);
   useEffect(() => {
     let alive = true;
     setF(null);
     // Without an explanation (the run was deleted, say) the notice above still says that it failed.
-    api.runFailure(runId).then((v) => { if (alive) setF(v); }, () => {});
+    api.runFailure(runId).then((v) => { if (alive) { setF(v); onRead?.(v); } }, () => {});
     return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId]);
   if (!f) return null;
 
@@ -22,7 +23,7 @@ export default function FailureDetails({ runId, className }: { runId: string; cl
   ];
   return (
     <div className={cn("animate-lf-fade space-y-2", className)}>
-      <p className="text-[13px] text-fg">
+      <p className="text-ui text-fg">
         {f.title}.
         {f.attempt > 1 && <span className="text-fg-muted"> This is failure {f.attempt} in a row of this kind.</span>}
       </p>

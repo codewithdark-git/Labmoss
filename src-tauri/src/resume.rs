@@ -8,9 +8,8 @@
 //! The contract with the script (also in the agents' playbook):
 //!   LF_RESUME_FROM  the checkpoint file or folder
 //!   LF_START_STEP   steps already done; the loop goes from here to the same total
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::Serialize;
@@ -18,6 +17,7 @@ use tauri::{AppHandle, State};
 
 use crate::compute::{self, MetricPoint, Run};
 use crate::db;
+use crate::run_facts::{self, Expected};
 use crate::state::SharedState;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -244,6 +244,12 @@ pub fn foreign(st: &SharedState, from: &str) -> Option<PathBuf> {
     compute::get_run(st, from).ok().and_then(|r| find(st, &r)).filter(|c| !c.own).map(|c| c.path)
 }
 
+/// The same for a run that is continued. Nothing when the command only runs again: then its script loads it.
+pub fn foreign_continue(st: &SharedState, from: &str) -> Option<PathBuf> {
+    let run = compute::get_run(st, from).ok()?;
+    plan(st, &run).ok().filter(|p| p.how == "checkpoint").and_then(|p| p.checkpoint).filter(|c| !c.own).map(|c| c.path)
+}
+
 tokio::task_local! {
     /// The file the user confirmed for the tool call that is running. It ends with the call,
     /// whatever the outcome, so it cannot be used by a later launch.
@@ -292,32 +298,155 @@ pub fn forgotten(st: &SharedState, project_id: &str, command: &str, backend: &st
     ))
 }
 
-/// Runs whose first step was already compared.
-static CHECKED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-
-fn started_over(first: f64, resumed_at: u64) -> bool {
-    first < resumed_at as f64 * 0.9 && first + 1.0 < resumed_at as f64
+/// What the name of a run says about going on: None when it does not claim that, else the step it names, if any
+/// ("Resume S3-S6 from step 32k", "resume from 32,143").
+pub fn claimed_step(label: &str) -> Option<Option<f64>> {
+    static CLAIM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(^|[^a-z])(resum(e|es|ed|ing)([^a-z]|$)|continu(e|es|ed|ing|ation)[ _-]+(of|from|at|run|the[ _-]+run|training|(the[ _-]+)?stopped)([^a-z]|$))").unwrap());
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)[ ]?(k|m)?\b").unwrap());
+    if !CLAIM.is_match(label) {
+        return None;
+    }
+    let mut bare = None;
+    for c in NUMBER.captures_iter(label) {
+        let Ok(v) = c[1].replace(',', "").parse::<f64>() else { continue };
+        let unit = c.get(2).map(|u| u.as_str().to_ascii_lowercase());
+        let v = v * match unit.as_deref() { Some("k") => 1e3, Some("m") => 1e6, _ => 1.0 };
+        let before = label[..c.get(0).unwrap().start()].to_ascii_lowercase();
+        let mut words = before.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).rev();
+        let (last, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let step = matches!(last, "step" | "steps" | "iter" | "iteration");
+        let aim = |w: &str| matches!(w, "to" | "until" | "till" | "for" | "total" | "max");
+        // "to step 50000" is where it should end, "seed 1234" is no step at all.
+        if aim(last) || (step && aim(second)) {
+            continue;
+        }
+        if step {
+            return Some(Some(v));
+        }
+        // A bare number is a step only where the name says so: "from 32143", "@ 32143", "32k", not "resume v2 5000".
+        let from = |w: &str| matches!(w, "from" | "at");
+        let named = unit.is_some() || from(last) || (matches!(last, "ckpt" | "checkpoint") && from(second)) || before.trim_end().ends_with('@');
+        if named && v >= 1000.0 && !matches!(last, "seed" | "lr" | "bs" | "batch" | "size" | "epoch" | "epochs" | "warmup" | "tokens" | "len" | "length") {
+            bare = bare.or(Some(v));
+        }
+    }
+    Some(bare)
 }
 
-/// Called with new metric lines: a resumed run that counts from the start again is reported at
-/// its first step, while stopping it still saves the time.
-pub fn watch(app: &AppHandle, st: &SharedState, run: &Run, points: &[MetricPoint]) {
-    let Some((_, at)) = of(run) else { return };
-    let Some(first) = points.iter().map(|p| p.step).find(|s| s.is_finite() && *s > 0.0) else { return };
-    if !CHECKED.lock().unwrap_or_else(|e| e.into_inner()).insert(run.id.clone()) || !started_over(first, at) {
-        return;
+/// The step this run was meant to go on from: what Labmoss passed to it, where the run it continues had got to, or
+/// what its name claims. Scripts that find their own checkpoint go back to it, so only a start far below counts.
+pub fn expected(st: &SharedState, run: &Run) -> Option<Expected> {
+    if let Some((_, step)) = of(run) {
+        return Some(Expected { step: step as f64, share: 0.9 });
     }
-    let message = format!(
-        "This run was resumed from step {at}, but its script counts from step {first} again, so it would repeat training that is already done. \
-         Stop it, fix the loop, and resume again. {HOW}"
-    );
+    let real = |step: f64| Some(Expected { step, share: 0.5 }).filter(|_| step >= WORTH_IT as f64);
+    if let Some(step) = run.handle.get("continues").and_then(|c| c.get("step")).and_then(|s| s.as_f64()) {
+        return real(step);
+    }
+    let label = compute::run_label(run).unwrap_or_default();
+    if label.starts_with("background:") {
+        return None;
+    }
+    let claim = claimed_step(&label).or_else(|| claimed_step(&compute::run_name(&run.command)?).map(|_| None))?;
+    match claim {
+        Some(step) => real(step),
+        None => {
+            let name = script(&run.command)?;
+            let runs = compute::list_runs(st, Some(&run.project_id)).ok()?;
+            let before = runs.iter().find(|r| {
+                r.id != run.id && r.created_at <= run.created_at && r.is_terminal() && script(&r.command).as_deref() == Some(&name) && last_step(r).is_some()
+            })?;
+            real(last_step(before)?)
+        }
+    }
+}
+
+/// The last step a run logged.
+pub fn last_step(run: &Run) -> Option<f64> {
+    run.facts.as_ref().and_then(|f| f.last_step).or_else(|| run.metrics.get("step").and_then(|v| v.as_f64()))
+}
+
+/// Called after new metric lines: a run that was meant to go on but counts from the start again is reported at its
+/// first step, while stopping it still saves the time. `before`: what the facts said before these lines.
+pub fn watch(app: &AppHandle, st: &SharedState, run: &Run, before: bool) {
+    let Some(f) = run.facts.as_ref().filter(|f| f.started_over && !before) else { return };
+    let (Some(first), Some(at)) = (f.first_step.map(run_facts::step), f.expected_step.map(run_facts::step)) else { return };
+    let message = if of(run).is_some() {
+        format!(
+            "This run was resumed from step {at}, but its script counts from step {first} again, so it would repeat training that is already done. \
+             Stop it, fix the loop, and resume again. {HOW}"
+        )
+    } else {
+        format!(
+            "This run was meant to go on from step {at}, but the first step it logged is {first}: it trains from the beginning again. Stop it, unless \
+             that is what you want. To go on, continue the stopped run itself with its own command and run name; a new name with old weights starts at step 0."
+        )
+    };
     compute::append_log(app, st, &run.id, &format!("\n[labmoss] warning: {message}\n"));
     if let Some(chat) = &run.chat_id {
         let payload = serde_json::json!({
-            "runId": run.id, "backend": run.backend, "title": "Resumed run started over", "message": message,
+            "runId": run.id, "backend": run.backend, "title": format!("This run started again at step {first}"), "message": message,
         });
         let _ = compute::add_notice(app, st, chat, Some(&run.id), "attention", payload, &format!("resume:{}", run.id));
     }
+}
+
+/// How an ended run can go on.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueInfo {
+    /// "checkpoint": Labmoss passes the file and step. "repeat": the same command again.
+    pub how: &'static str,
+    pub step: Option<f64>,
+    pub checkpoint: Option<Checkpoint>,
+    pub note: Option<String>,
+}
+
+/// How this run can go on, or why it cannot. Blocking.
+pub fn plan(st: &SharedState, run: &Run) -> Result<ContinueInfo, String> {
+    let id = &run.id;
+    if !run.is_terminal() {
+        return Err(format!("run {id} has not ended yet"));
+    }
+    match run.status.as_str() {
+        "succeeded" => return Err(format!("run {id} finished, so there is nothing left to continue")),
+        "diverged" => return Err(format!("the loss of run {id} became NaN, so going on from it would not help; fix the cause and start a new run")),
+        _ => {}
+    }
+    if !matches!(run.backend.as_str(), "local" | "kaggle") {
+        return Err(format!("a run on {} cannot be continued", run.backend));
+    }
+    let project = db::get_project(st, &run.project_id).map_err(|e| format!("{e:#}"))?;
+    let found = find(st, run).filter(|c| c.step.is_some_and(|s| s > 0));
+    if let Some(c) = found.filter(|c| supports(Path::new(&project.path), &run.command) && (run.backend == "kaggle" || c.path.exists())) {
+        let at = run_facts::step(c.step.unwrap_or(0) as f64);
+        let file = c.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Ok(ContinueInfo { how: "checkpoint", step: c.step.map(|s| s as f64), checkpoint: Some(c), note: Some(format!("Goes on from step {at} with {file}.")) });
+    }
+    if run.backend == "kaggle" {
+        // Each notebook starts with an empty disk, so the script could not find its own checkpoint there.
+        return Err(format!("run {id} left no checkpoint that its script can load on Kaggle, where every run starts with an empty disk. {HOW}"));
+    }
+    let step = last_step(run).filter(|s| *s > 0.0).ok_or_else(|| format!("run {id} logged no step, so there is no progress to continue; launch it again instead"))?;
+    Ok(ContinueInfo {
+        how: "repeat",
+        step: Some(step),
+        checkpoint: None,
+        note: Some(format!(
+            "Runs the same command again. The script has to find its own checkpoint; Labmoss warns you if it starts again at step 0 instead of near step {}.",
+            run_facts::step(step)
+        )),
+    })
+}
+
+/// How an ended run can go on; null when it cannot.
+#[tauri::command]
+pub async fn continue_info(state: State<'_, SharedState>, id: String) -> Result<Option<ContinueInfo>, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || compute::get_run(&st, &id).map(|r| plan(&st, &r).ok()).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// The checkpoint a stopped run can continue from, for the run page.
@@ -413,6 +542,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    fn stored(st: &SharedState, id: &str, extra: serde_json::Value) -> Run {
+        let mut v = serde_json::json!({
+            "id": id, "projectId": "p", "backend": "local", "command": "python train.py run_name=s3", "status": "cancelled",
+            "handle": {}, "metrics": {"step": 32143}, "gpu": true, "createdAt": 1, "startedAt": 1, "endedAt": 2
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        let run: Run = serde_json::from_value(v).unwrap();
+        compute::insert_run(st, &run).unwrap();
+        run
+    }
+    fn state(d: &Path) -> SharedState {
+        let st = crate::llm::tests::test_state();
+        st.db.lock().unwrap().execute("INSERT INTO projects(id,name,path) VALUES('p','p',?1)", [d.display().to_string()]).unwrap();
+        st
+    }
+
+    #[test]
+    fn a_name_that_claims_to_go_on() {
+        assert_eq!(claimed_step("Resume S3-S6 from s3 checkpoint at step 32k"), Some(Some(32_000.0)));
+        assert_eq!(claimed_step("Resume S3-S6 from ckpt 29150"), Some(Some(29_150.0)));
+        assert_eq!(claimed_step("resumed at 32,143"), Some(Some(32_143.0)));
+        assert_eq!(claimed_step("ladder_G_resume3"), Some(None));
+        assert_eq!(claimed_step("ladder_G_resume"), Some(None));
+        assert_eq!(claimed_step("Continue training to step 50000, seed 1234"), Some(None));
+        assert_eq!(claimed_step("resume @32143"), Some(Some(32_143.0)));
+        assert_eq!(claimed_step("resume 32k"), Some(Some(32_000.0)));
+        for l in ["resume with 5000 images", "resumed job 48213", "Resume 2026 sweep"] {
+            assert_eq!(claimed_step(l), Some(None), "{l}");
+        }
+        for l in ["lr sweep 3e-4", "Continue the search with lr 1e-3", "continuous actions 5000", "presumed best"] {
+            assert_eq!(claimed_step(l), None, "{l}");
+        }
+    }
+
+    #[test]
+    fn what_a_run_was_meant_to_go_on_from() {
+        let d = dir();
+        let st = state(&d);
+        stored(&st, "run_old", serde_json::json!({}));
+        let new = |handle, command: &str| Run { handle, created_at: 9, command: command.into(), ..stored(&st, &db::new_id("run"), serde_json::json!({"createdAt": 0, "metrics": {}})) };
+        let of = |h: serde_json::Value, c: &str| expected(&st, &new(h, c)).map(|e| (e.step, e.share));
+        assert_eq!(of(serde_json::json!({"resume": {"path": "a.pt", "step": 1000}, "continues": {"step": 1200}}), "python train.py"), Some((1000.0, 0.9)));
+        assert_eq!(of(serde_json::json!({"continues": {"from": "run_old", "step": 1200, "how": "repeat"}}), "python train.py"), Some((1200.0, 0.5)));
+        assert_eq!(of(serde_json::json!({"label": "Resume from step 32k"}), "python train.py"), Some((32_000.0, 0.5)));
+        // A new name with old weights, as in the review: the last run of the same script says where it was.
+        assert_eq!(of(serde_json::json!({}), "python train.py run_name=s3_resume3 init_from=a.pt"), Some((32_143.0, 0.5)));
+        assert_eq!(of(serde_json::json!({"label": "Resume S3"}), "python other.py"), None);
+        assert_eq!(of(serde_json::json!({"label": "baseline"}), "python train.py"), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_stopped_run_can_go_on_a_finished_one_cannot() {
+        let d = dir();
+        std::fs::write(d.join("train.py"), "pass").unwrap();
+        let st = state(&d);
+        let run = stored(&st, "run_a", serde_json::json!({}));
+        let i = plan(&st, &run).unwrap();
+        assert_eq!((i.how, i.step), ("repeat", Some(32_143.0)));
+        // The run saved a checkpoint, but the script finds its own unless it reads the contract.
+        put(&crate::hf::outputs_dir(&st, &run), "step_32000.pt", 1000);
+        assert_eq!(plan(&st, &run).unwrap().how, "repeat");
+        std::fs::write(d.join("train.py"), "os.environ.get('LF_RESUME_FROM')").unwrap();
+        let i = plan(&st, &run).unwrap();
+        assert_eq!((i.how, i.step), ("checkpoint", Some(32_000.0)));
+        for s in ["running", "succeeded", "diverged"] {
+            assert!(plan(&st, &Run { status: s.into(), ..run.clone() }).is_err(), "{s}");
+        }
+        assert!(plan(&st, &Run { id: "run_b".into(), metrics: Default::default(), ..run.clone() }).is_err());
+        assert!(plan(&st, &Run { id: "run_b".into(), backend: "kaggle".into(), ..run }).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn a_script_that_ignores_the_step_is_noticed() {
         let d = dir();
@@ -420,8 +624,6 @@ mod tests {
         assert!(!supports(&d, "python train.py"));
         std::fs::write(d.join("train.py"), "ckpt = os.environ.get('LF_RESUME_FROM')\n").unwrap();
         assert!(supports(&d, "python train.py"));
-        assert!(started_over(1.0, 1000) && started_over(10.0, 1000));
-        assert!(!started_over(1001.0, 1000) && !started_over(1000.0, 1000) && !started_over(950.0, 1000));
         assert_eq!(script("python .\\Train.py --steps 2000"), script("py train.py"));
         let _ = std::fs::remove_dir_all(d);
     }

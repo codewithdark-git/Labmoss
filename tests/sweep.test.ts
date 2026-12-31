@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { commandDiffs, expandSweep, lowerIsBetter } from "../src/lib/sweep.ts";
+import { commandDiffs, expandSweep, isSetting, isSettingOf, lowerIsBetter, oneLine } from "../src/lib/sweep.ts";
 
 test("a command with choices becomes one run per combination", () => {
   assert.deepEqual(expandSweep("python train.py --epochs 3"), [{ command: "python train.py --epochs 3", label: "" }]);
@@ -32,4 +32,15 @@ test("commands are compared by their settings", () => {
 
 test("code after python -c is compared as one thing", () => {
   assert.deepEqual(commandDiffs(['python -c "print(1)"', 'python -c "print(2)"']), ["print(1)", "print(2)"]);
+});
+
+test("a setting has no winner", () => {
+  for (const k of ["lr", "learning_rate", "train/lr", "encoder_lr", "step", "epoch", "stage", "clip_len", "max_len", "batch_size", "warmup_steps", "weight_decay", "seed", "max_grad_norm"]) assert.ok(isSetting(k), k);
+  for (const k of ["loss", "val_loss", "stage_loss", "epoch_loss", "acc", "stage2_acc", "clip_score", "step_time", "f1", "reward"]) assert.ok(!isSetting(k), k);
+  assert.ok(isSettingOf("width", ["t --width 1"]) && !isSettingOf("width", ["t --depth 1"]) && !isSettingOf("acc", ["t --acc 1"]));
+});
+
+test("a pasted command of several lines becomes one", () => {
+  assert.equal(oneLine("python t.py \\\n  --lr 1 `\r\n --bs 2\n--amp"), "python t.py --lr 1 --bs 2 --amp");
+  assert.equal(oneLine("python t.py"), "python t.py");
 });

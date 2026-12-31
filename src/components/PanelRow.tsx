@@ -45,7 +45,7 @@ export function Row({ icon, label, detail, right, title, onClick, chevron }: {
       {chevron && <ChevronRight aria-hidden className="size-3.5 shrink-0 text-fg-subtle" />}
     </>
   );
-  const cls = "flex h-8 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 text-left text-[13px]";
+  const cls = "flex h-8 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 text-left text-ui";
   return onClick
     ? <button type="button" onClick={onClick} title={title} className={cn("lf-row hover:bg-surface-2", cls, FOCUS_RING)}>{body}</button>
     : <div title={title} className={cls}>{body}</div>;
@@ -54,7 +54,7 @@ export function Row({ icon, label, detail, right, title, onClick, chevron }: {
 export function Counts({ added, removed }: { added?: number | null; removed?: number | null }) {
   if (added == null && removed == null) return null;
   return (
-    <span className="tabular shrink-0 font-mono text-[11px]">
+    <span className="tabular shrink-0 font-mono text-micro">
       <span className="text-good">+{(added ?? 0).toLocaleString()}</span> <span className="text-danger">−{(removed ?? 0).toLocaleString()}</span>
     </span>
   );

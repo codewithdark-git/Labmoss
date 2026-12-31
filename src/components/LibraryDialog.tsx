@@ -92,7 +92,7 @@ export default function LibraryDialog({ onClose, onInstalled }: { onClose: () =>
               <li key={i.main}>
                 <button
                   type="button" aria-current={picked?.main === i.main || undefined} onClick={() => setPicked(i)} title={i.main}
-                  className={cn("lf-row flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px]", picked?.main === i.main ? "bg-surface-2 text-fg" : "text-fg-muted hover:bg-surface-2", FOCUS_RING)}
+                  className={cn("lf-row flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-ui", picked?.main === i.main ? "bg-surface-2 text-fg" : "text-fg-muted hover:bg-surface-2", FOCUS_RING)}
                 >
                   {i.kind === "agent" ? <Users aria-hidden className="size-3.5 shrink-0 text-fg-subtle" /> : <BookOpen aria-hidden className="size-3.5 shrink-0 text-fg-subtle" />}
                   <span className="min-w-0 flex-1 truncate">{i.label}</span>
@@ -109,13 +109,13 @@ export default function LibraryDialog({ onClose, onInstalled }: { onClose: () =>
             {picked && !preview && !previewError && <div className="space-y-2"><Skeleton className="h-4 w-40" /><Skeleton /><Skeleton className="h-3 w-2/3" /></div>}
             {preview && (
               <div key={picked?.main} className="animate-lf-fade">
-                <h3 className="text-[15px] font-semibold text-fg">{preview.name}</h3>
-                <p className="pt-1 text-[13px] leading-relaxed text-fg-muted">{preview.description}</p>
+                <h3 className="text-title font-semibold text-fg">{preview.name}</h3>
+                <p className="pt-1 text-ui leading-relaxed text-fg-muted">{preview.description}</p>
                 <p className="pt-2 text-xs text-fg-subtle">
                   {preview.kind === "agent" ? `A sub-agent. ${access(preview.tools)}` : "A skill: instructions the agent follows when they fit."}
                   {extra.length > 0 && ` Comes with ${extra.length} more file${extra.length === 1 ? "" : "s"}: ${extra.slice(0, 5).map((f) => f.split("/").pop()).join(", ")}${extra.length > 5 ? ", …" : ""}.`}
                 </p>
-                <div className="mt-4 border-t border-border pt-4 text-[13px]"><Markdown text={preview.text} /></div>
+                <div className="mt-4 border-t border-border pt-4 text-ui"><Markdown text={preview.text} /></div>
               </div>
             )}
             <ErrorNote error={previewError} />

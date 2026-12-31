@@ -1,0 +1,19 @@
+# TinyASR 0.1.0, https://github.com/dkaraush/tinyasr at c2e03f26442ab2e4b9e14c3919a85eede2f86d84, Apache-2.0 (LICENSE).
+# Its source, not a git dependency: that repository holds 2 GB of models. Changed by Labmoss: only an rlib is
+# built, and the parts for C and for use without std are left out (src/ffi.rs, src/lid/ffi.rs, src/no_std_runtime.rs).
+[package]
+name = "tinyasr"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "On-device speech recognition with small int4 models"
+repository = "https://github.com/dkaraush/tinyasr"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[lints.rust]
+dead_code = "allow"
+unexpected_cfgs = "allow"

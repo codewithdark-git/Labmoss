@@ -2,7 +2,7 @@
 // that drives it, a chatcn line chart of best-so-far over the experiments, every archived experiment
 // as a chatcn EvalResults case (keep or discard is decided by the metric), and the lessons that are
 // shown to every future agent chat.
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type CSSProperties } from "react";
 import { Check, ChevronRight, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   api, errText, events,
@@ -37,7 +37,6 @@ const absTime = (ms: number) => new Date(ms).toLocaleString();
 const signed = (d: number) => `${d > 0 ? "+" : d < 0 ? "−" : ""}${fmtMetric(Math.abs(d))}`;
 
 const unset = <span className="font-normal text-fg-subtle">Not set</span>;
-const dash = <span className="font-sans font-normal text-fg-subtle">–</span>;
 
 // ---------- page ----------
 
@@ -47,7 +46,7 @@ export default function ResearchPage() {
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <PageHeader width={1040} title="Research" />
-        <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto px-8">
+        <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto px-6">
           <EmptyState title="No project selected">
             Research memory belongs to a project. Open or create one first.
           </EmptyState>
@@ -125,7 +124,7 @@ function ResearchView({ project }: { project: Project }) {
         }
       />
       <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[1040px] animate-lf-fade space-y-8 px-8 pb-16 pt-2">
+        <div className="mx-auto w-full max-w-[1040px] animate-lf-fade space-y-6 px-6 pb-10 pt-2">
           <AutoResearchLive projectId={project.id} experiments={overview?.experiments ?? []} metricName={metricName} />
           {loadError && <ErrorNote error={`Could not load research memory: ${loadError.replace(/\.$/, "")}. Try Refresh.`} />}
           <GoalSection project={project} goal={goal} loaded={!!overview || !!loadError} onSaved={() => void load()} />
@@ -346,7 +345,7 @@ function GoalSection({
           </div>
           <label className="flex cursor-pointer items-start justify-between gap-6 py-1">
             <span className="min-w-0">
-              <span className="block text-[13px] leading-5 text-fg">AutoResearch may use Kaggle GPUs</span>
+              <span className="block text-ui leading-5 text-fg">AutoResearch may use Kaggle GPUs</span>
               <span className="mt-0.5 block text-xs text-fg-muted">Off: runs stay on This PC or Kaggle CPU. On: it may spend your weekly Kaggle GPU time.</span>
             </span>
             <span className="flex h-5 items-center"><Toggle checked={form.allowGpu} onChange={(allowGpu) => set({ allowGpu })} label="AutoResearch may use Kaggle GPUs" /></span>
@@ -385,9 +384,9 @@ function GoalSection({
           </div>
         </form>
       ) : goal ? (
-        <div className="animate-lf-fade space-y-4">
-          <p className="max-w-[760px] whitespace-pre-wrap text-[14px] leading-relaxed text-fg">{goal.objective}</p>
-          <dl className="flex flex-wrap gap-x-8 gap-y-4">
+        <div className="animate-lf-fade space-y-3">
+          <p className="max-w-[760px] whitespace-pre-wrap text-read leading-relaxed text-fg">{goal.objective}</p>
+          <dl className="flex flex-wrap gap-x-8 gap-y-3">
             <Stat
               dl
               label="Metric"
@@ -435,7 +434,7 @@ const AR_VERBS: Record<ResearchPhase, string> = {
 const AR_KIND: Record<ResearchPhase, ResearchCurrent["kind"]> = { planning: "plan", searching: "search", reading: "plan", writing: "write" };
 
 function arPhase(s: ChatStatus): ResearchPhase {
-  if (s.state === "waiting_run" || /launch_run|run_status/.test(s.message)) return "reading";
+  if (s.state === "waiting_run" || /launch_run|continue_run|run_status/.test(s.message)) return "reading";
   if (/record_experiment/.test(s.message)) return "writing";
   if (s.state === "thinking") return "planning";
   return "searching";
@@ -511,7 +510,7 @@ function AutoResearchCard({
           </>
         ),
       })),
-    { id: "now", status: "active", title: runText ? <>Running <span className="font-mono text-[12px]">{runText}</span></> : "Next experiment" },
+    { id: "now", status: "active", title: runText ? <>Running <span className="font-mono text-xs">{runText}</span></> : "Next experiment" },
   ];
   const stop = isBusy(status.state)
     ? () => { setError(null); api.stopTurn(chat.id).catch((e) => setError(`Could not stop AutoResearch: ${errText(e)}`)); }
@@ -567,8 +566,6 @@ function ProgressSection({ overview, goal, direction }: { overview: ResearchOver
   const baseline = isNum(goal?.baseline) ? goal.baseline : exps.find((e) => e.status === "baseline" && !e.doubt && isNum(e.metric))?.metric ?? null;
   // In the unit the runs report: 90.5 in the goal is 0.905 when they print fractions.
   const target = isNum(overview.target) ? overview.target : isNum(goal?.target) ? goal.target : null;
-  const delta = best != null && baseline != null ? best - baseline : null;
-  const improved = delta != null && delta !== 0 && better(best as number, baseline as number, direction);
   const metricName = goal?.metric || "metric";
   const breakdown = ([[counts.keep, "kept"], [counts.discard, "discarded"], [counts.crash, "crashed"], [counts.baseline, "baseline"]] as const)
     .filter(([c]) => c > 0)
@@ -579,34 +576,28 @@ function ProgressSection({ overview, goal, direction }: { overview: ResearchOver
     <section>
       <SectionHeader
         title="Progress"
-        actions={overview.targetReached ? <Status tone="good">Target reached</Status> : undefined}
+        actions={exps.length > 0 && (
+          <span className="flex items-center gap-3 text-xs text-fg-subtle">
+            {overview.targetReached && <Status tone="good">Target reached</Status>}
+            <span className="tabular">{exps.length} experiment{exps.length === 1 ? "" : "s"}{breakdown && `: ${breakdown}`}</span>
+          </span>
+        )}
       />
       {exps.length === 0 ? (
         <EmptyState align="start" title="No experiments yet">
           The agent archives each experiment here when a run ends. Turn on AutoResearch in the chat composer to start a loop.
         </EmptyState>
       ) : (
-        <div className="space-y-4">
-          <dl className="flex flex-wrap gap-x-8 gap-y-4">
-            {/* The best value itself is the chart's headline. */}
-            <Stat
-              dl
-              label={<>Best versus baseline</>}
-              hint={baseline != null ? `Baseline ${fmtMetric(baseline)}` : "No baseline yet"}
-              value={delta == null ? dash
-                : delta === 0 ? <span className="font-normal text-fg-muted">No change</span>
-                  : <span className={improved ? "text-good" : "text-danger"}>{signed(delta)}</span>}
-            />
-            {target != null && <Stat dl label="Target" value={fmtMetric(target)} />}
-            <Stat
-              dl
-              label="Experiments"
-              hint={breakdown || undefined}
-              value={<>{exps.length}{breakdown && <span className="ml-2 text-xs font-normal text-fg-subtle">{breakdown}</span>}</>}
-            />
-          </dl>
+        <>
+          {best != null && baseline != null && (
+            <p className="tabular mb-3 text-xs text-fg-muted">
+              Best {metricName} <span className="font-medium text-fg">{fmtMetric(best)}</span>, {better(best, baseline, direction)
+                ? `${fmtMetric(Math.abs(best - baseline))} better than the baseline of ${fmtMetric(baseline)}`
+                : `not better than the baseline of ${fmtMetric(baseline)} yet`}.
+            </p>
+          )}
           <ProgressChart experiments={exps} direction={direction} target={target} metricName={metricName} />
-        </div>
+        </>
       )}
     </section>
   );
@@ -645,22 +636,25 @@ function ProgressChart({
   } : undefined;
 
   return (
+    // Each result is the quiet line; the best so far is drawn over it in the accent.
+    <div style={{ "--chatcn-chart-1": "var(--lf-fg-subtle)", "--chatcn-chart-2": "var(--lf-accent)" } as CSSProperties}>
     <Chart
       type="line"
       curve="linear"
       variant="plain"
       data={rows}
       xKey="label"
-      series={[{ key: "best", label: "Best so far" }, { key: "result", label: `Each ${metricName}` }]}
+      series={[{ key: "result", label: `Each ${metricName}` }, { key: "best", label: "Best so far" }]}
       format={fmtMetric}
       headline={headline}
-      height={220}
+      height={180}
       footer={[
         target != null ? `Target ${fmtMetric(target)}.` : null,
         "Only kept and baseline experiments move the best line; crashed ones leave a gap.",
       ].filter(Boolean).join(" ")}
       summary={`${metricName} over ${rows.length} experiment${rows.length === 1 ? "" : "s"}${last != null ? `, best so far ${fmtMetric(last)}` : ""}${target != null ? `, target ${fmtMetric(target)}` : ""}.`}
     />
+    </div>
   );
 }
 
@@ -851,7 +845,7 @@ function ExperimentActions({ e, n, parentN, onChanged }: { e: Experiment; n: num
 // ---------- next step ----------
 
 const PHASE: Record<Strategy["phase"], string> = {
-  baseline: "Measure first", fix: "Get back to working code", exploit: "Keep going", widen: "Try another part", jump: "Change direction", done: "Goal reached",
+  baseline: "Measure first", fix: "Get back to working code", exploit: "Build on the best one", widen: "Try another part", jump: "Change direction", done: "Goal reached",
 };
 
 /** What the results so far say about the next experiment. The agent gets the same advice. */
@@ -863,8 +857,8 @@ function NextStepSection({ overview }: { overview: ResearchOverview }) {
       <SectionHeader title="Next step" />
       <div className="grid gap-x-10 gap-y-5 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
         <div>
-          <p className="text-[15px] font-medium text-fg">{PHASE[s.phase]}</p>
-          <p className="pt-1 text-[13px] leading-relaxed text-fg-muted">{s.advice}</p>
+          <p className="text-read font-medium text-fg">{PHASE[s.phase]}</p>
+          <p className="pt-1 text-ui leading-relaxed text-fg-muted">{s.advice}</p>
           <p className="pt-2 text-xs text-fg-subtle">
             {[
               s.sinceBest ? `${s.sinceBest} experiment${s.sinceBest === 1 ? "" : "s"} since the best one` : "The last experiment is the best one",
@@ -971,8 +965,8 @@ function LessonRow({ l, n, onChanged }: { l: Lesson; n: number | null; onChanged
   return (
     <li className={cn("group lf-row rounded-lg px-2 py-2 hover:bg-surface-2", confirm && "bg-surface-2")}>
       <div className="flex items-start gap-3">
-        <p className="min-w-0 flex-1 text-[13px] leading-5 text-fg">{l.text}</p>
-        <span className="flex h-5 shrink-0 items-center gap-1.5 text-[11px] text-fg-subtle">
+        <p className="min-w-0 flex-1 text-ui leading-5 text-fg">{l.text}</p>
+        <span className="flex h-5 shrink-0 items-center gap-1.5 text-micro text-fg-subtle">
           {n != null && <span className="tabular" title={`From experiment #${n}`}>#{n}</span>}
           <RelTime ms={l.createdAt} />
         </span>

@@ -11,6 +11,7 @@ pub mod compare;
 pub mod compute;
 pub mod datasets;
 pub mod db;
+pub mod dictation;
 pub mod files;
 pub mod elevate;
 pub mod failure;
@@ -28,8 +29,12 @@ pub mod llm_repair;
 pub mod model_check;
 pub mod resume;
 pub mod run_chat;
+pub mod run_host;
+pub mod window_state;
+pub mod run_facts;
 pub mod outbox;
 pub mod papers;
+pub mod permissions;
 pub mod scholar;
 pub mod websearch;
 mod pdf;
@@ -37,6 +42,7 @@ pub mod proc;
 pub mod progress;
 pub mod secrets;
 pub mod shell;
+pub mod speech;
 pub mod state;
 pub mod system;
 pub mod term;
@@ -68,6 +74,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            if let Some(w) = app.get_webview_window("main") {
+                window_state::restore(&w);
+                let _ = w.show();
+            }
             let data_dir = app.path().app_data_dir().expect("no app data dir");
             std::fs::create_dir_all(&data_dir)?;
             // The app's first name, kept with the data folder and the saved keys.
@@ -93,8 +103,15 @@ pub fn run() {
                 db::get_setting::<bool>(&st, "hf.private").unwrap_or(true),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            permissions::init(&st)?;
+            proc::prepare_job();
+            shell::probe();
             lifecycle::recover(&st);
             compute::resume_all(app.handle(), &st);
+            {
+                let st = st.clone();
+                std::thread::spawn(move || compute::local::correct_end_times(&st));
+            }
             {
                 let st = st.clone();
                 std::thread::spawn(move || {
@@ -103,11 +120,23 @@ pub fn run() {
                     }
                 });
             }
+            run_facts::backfill(&st);
             outbox::spawn(app.handle().clone(), st.clone());
             compute::telemetry::spawn_sampler(app.handle().clone(), st.clone());
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => window_state::note(window),
+                    // Leaving the window is often the last thing before a crash or a shutdown.
+                    tauri::WindowEvent::Focused(false) | tauri::WindowEvent::CloseRequested { .. } => {
+                        window_state::note(window);
+                        window_state::save(window.app_handle());
+                    }
+                    _ => {}
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" && lifecycle::on_close_requested(window.app_handle()) {
                     api.prevent_close();
@@ -129,7 +158,10 @@ pub fn run() {
             commands::get_messages,
             commands::send_message,
             commands::stop_turn,
-            commands::approve_tool,
+            permissions::answer_approval,
+            permissions::approval_info,
+            permissions::list_permission_rules,
+            permissions::delete_permission_rule,
             commands::running_turns,
             commands::list_notices,
             commands::chat_statuses,
@@ -147,6 +179,8 @@ pub fn run() {
             health::run_health,
             undo::undo_files,
             undo::undo_answer,
+            undo::redo_answer,
+            undo::answer_changes,
             commands::say,
             run_chat::ask_run,
             run_chat::stop_ask,
@@ -163,6 +197,7 @@ pub fn run() {
             commands::get_run_log,
             commands::get_run_metrics,
             resume::run_checkpoint,
+            resume::continue_info,
             commands::cancel_run,
             commands::move_run,
             commands::abandon_run,
@@ -187,6 +222,20 @@ pub fn run() {
             llm::delete_provider,
             llm::test_provider,
             model_check::check_models,
+            // dictation
+            dictation::dictation_engines,
+            dictation::dictation_allow,
+            dictation::dictate,
+            dictation::windows_voice_typing,
+            speech::speech_languages,
+            speech::speech_download,
+            speech::speech_download_stop,
+            speech::speech_remove,
+            speech::speech_start,
+            speech::speech_push,
+            speech::speech_finish,
+            speech::speech_cancel,
+            dictation::open_microphone_settings,
             // local agents
             agents::external::detect_agents,
             agents::external::save_agent_config,
@@ -241,11 +290,23 @@ pub fn run() {
             term::term_resize,
             term::term_close,
         ])
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building Labmoss")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 lifecycle::stop_everything(app);
             }
         });
+}
+
+/// A development build can take another identity (LABMOSS_TEST_ID): then it has its own data folder and
+/// runs beside the installed app without touching the user's chats and runs.
+fn context() -> tauri::Context {
+    #[allow(unused_mut)]
+    let mut c = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    if let Some(id) = std::env::var("LABMOSS_TEST_ID").ok().filter(|v| v.starts_with("dev.labforge.") && v != "dev.labforge.app") {
+        c.config_mut().identifier = id;
+    }
+    c
 }

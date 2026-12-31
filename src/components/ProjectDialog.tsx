@@ -102,7 +102,7 @@ export default function ProjectDialog({
           <Collapse open={backend === "kaggle"}>
             <label className="mt-2 flex cursor-pointer items-center justify-between gap-3 rounded-lg bg-surface-2 px-3 py-2.5">
               <span className="min-w-0">
-                <span className="block text-[13px] leading-5 text-fg">Use a Kaggle GPU</span>
+                <span className="block text-ui leading-5 text-fg">Use a Kaggle GPU</span>
                 <span className="block text-xs leading-4 text-fg-muted">Spends your weekly Kaggle GPU time. Pick the GPU type in Project settings.</span>
               </span>
               <Toggle checked={kaggleGpu} onChange={setKaggleGpu} label="Use a Kaggle GPU" />

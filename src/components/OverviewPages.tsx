@@ -179,8 +179,8 @@ function MemoryPage({ project }: { project: Project }) {
               {list.map((m) => form === m.id ? <li key={m.id}><MemoryForm project={project} entry={m} onDone={() => setForm(null)} /></li> : (
                 <li key={m.id} className="group -mx-2 flex items-start gap-1 rounded-lg px-2 py-1.5 hover:bg-surface-2">
                   <div className="min-w-0 flex-1">
-                    <p className="text-[13px] leading-5 text-fg [overflow-wrap:anywhere]">{m.text}</p>
-                    <p className="flex items-center gap-1 text-[11px] text-fg-subtle">
+                    <p className="text-ui leading-5 text-fg [overflow-wrap:anywhere]">{m.text}</p>
+                    <p className="flex items-center gap-1 text-micro text-fg-subtle">
                       {m.chatId
                         ? <button type="button" className="rounded hover:text-fg hover:underline" onClick={() => void openChatAnywhere(m.chatId!)}>Learned in a chat</button>
                         : <span>{m.experimentId ? "From an experiment" : "Written by you"}</span>}
@@ -257,18 +257,18 @@ function AgentPage({ id }: { id: string }) {
     <div className={PAGE}>
       <div className="flex items-center gap-2 pb-1">
         <LeadDot tone={a.running ? "live" : a.failed ? "bad" : "good"} pulse={a.running} />
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{a.agent.replace(/^./, (c) => c.toUpperCase())}</span>
+        <span className="min-w-0 flex-1 truncate text-ui font-medium text-fg">{a.agent.replace(/^./, (c) => c.toUpperCase())}</span>
         <span className="tabular text-xs text-fg-subtle">{a.running ? "Working" : a.failed ? "Failed" : "Done"}{took >= 1000 ? ` · ${a.running ? formatClock(took) : shortTime(took)}` : ""}</span>
       </div>
       <h3 className="pb-1 pt-3 text-xs font-medium text-fg-subtle">Its task</h3>
-      <p className="whitespace-pre-wrap text-[13px] leading-5 text-fg">{a.task}</p>
+      <p className="whitespace-pre-wrap text-ui leading-5 text-fg">{a.task}</p>
       <h3 className="pb-1 pt-5 text-xs font-medium text-fg-subtle">{a.running ? "Steps so far" : a.failed ? "What went wrong" : "Its answer"}</h3>
       {a.running
         ? steps.length
           ? <ol className="space-y-0.5 font-mono text-xs leading-5 text-fg-muted">{steps.map((s, i) => <li key={i} className="truncate" title={s}>{s}</li>)}</ol>
           : <p className="text-xs text-fg-subtle">Reading the task.</p>
         : a.failed ? <ErrorNote error={a.output || "No details."} />
-          : a.output ? <div className="text-[13px]"><Markdown text={a.output} /></div> : <p className="text-xs text-fg-subtle">No answer.</p>}
+          : a.output ? <div className="text-ui"><Markdown text={a.output} /></div> : <p className="text-xs text-fg-subtle">No answer.</p>}
       <div ref={end} />
     </div>
   );
@@ -307,7 +307,7 @@ function FinishedPage({ project }: { project: Project }) {
               <button type="button" className={ROW} onClick={() => openRunAnywhere(r)} title={r.command}>
                 <LeadDot tone={TONE[r.status] ?? "neutral"} />
                 <span className="min-w-0 flex-1">
-                  <span className={LINE}><span className="min-w-0 flex-1 truncate text-[13px] text-fg">{runName(r)}</span><RelTime ms={r.endedAt ?? r.createdAt} now={now} /></span>
+                  <span className={LINE}><span className="min-w-0 flex-1 truncate text-ui text-fg">{runName(r)}</span><RelTime ms={r.endedAt ?? r.createdAt} now={now} /></span>
                   <span className="block truncate text-xs text-fg-subtle">
                     {[RUN_STATUS_TEXT[r.status], took, BACKEND_LABEL[r.backend], m ? `${m[0]} ${fmtMetric(m[1])}` : null].filter(Boolean).join(" · ")}
                   </span>

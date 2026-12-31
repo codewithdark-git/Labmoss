@@ -67,11 +67,8 @@ pub fn resolve(name: &str) -> Option<Launch> {
         if let Some(l) = unwrap_npm_shim(&path) {
             return Some(l);
         }
-        // Fall back to cmd.exe /c (args with quotes/newlines may be rejected).
-        return Some(Launch {
-            program: PathBuf::from("cmd.exe"),
-            prefix_args: vec!["/d".into(), "/s".into(), "/c".into(), path.to_string_lossy().into_owned()],
-        });
+        // Started by its own name, so that Rust runs it through cmd.exe and escapes every argument for it.
+        // Putting `cmd.exe /c` in front by hand would turn an `&` in an argument into a second command.
     }
     Some(Launch { program: path, prefix_args: vec![] })
 }
@@ -182,14 +179,87 @@ pub fn tie_to_app(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Make the app's job at the start, so that a problem with it does not wait for the first command.
+pub fn prepare_job() -> bool {
+    #[cfg(windows)]
+    let ok = job::prepare();
+    #[cfg(not(windows))]
+    let ok = true;
+    ok
+}
+
+/// A command and everything it starts, ended together. They also end when this value is dropped or the
+/// process that holds it ends.
+#[cfg(windows)]
+pub use job::Job;
+
+#[cfg(not(windows))]
+pub struct Job(std::sync::atomic::AtomicU32);
+
+#[cfg(not(windows))]
+impl Job {
+    pub fn new() -> Self {
+        Job(Default::default())
+    }
+    pub fn assign(&self, pid: u32) {
+        self.0.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn pids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    pub fn active(&self) -> usize {
+        0
+    }
+    pub fn terminate(&self) {
+        kill_tree(self.0.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+/// Press Ctrl+C or Ctrl+Break for every process that shares a console with one of `pids` (the first that
+/// still has one). False when none could be reached. Changes the console of the calling process: only the run host,
+/// which has none of its own, may call it.
+#[cfg(windows)]
+pub fn press_ctrl(pids: &[u32], ctrl_c: bool) -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, TRUE};
+    use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    unsafe extern "system" fn ignore(_: u32) -> BOOL {
+        TRUE
+    }
+    unsafe {
+        FreeConsole();
+        if !pids.iter().any(|p| *p != 0 && AttachConsole(*p) != 0) {
+            return false;
+        }
+        // The signal reaches the sender too.
+        SetConsoleCtrlHandler(Some(ignore), TRUE);
+        let ok = GenerateConsoleCtrlEvent(if ctrl_c { CTRL_C_EVENT } else { CTRL_BREAK_EVENT }, 0) != 0;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        FreeConsole();
+        ok
+    }
+}
+
+/// Children inherit whether Ctrl+C is ignored; a program started from some terminals has it off.
+pub fn allow_ctrl_c() {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn press_ctrl(_: &[u32], _: bool) -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod job {
     use std::sync::LazyLock;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
@@ -232,9 +302,70 @@ mod job {
         ok
     }
 
+    pub fn prepare() -> bool {
+        if *JOB == 0 {
+            eprintln!("[proc] no job for the app: commands end with it only on a normal quit");
+        }
+        *JOB != 0
+    }
+
     pub fn assign(pid: u32) {
         unsafe {
             assign_to(*JOB as HANDLE, pid);
+        }
+    }
+
+    /// See the re-export. The handle is an integer because a raw one is not Send.
+    pub struct Job(isize);
+
+    impl Job {
+        #[allow(clippy::new_without_default)]
+        pub fn new() -> Self {
+            Job(unsafe { create() as isize })
+        }
+
+        pub fn assign(&self, pid: u32) {
+            unsafe {
+                assign_to(self.0 as HANDLE, pid);
+            }
+        }
+
+        /// The processes in it now (at most 1000 are listed).
+        pub fn pids(&self) -> Vec<u32> {
+            // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then one usize per process.
+            const HEAD: usize = 8 / std::mem::size_of::<usize>();
+            let mut buf = vec![0usize; HEAD + 1000];
+            unsafe {
+                QueryInformationJobObject(
+                    self.0 as HANDLE,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    std::mem::size_of_val(buf.as_slice()) as u32,
+                    std::ptr::null_mut(),
+                );
+                let n = *(buf.as_ptr() as *const u32).add(1) as usize;
+                buf[HEAD..].iter().take(n.min(1000)).map(|p| *p as u32).collect()
+            }
+        }
+
+        pub fn active(&self) -> usize {
+            self.pids().len()
+        }
+
+        pub fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0 as HANDLE, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0 as HANDLE);
+                }
+            }
         }
     }
 
@@ -253,6 +384,61 @@ mod job {
         assert!(!ok(crate::proc::std_command(&git)));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// A batch file gets its arguments as they are: none of them starts another command.
+    #[test]
+    fn batch_arguments_are_not_commands() {
+        let d = std::env::temp_dir().join(crate::db::new_id("lfbat"));
+        std::fs::create_dir_all(&d).unwrap();
+        // Prints its arguments through Python, which shows exactly what arrived.
+        std::fs::write(d.join("tool.cmd"), "@python -c \"import sys; print(sys.argv[1:])\" %*\r\n").unwrap();
+        let l = crate::proc::resolve(&d.join("tool.cmd").to_string_lossy()).unwrap();
+        for a in ["x&echo HACKED>hacked.txt", "a|b", "c^d", "p%PATH%q", "two words & more"] {
+            let out = crate::proc::std_command(&l.program).args(&l.prefix_args).arg(a).current_dir(&d).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert_eq!(text, format!("['{a}']"), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert!(!d.join("hacked.txt").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+        /// The app of the test below: makes its job as the start does, starts a command and dies without a word.
+        #[test]
+        fn app_entry() {
+            let Some(out) = std::env::var_os("LF_TEST_APP_OUT") else { return };
+            assert!(crate::proc::prepare_job());
+            let c = crate::proc::std_command("cmd.exe").args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"]).spawn().unwrap();
+            crate::proc::tie_to_app(Some(c.id()));
+            std::fs::write(out, c.id().to_string()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::process::abort();
+        }
+
+        #[test]
+        fn a_crash_of_the_app_ends_its_commands() {
+            use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+            let out = std::env::temp_dir().join(crate::db::new_id("lfapp"));
+            let mut app = crate::proc::std_command(std::env::current_exe().unwrap())
+                .args(["--exact", "proc::job::tests::app_entry"])
+                .env("LF_TEST_APP_OUT", &out)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            assert!(!app.wait().unwrap().success());
+            let pid = Pid::from_u32(std::fs::read_to_string(&out).unwrap().parse().unwrap());
+            let t = std::time::Instant::now();
+            loop {
+                let mut sys = System::new();
+                sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::new());
+                if sys.process(pid).is_none() {
+                    break;
+                }
+                assert!(t.elapsed().as_secs() < 10, "the command outlived the app");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let _ = std::fs::remove_file(out);
+        }
 
         /// Closing the job ends the child and the process the child started.
         #[test]

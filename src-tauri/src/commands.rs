@@ -88,6 +88,7 @@ pub fn save_project(state: State<'_, SharedState>, input: ProjectInput) -> CmdRe
         created_at: existing.map(|p| p.created_at).unwrap_or_else(db::now_ms),
     };
     db::upsert_project(&state, &p).map_err(err)?;
+    crate::agents::research::align(&state, &p).map_err(err)?;
     Ok(p)
 }
 
@@ -331,11 +332,6 @@ pub fn say(state: State<'_, SharedState>, chat_id: String, text: String) -> CmdR
 pub fn stop_turn(state: State<'_, SharedState>, chat_id: String) -> CmdResult<()> {
     crate::chats::stop_turn(&state, &chat_id);
     Ok(())
-}
-
-#[tauri::command]
-pub fn approve_tool(state: State<'_, SharedState>, chat_id: String, call_id: String, approved: bool) -> CmdResult<bool> {
-    Ok(crate::chats::approve(&state, &chat_id, &call_id, approved))
 }
 
 #[tauri::command]

@@ -4,7 +4,10 @@ import { useEffect, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "@tauri-apps/api/core";
 import Brand from "./Brand";
-import { cn } from "./ui";
+import { PanelLeft } from "lucide-react";
+import { useApp } from "../lib/store";
+import { useJobs } from "./home/live";
+import { IconButton, cn } from "./ui";
 
 /** 10px glyphs on the pixel grid, so the 1px strokes stay sharp. */
 function Glyph({ children }: { children: ReactNode }) {
@@ -38,6 +41,31 @@ function WindowButton({ label, danger, onClick, children }: { label: string; dan
   );
 }
 
+/** Puts the sidebar away or back. While it is away a dot tells that a chat needs the person. */
+function SidebarButton() {
+  const open = useApp((s) => s.sidebar);
+  const shown = useApp((s) => s.hasSidebar);
+  const toggle = useApp((s) => s.toggleSidebar);
+  const needs = useJobs().jobs.some((j) => j.state === "needs");
+  useEffect(() => {
+    if (!shown) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === "KeyB" && !(e.target as HTMLElement | null)?.closest?.("[data-terminal], .xterm")) { e.preventDefault(); if (!e.repeat) toggle(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [shown, toggle]);
+  if (!shown) return null;
+  return (
+    <span className="relative ml-2 flex">
+      <IconButton label={open ? "Hide the sidebar" : "Show the sidebar"} shortcut={["Ctrl", "B"]} aria-expanded={open} tipSide="bottom" tipAlign="start" className="text-fg-subtle hover:bg-chrome-hover active:bg-chrome-selected aria-expanded:bg-transparent aria-expanded:hover:bg-chrome-hover" onClick={toggle}>
+        <PanelLeft />
+      </IconButton>
+      {!open && needs && <span role="status" className="pointer-events-none absolute right-1 top-1 size-1.5 rounded-full bg-warn"><span className="sr-only">A chat needs you</span></span>}
+    </span>
+  );
+}
+
 export default function TitleBar() {
   const [maximized, setMaximized] = useState(false);
   const [focused, setFocused] = useState(true);
@@ -59,6 +87,7 @@ export default function TitleBar() {
     // Above dialogs: the window can always be moved, minimized or closed.
     <header data-tauri-drag-region className="relative z-[60] flex h-9 shrink-0 select-none items-center bg-chrome">
       <Brand className={cn("pointer-events-none h-full pl-4 transition-opacity duration-150", !focused && "opacity-60")} />
+      <SidebarButton />
       {isTauri() && (
         <div role="group" aria-label="Window" className={cn("ml-auto flex h-full transition-colors duration-150", focused ? "text-fg-muted" : "text-fg-subtle")}>
           <WindowButton label="Minimize" onClick={() => void getCurrentWindow().minimize()}>

@@ -1,34 +1,43 @@
-// Runs: a filterable list of the project's runs, and a detail pane with a status stepper,
-// metrics, the resources the run actually used (CPU or GPU, never both) and a live log.
+// Runs: one flat list of the project's runs. A run opens as a page of its own, with a way back, that
+// answers first: state, progress, time left and health, what to do next, then the charts. The command, the
+// resources the run actually used (CPU or GPU, never both) and the log are below.
 import { filesMissing, isStopping, kaggleTiming, shortDuration } from "../lib/kaggleTiming";
+import { canGoOn, continuesFrom, fixMessage, healthWord, runNote, runTitle, showExitCode, stepRange, titleIsCommand } from "../lib/runFacts";
+import { bestOther, chainOf, distinctNames, groupRuns, mainMetric, nextOf } from "../lib/runGroups";
+import { useChats } from "../lib/chats";
+import { useComposerBridge } from "../lib/composerBridge";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
-  ArrowDown, Ban, Check, Copy, ExternalLink, FolderOpen, MessagesSquare, MoreHorizontal, Play, Plus, Search, Square, Trash2, TriangleAlert, UploadCloud, X,
-  MessageCircleQuestion,
+  ArrowDown, Ban, Check, ChevronDown, ChevronLeft, ChevronUp, Copy, ExternalLink, FolderOpen, GitCompare, MessagesSquare, MoreHorizontal, Play, Plus, Search, Trash2, TriangleAlert, UploadCloud,
+  Wrench, X, MessageCircleQuestion,
 } from "lucide-react";
 import {
-  api, errText, events, type Chat, type MetricPoint, type ResourceSample, type ResourceSummary, type Run, type RunCheckpoint, type RunProgress, type RunStatus as RunState,
+  api, errText, events, type Chat, type ContinueInfo, type MetricPoint, type ResearchOverview, type ResourceSample, type ResourceSummary, type Run, type RunFailure, type RunProgress,
+  type RunStatus as RunState,
 } from "../lib/api";
 import { BackgroundRun, type BackgroundRunStatus } from "@/components/ui/chatcn/background-run";
 import { useApp } from "../lib/store";
+import { runResult } from "../lib/jobs";
+import { useResearch } from "../lib/projectState";
 import { BACKEND_LABEL, backendLabel } from "../lib/labels";
 import {
-  RUN_STATUS_TEXT, acceleratorLabel, findChat, isTerminalRun, openChatAnywhere, openRunAnywhere, runLabel, useChatStatus, useLive,
+  RUN_STATUS_TEXT, acceleratorLabel, findChat, isTerminalRun, openChatAnywhere, openRunAnywhere, runLabel, useLive,
 } from "../lib/status";
 import {
-  Button, Dot, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, Kbd, Notice, PageHeader, RelTime, SectionHeader, Segmented, Skeleton, Status, Toggle, Tooltip, cn,
+  Button, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, Kbd, Notice, PageHeader, RelTime, SectionHeader, Segmented, Skeleton, Status, Toggle, Tooltip, cn,
   formatClock, formatDuration, formatTime, useNow, type SegmentedItem, type StatusTone, FOCUS_RING,
 } from "../components/ui";
 import { Modal } from "../components/dialog";
 import { RunHealth } from "../components/RunHealth";
 import { useRunChat } from "../lib/runChat";
 import { MenuItem, MenuSeparator, Popover } from "../components/PermissionPicker";
-import StatusBadge from "../components/StatusBadge";
-import MetricChart, { METRIC_CHART_H, fmtMetric, metricOrder } from "../components/MetricChart";
+import { Moss } from "../components/mission/Presence";
+import { runMood } from "../lib/mood";
+import MetricChart, { METRIC_CHART_H, fmtMetric } from "../components/MetricChart";
 import ResourceChart, { RESOURCE_CHART_H, isGpuSample } from "../components/ResourceChart";
 import FailureDetails from "../components/FailureDetails";
-import { QueueHelp, RunProgressLine, useRunProgress } from "../components/RunProgress";
+import { QueueHelp, RunTitle, StopRun, useRunProgress } from "../components/RunProgress";
 import LaunchRunDialog from "../components/LaunchRunDialog";
 import CompareRuns from "../components/CompareRuns";
 import { QuotaMeter, useKaggleQuota } from "../components/setup/ComputeSetup";
@@ -60,9 +69,6 @@ const STAGE_WORD: Record<RunProgress["stage"], string> = {
   preparing: "Preparing", queued: "Waiting in the queue", running: "Running", finishing: "Finishing", done: "Done",
 };
 
-/** Fill of a stepper dot that reached a terminal state. */
-const STEP_FILL: Record<StatusTone, string> = { good: "bg-good", warn: "bg-warn", bad: "bg-danger", neutral: "bg-fg-subtle", live: "bg-accent" };
-
 /** A run's state as the shared Status (dot plus word). `detail` follows the word in subtle text. */
 function RunStatus({ status, detail, title, className }: {
   status: RunState; detail?: ReactNode; title?: string; className?: string;
@@ -75,13 +81,6 @@ function RunStatus({ status, detail, title, className }: {
 function runElapsed(r: Run, now: number): string {
   if (isLive(r.status)) return formatClock(now - (r.startedAt ?? r.createdAt));
   return r.startedAt ? formatDuration(r.startedAt, r.endedAt ?? r.startedAt) : "";
-}
-
-function keyMetrics(m: Record<string, number> | null | undefined, n = 3) {
-  const obj = m ?? {};
-  const keys = Object.keys(obj).filter((k) => k !== "step" && typeof obj[k] === "number");
-  keys.sort(metricOrder); // same order as the charts, so the row shows the first chart's metric
-  return keys.slice(0, n).map((k) => [k, obj[k]] as const);
 }
 
 type Filter = "all" | "live" | "finished" | "failed";
@@ -227,7 +226,7 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
         actions={
           <>
             {truncated && (
-              <span className="pr-1 text-[11px] text-fg-subtle" title="Showing the end of a long log. Open the run folder for all of it.">Last {LOG_CAP / 1024} KB</span>
+              <span className="pr-1 text-micro text-fg-subtle" title="Showing the end of a long log. Open the run folder for all of it.">Last {LOG_CAP / 1024} KB</span>
             )}
             <IconButton label={copied ? "Copied" : "Copy log"} onClick={() => void copyLog()} disabled={!text}>
               {copied ? <Check className="size-4 text-good" /> : <Copy className="size-4" />}
@@ -238,9 +237,15 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
           </>
         }
       />
-      {error && <div className="mb-3"><ErrorNote error={error} /></div>}
-      {remoteWaiting ? (
-        <div className="flex h-[420px] animate-lf-fade flex-col items-center justify-center gap-3 rounded-xl bg-surface-2 px-6">
+      {error && (
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div className="min-w-0 flex-1"><ErrorNote error={error} /></div>
+          <Button size="sm" onClick={() => void fetchMore()}>Try again</Button>
+        </div>
+      )}
+      {/* An error with nothing read yet: whether there is a log is not known, so nothing is said about it. */}
+      {error && !text ? null : remoteWaiting ? (
+        <div className="flex h-[180px] animate-lf-fade flex-col items-center justify-center gap-3 rounded-lg bg-surface-2 px-6">
           <div className="space-y-1">
             <p className="text-center text-xs text-fg-muted">The log appears once the notebook starts on Kaggle.</p>
             <p className="text-center text-xs text-fg-subtle">
@@ -258,7 +263,7 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
             onScroll={onScroll}
             tabIndex={0}
             aria-label="Run log"
-            className="h-[420px] overflow-auto whitespace-pre-wrap break-all rounded-xl bg-surface-2 px-4 py-3 font-mono text-xs leading-[1.6] text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+            className={cn("overflow-auto whitespace-pre-wrap break-all rounded-lg bg-surface-2 px-3 py-2.5 font-mono text-xs leading-[1.6] text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-ring", isLive(run.status) ? "h-[360px]" : "max-h-[420px]")}
           >
             {text || (
               <span className="text-fg-subtle">
@@ -283,80 +288,52 @@ function LogViewer({ run, onOpenExternal }: { run: Run; onOpenExternal: () => vo
 
 // ---------- status stepper ----------
 
-type StepState = "done" | "current" | "pending" | "skipped";
-
+/** Prepared, Queued, Running: only while the run is live. Once it ended, the header says how. */
 function Timeline({ run, now, p }: { run: Run; now: number; p: RunProgress | null }) {
-  const idx = run.status === "submitting" || run.status === "waiting_user" ? 0 : run.status === "queued" ? 1 : run.status === "running" ? 2 : 3;
-  const terminal = idx === 3;
-  const st = statusOf(run.status);
+  const idx = run.status === "submitting" || run.status === "waiting_user" ? 0 : run.status === "queued" ? 1 : 2;
   const kt = kaggleTiming(run, now);
-  const finishing = p?.stage === "finishing";
-  const steps: { label: string; time?: number | null; state: StepState; tone?: StatusTone; extra?: string }[] = [
-    { label: run.status === "waiting_user" ? RUN_STATUS_TEXT.waiting_user : idx === 0 ? "Preparing" : "Prepared", time: run.createdAt, state: idx === 0 ? "current" : "done" },
+  const steps: { label: string; time?: number | null; skipped?: boolean; extra?: string }[] = [
+    { label: run.status === "waiting_user" ? RUN_STATUS_TEXT.waiting_user : idx === 0 ? "Preparing" : "Prepared", time: run.createdAt },
     {
-      label: "Queued", state: idx === 1 ? "current" : idx > 1 ? (run.startedAt || run.backend !== "local" ? "done" : "skipped") : "pending",
+      label: "Queued", skipped: idx > 1 && !run.startedAt && run.backend === "local",
       extra: kt?.queueMs != null ? (kt.waiting ? `${shortDuration(kt.queueMs)} so far` : `Waited ${shortDuration(kt.queueMs)}`) : undefined,
     },
-    {
-      label: finishing ? "Finishing" : "Running", time: run.startedAt,
-      state: idx === 2 ? "current" : terminal ? (run.startedAt ? "done" : "skipped") : "pending",
-      extra: idx === 2 && run.startedAt ? formatClock(now - run.startedAt) : terminal && run.startedAt && run.endedAt ? formatDuration(run.startedAt, run.endedAt) : undefined,
-    },
-    { label: terminal ? st.label : "Finished", time: run.endedAt, state: terminal ? "done" : "pending", tone: terminal ? st.tone : undefined },
+    { label: p?.stage === "finishing" ? "Finishing" : "Running", time: run.startedAt },
+    { label: "Finished" },
   ];
   return (
     <div>
       <ol className="grid grid-cols-4" aria-label="Run progress">
-        {steps.map((s, i) => {
-          const next = steps[i + 1];
-          const reached = next && (next.state === "done" || next.state === "current");
-          return (
-            <li key={i} className="min-w-0" aria-current={s.state === "current" ? "step" : undefined}>
-              <div className="flex h-2 items-center">
-                <span
-                  aria-hidden
-                  className={cn(
-                    "size-2 shrink-0 rounded-full transition-colors duration-200",
-                    s.state === "done" && (s.tone ? STEP_FILL[s.tone] : "bg-fg-muted"),
-                    s.state === "current" && "bg-accent",
-                    s.state === "pending" && "border border-border-strong bg-bg",
-                    s.state === "skipped" && "bg-surface-3",
-                  )}
-                />
-                {next && <span aria-hidden className={cn("mx-2 h-px flex-1 transition-colors duration-200", reached ? "bg-fg-subtle/50" : "bg-border")} />}
+        {steps.map((s, i) => (
+          <li key={i} className="min-w-0" aria-current={i === idx ? "step" : undefined}>
+            <div className="flex h-2 items-center">
+              <span
+                aria-hidden
+                className={cn(
+                  "size-2 shrink-0 rounded-full transition-colors duration-200",
+                  s.skipped ? "bg-surface-3" : i < idx ? "bg-fg-muted" : i === idx ? "bg-accent" : "border border-border-strong bg-bg",
+                )}
+              />
+              {i < steps.length - 1 && <span aria-hidden className={cn("mx-2 h-px flex-1 transition-colors duration-200", i < idx ? "bg-fg-subtle/50" : "bg-border")} />}
+            </div>
+            <div className="mt-2 min-w-0 pr-3">
+              <div className={cn("truncate text-xs leading-5", i > idx || s.skipped ? "text-fg-subtle" : "text-fg", i === idx && "font-medium")} title={s.label}>{s.label}</div>
+              <div className="tabular truncate text-micro leading-4 text-fg-subtle" title={s.time ? new Date(s.time).toLocaleString() : undefined}>
+                {s.skipped ? "Skipped" : i <= idx && s.time ? formatTime(s.time) : i === idx ? "Now" : "\u00a0"}
               </div>
-              <div className="mt-2 min-w-0 pr-3">
-                <div
-                  className={cn(
-                    "truncate text-xs leading-5",
-                    s.state === "pending" || s.state === "skipped" ? "text-fg-subtle" : "text-fg",
-                    s.state === "current" && "font-medium",
-                    s.state === "done" && s.tone === "bad" && "text-danger",
-                    s.state === "done" && s.tone === "warn" && "text-warn",
-                  )}
-                  title={s.label}
-                >
-                  {s.label}
-                </div>
-                <div className="tabular truncate text-[11px] leading-4 text-fg-subtle" title={s.time ? new Date(s.time).toLocaleString() : undefined}>
-                  {s.state === "skipped" ? "Skipped" : s.time ? formatTime(s.time) : s.state === "current" ? "Now" : "\u00a0"}
-                </div>
-                {s.extra && <div className={cn("tabular truncate text-[11px] leading-4", s.state === "current" ? "text-accent" : "text-fg-muted")}>{s.extra}</div>}
-              </div>
-            </li>
-          );
-        })}
+              {s.extra && <div className={cn("tabular truncate text-micro leading-4", i === idx ? "text-accent" : "text-fg-muted")}>{s.extra}</div>}
+            </div>
+          </li>
+        ))}
       </ol>
-      {/* While live, the reason and the progress bar are on the run card above. */}
       <QueueHelp run={run} className="mt-3" />
-      <RunProgressLine p={p} bar={terminal} className="mt-3 max-w-md" />
-      {kt && !terminal && kt.checkedAt != null && (
+      {kt && kt.checkedAt != null && (
         <p className="mt-3 flex items-center gap-2 text-xs text-fg-subtle">
           <span className="tabular">Kaggle was asked {shortDuration(Math.max(0, now - kt.checkedAt))} ago.</span>
           <CheckNow runId={run.id} checkedAt={kt.checkedAt} />
         </p>
       )}
-      {kt && !terminal && kt.failures > 0 && (
+      {kt && kt.failures > 0 && (
         <p className="mt-4 text-xs leading-relaxed text-fg-subtle" title={kt.lastError ?? undefined}>
           {kt.failures} of {kt.checks} status checks failed{kt.lastError ? ` (last: ${kt.lastError.slice(0, 120)})` : ""}. Labmoss keeps retrying with backoff.
         </p>
@@ -385,7 +362,6 @@ function CheckNow({ runId, checkedAt }: { runId: string; checkedAt: number }) {
 
 function ChatLink({ chatId }: { chatId: string }) {
   const [chat, setChat] = useState<Chat | null | undefined>(undefined);
-  const status = useChatStatus(chatId);
   useEffect(() => {
     let alive = true;
     findChat(chatId).then((c) => { if (alive) setChat(c); }).catch(() => { if (alive) setChat(null); });
@@ -401,7 +377,7 @@ function ChatLink({ chatId }: { chatId: string }) {
       <button
         type="button"
         onClick={open}
-        className={`group inline-flex min-w-0 items-center gap-1.5 rounded-md text-xs text-fg-muted transition-colors duration-150 hover:text-fg ${FOCUS_RING}`}
+        className={`group relative inline-flex min-w-0 items-center gap-1.5 rounded-md text-xs text-fg-muted after:absolute after:-inset-1 transition-colors duration-150 hover:text-fg ${FOCUS_RING}`}
         title={`Open “${chatTitle}”`}
       >
         <MessagesSquare className="size-3.5 shrink-0" />
@@ -409,7 +385,6 @@ function ChatLink({ chatId }: { chatId: string }) {
           Launched from <span className="text-accent underline-offset-2 group-hover:underline">{chatTitle}</span>
         </span>
       </button>
-      <StatusBadge status={status} showMessage />
     </span>
   );
 }
@@ -424,13 +399,21 @@ function CopyId({ id }: { id: string }) {
         try { await navigator.clipboard.writeText(id); setCopied(true); setTimeout(() => setCopied(false), 1400); } catch { /* clipboard unavailable */ }
       }}
       aria-label={`Copy run id ${id}`}
-      className={`group inline-flex min-w-0 items-center gap-1 rounded-md font-mono text-[11px] text-fg-subtle transition-colors duration-150 hover:text-fg ${FOCUS_RING}`}
+      className={`group relative inline-flex min-w-0 items-center gap-1 rounded-md font-mono after:absolute after:-inset-1 text-micro text-fg-subtle transition-colors duration-150 hover:text-fg ${FOCUS_RING}`}
     >
       <span className="truncate">{id}</span>
       {copied ? <Check className="size-3 shrink-0 text-good" /> : <Copy className="size-3 shrink-0 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />}
     </button>
     </Tooltip>
   );
+}
+
+function CopyText({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1400); } catch { /* clipboard unavailable */ }
+  };
+  return <IconButton label={copied ? "Copied" : label} onClick={() => void copy()}>{copied ? <Check className="size-4 text-good" /> : <Copy className="size-4" />}</IconButton>;
 }
 
 function KaggleQuotaHint() {
@@ -551,8 +534,48 @@ export function ResourcesPanel({ run, now, bare }: { run: Run; now: number; bare
   );
 }
 
-function RunDetail({ run, onDeleted, onChanged, onAgain }: {
-  run: Run; onDeleted: (id: string) => void; onChanged: (r: Run) => void; onAgain: (r: Run) => void;
+/** "step 450 of 1,000 · 45% · about 2m 39s left". */
+function progressText(p: RunProgress | null, run: Run): string | null {
+  if (p?.step == null) return stepRange(run);
+  const pct = p.total ? Math.max(0, Math.min(100, Math.floor((p.step / p.total) * 100))) : null;
+  return [
+    `${p.unit} ${p.step.toLocaleString()}${p.total ? ` of ${p.total.toLocaleString()}` : ""}`, pct != null ? `${pct}%` : null,
+    p.from ? `resumed at ${p.from.toLocaleString()}` : null, p.leftMs != null ? `about ${shortDuration(p.leftMs)} left` : null,
+  ].filter(Boolean).join(" · ");
+}
+
+/** The points of the other runs of one continued training; null until they are read. */
+function useChainPoints(ids: string[], stamp: string, on: boolean): Record<string, MetricPoint[]> | null {
+  const [points, setPoints] = useState<Record<string, MetricPoint[]> | null>(null);
+  useEffect(() => {
+    if (!on || !ids.length) return;
+    let alive = true;
+    Promise.all(ids.map((id) => api.getRunMetrics(id).then((p) => [id, p] as const)))
+      .then((all) => { if (alive) setPoints(Object.fromEntries(all)); }, () => { /* this run's own charts stay */ });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stamp, on]);
+  return points;
+}
+
+/** A link to another run of the same training. */
+function RunLink({ id, runs, children }: { id: string; runs: Run[]; children: ReactNode }) {
+  const r = runs.find((x) => x.id === id);
+  const range = r && stepRange(r);
+  return (
+    <span className="min-w-0">
+      {children}{" "}
+      <button type="button" onClick={() => useApp.getState().openRun(id)} className={`rounded text-accent underline-offset-2 hover:underline ${FOCUS_RING}`} title={r?.command}>
+        {r ? runTitle(r) : id}
+      </button>
+      {range && <span className="tabular text-fg-subtle"> ({range})</span>}
+    </span>
+  );
+}
+
+function RunDetail({ run, runs, onDeleted, onChanged, onAgain, onCompare }: {
+  run: Run; /** Every run of the project, for what this one continues and how it compares. */ runs: Run[];
+  onDeleted: (id: string) => void; onChanged: (r: Run) => void; onAgain: (r: Run) => void; onCompare: (ids: string[]) => void;
 }) {
   const usesGpu = useRunGpu(run);
   const railOpen = useApp((s) => s.panel === "tasks");
@@ -561,7 +584,7 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
   const [metricsError, setMetricsError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [confirmDel, setConfirmDel] = useState(false);
+  const [confirming, setConfirming] = useState<"delete" | "abandon" | null>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const live = isLive(run.status);
@@ -606,24 +629,61 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
     try { await fn(); } catch (e) { setError(errText(e)); } finally { setBusy(null); }
   };
 
-  // A stopped run that saved a checkpoint can go on from its step.
-  const [checkpoint, setCheckpoint] = useState<RunCheckpoint | null>(null);
-  const [askResume, setAskResume] = useState(false);
-  const canResume = !live && run.backend !== "colab" && run.status !== "succeeded";
+  // How an ended run can go on, as Labmoss worked it out: from a checkpoint, or with its own command again.
+  const [goOn, setGoOn] = useState<ContinueInfo | null>(null);
+  const [askContinue, setAskContinue] = useState(false);
   useEffect(() => {
     let alive = true;
-    setCheckpoint(null);
-    if (canResume) api.runCheckpoint(run.id).then((c) => { if (alive) setCheckpoint(c); }).catch(() => { /* no button */ });
+    setGoOn(null);
+    if (!live) api.continueInfo(run.id).then((c) => { if (alive) setGoOn(c); }).catch(() => { /* no button */ });
     return () => { alive = false; };
-  }, [run.id, canResume]);
-  const resume = () => act("resume", async () => {
-    const next = await api.launchRun({
-      projectId: run.projectId, backend: run.backend, command: run.command, gpu: run.gpu, accelerator: typeof run.handle?.accelerator === "string" ? run.handle.accelerator : undefined,
-      chatId: run.chatId ?? undefined, note: title || undefined, resumeFrom: run.id,
-      resumeOk: checkpoint && !checkpoint.own ? checkpoint.path : undefined,
-    });
-    onChanged(next);
-    useApp.getState().openRun(next.id);
+  }, [run.id, run.status, live]);
+  const next = useMemo(() => nextOf(run.id, runs), [run.id, runs]);
+  const from = continuesFrom(run);
+  const foreign = goOn?.checkpoint && !goOn.checkpoint.own ? goOn.checkpoint.path : null;
+  // Colab runs in the browser: Labmoss can only stop following it. Everywhere else it ends the run.
+  const ends = run.backend !== "colab";
+  const goOnNow = () => act("continue", async () => {
+    const started = await api.launchRun({ projectId: run.projectId, continueFrom: run.id, chatId: run.chatId ?? undefined, resumeOk: foreign ?? undefined });
+    onChanged(started);
+    if (onScreen(run.id)) useApp.getState().openRun(started.id);
+  });
+
+  // The project's goal: the target line, and which run is the best so far.
+  const [research, setResearch] = useState<ResearchOverview | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api.researchOverview(run.projectId).then((o) => { if (alive) setResearch(o); }, () => { /* no target line */ });
+    return () => { alive = false; };
+  }, [run.projectId, run.status]);
+  const goal = research?.goal;
+  const target = useMemo(() => (goal?.metric ? { metric: goal.metric, value: research?.target ?? goal.target ?? null, direction: goal.direction } : null), [goal, research]);
+  const bestId = research?.experiments.find((e) => e.id === research.bestId)?.runId;
+  const best = useMemo(() => {
+    if (live || !mainMetric(run.metrics, goal?.metric)) return null;
+    const kept = runs.find((r) => r.id === bestId);
+    return kept && !chainOf(run, runs).includes(kept) ? kept : bestOther(run, runs, goal);
+  }, [live, run, runs, goal, bestId]);
+
+  // One chart over every run of a continued training.
+  const chain = useMemo(() => chainOf(run, runs), [run, runs]);
+  const [whole, setWhole] = useState(!!from);
+  const others = chain.filter((r) => r.id !== run.id);
+  const chainPoints = useChainPoints(others.map((r) => r.id), others.map((r) => `${r.id}:${r.status}`).join(), whole);
+  const parts = useMemo(
+    () => (whole && chainPoints && chain.length > 1 ? chain.map((r) => ({ points: r.id === run.id ? points : chainPoints[r.id] ?? [], resets: r.facts?.resets })) : undefined),
+    [whole, chainPoints, chain, points, run.id],
+  );
+
+  // A failed run is handed to the agent as a message the user reads first and sends.
+  const broken = run.status === "failed" || run.status === "diverged";
+  const [why, setWhy] = useState<RunFailure | null>(null);
+  const fix = () => act("fix", async () => {
+    const known = run.chatId ? await findChat(run.chatId).catch(() => null) : null;
+    const chat = known ?? await api.saveChat({ projectId: run.projectId, agent: "builtin" });
+    if (!known) useChats.getState().upsert(chat);
+    useApp.getState().openChat(chat.id);
+    useComposerBridge.getState().insert(chat.id, fixMessage(run, why));
   });
 
   const openFolder = () => act("folder", async () => {
@@ -635,7 +695,9 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
     if (url && /^https?:\/\//i.test(url)) void act("ext", () => openUrl(url));
   };
 
-  const title = runLabel(run);
+  const title = runTitle(run);
+  const note = runNote(run);
+  const range = stepRange(run);
   const hubRaw = (run.handle as { hf?: { url?: unknown; repo?: unknown } }).hf;
   const hub = hubRaw && typeof hubRaw.url === "string" && /^https:\/\/huggingface\.co\//.test(hubRaw.url)
     ? { url: hubRaw.url, repo: String(hubRaw.repo ?? "") }
@@ -653,35 +715,11 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
             <MessageCircleQuestion className="size-3.5" /> Ask
           </Button>
         </Tooltip>
-        {live && (
-          <Button size="sm" variant="danger" loading={busy === "cancel"} disabled={!!busy} onClick={() => act("cancel", async () => onChanged(await api.cancelRun(run.id)))}>
-            {busy !== "cancel" && <Square className="size-3.5 fill-current" />} {isStopping(run) ? "End now, without its files" : "Stop run"}
-          </Button>
-        )}
+        {live && <StopRun run={run} now={now} onChanged={onChanged} onError={setError} />}
         {filesMissing(run) && (
           <Tooltip content="Its files are still on Kaggle. Download them again." side="bottom" align="end">
             <Button size="sm" loading={busy === "fetch"} disabled={!!busy} onClick={() => act("fetch", async () => { await api.checkRun(run.id); })}>Get results</Button>
           </Tooltip>
-        )}
-        {checkpoint?.step != null && (
-          <Tooltip content={`Trains only the steps that are left. Checkpoint: ${checkpoint.path}`} side="bottom" align="end">
-            <Button size="sm" loading={busy === "resume"} disabled={!!busy} onClick={() => (checkpoint.own ? void resume() : setAskResume(true))}>
-              {busy !== "resume" && <Play className="size-3.5" />} Resume from step {checkpoint.step.toLocaleString()}
-            </Button>
-          </Tooltip>
-        )}
-        {askResume && checkpoint && (
-          <Modal
-            title="Load this checkpoint?"
-            onClose={() => setAskResume(false)}
-            footer={<>
-              <Button variant="ghost" onClick={() => setAskResume(false)}>Cancel</Button>
-              <Button variant="primary" onClick={() => { setAskResume(false); void resume(); }}>Load and resume</Button>
-            </>}
-          >
-            <p className="text-[13px] text-fg-muted">This file is not in the run's own output folder. Loading a checkpoint can run code, so continue only if you know it.</p>
-            <p className="mt-2 break-all rounded-lg bg-chrome px-3 py-2 font-mono text-xs text-fg">{checkpoint.path}</p>
-          </Modal>
         )}
         {run.externalUrl && (
           <Button size="sm" onClick={openExternal}>
@@ -724,9 +762,9 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
               <MenuItem
                 icon={<Ban />}
                 label="Abandon"
-                hint="Stop tracking this run without contacting the backend"
+                hint={ends ? "Ends it at once, without saving first" : "Labmoss stops following it. Colab goes on"}
                 disabled={!!busy}
-                onSelect={menu(() => void act("abandon", async () => onChanged(await api.abandonRun(run.id))))}
+                onSelect={menu(() => setConfirming("abandon"))}
               />
             )}
             <MenuSeparator />
@@ -734,35 +772,35 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
               icon={<Trash2 />}
               tone="danger"
               label="Delete run…"
-              hint={live ? "Stops tracking it and removes its files" : undefined}
+              hint={live ? (ends ? "Ends it and removes its files" : "Stops following it and removes its files") : undefined}
               disabled={!!busy}
-              onSelect={menu(() => setConfirmDel(true))}
+              onSelect={menu(() => setConfirming("delete"))}
             />
           </Popover>
         </Tooltip>
     </>
   );
-  // The backend's own status line. Not the log tail: it changes every few seconds and the card's step
-  // line crossfades on each change; the log is right below.
-  const step = p?.reason || (p ? STAGE_WORD[p.stage] : run.status === "submitting" ? "Preparing" : undefined);
+  // The backend's own status line, then where it is. Not the log tail: the log is right below.
+  // While it saves to stop, the End now button says so, and the time left means nothing.
+  const step = isStopping(run) ? range : [p?.reason || (p ? STAGE_WORD[p.stage] : run.status === "submitting" ? "Preparing" : null), progressText(p, run)].filter(Boolean).join(" · ");
   const context = [
     backendLabel(run.backend),
     usesGpu ? runAccelerator(run) ?? "GPU" : run.backend === "colab" ? null : "CPU only",
   ].filter(Boolean).join(" · ");
 
-
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-[1040px] space-y-8 px-8 pb-16 pt-1">
+      <div className="mx-auto max-w-[1040px] space-y-8 px-6 pb-10 pt-1">
         <header className="space-y-4">
           {live ? (
             <BackgroundRun
-              title={<span title={title || run.command}>{title || run.command}</span>}
+              title={<RunTitle text={title} />}
               context={context}
               status={CARD_STATUS[run.status] ?? "running"}
-              step={step}
+              // A node, not a string: the line crossfades when a string changes, and this one ticks.
+              step={step ? <span className="tabular">{step}</span> : undefined}
               request={run.status === "waiting_user" ? (run.backend === "colab" ? "Colab is waiting for you to start the notebook" : "Waiting for an action on the backend") : undefined}
-              steps={p?.step != null && p.total ? { done: p.step, total: p.total } : undefined}
+              progress={p?.step != null && p.total ? p.step / p.total : undefined}
               startedAt={run.startedAt ?? run.createdAt}
               actions={
                 <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-2">
@@ -772,22 +810,22 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
               }
             />
           ) : (
-          <div className="flex items-start gap-4">
-            <div className="min-w-0 flex-1">
-              <h2
-                className={cn("truncate font-semibold leading-7 text-fg", title ? "text-[15px]" : "font-mono text-[13px]")}
-                title={title || run.command}
-              >
-                {title || run.command}
+          <div className="flex flex-wrap items-start gap-x-4 gap-y-3">
+            <Moss mood={runMood(run)} className="size-11" />
+            <div className="min-w-72 flex-1">
+              <h2 className={cn("font-semibold leading-7 text-fg", titleIsCommand(run) ? "font-mono text-ui" : "text-title")}>
+                <RunTitle text={title} />
               </h2>
               <Meta
                 className="mt-0.5 text-xs text-fg-muted"
                 items={[
                   <RunStatus key="s" status={run.status} />,
+                  range && <span key="r" className="tabular">{range}</span>,
+                  run.startedAt && <span key="t" className="tabular" title={`Started ${new Date(run.startedAt).toLocaleString()}`}>ran {runElapsed(run, now)}</span>,
                   backendLabel(run.backend),
                   usesGpu ? runAccelerator(run) ?? "GPU" : run.backend === "colab" ? null : "CPU only",
                   // Only worth stating when it adds something: non-zero, or at odds with the status.
-                  run.exitCode != null && (run.exitCode !== 0 || run.status === "failed" || run.status === "lost") && (
+                  showExitCode(run) && (
                     <span key="e" className={cn("tabular", run.exitCode === 0 ? "text-fg-muted" : "text-danger")}>Exit code {run.exitCode}</span>
                   ),
                   <CopyId key="id" id={run.id} />,
@@ -800,59 +838,103 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
           </div>
           )}
 
-          {(run.status === "failed" || run.status === "lost" || run.status === "diverged") && (
-            <section aria-label="Why it failed" className="rounded-lg bg-surface px-4 py-3 shadow-sheet empty:hidden">
-              <FailureDetails runId={run.id} />
+          {(note || from || next.length > 0) && (
+            <div className="space-y-0.5 text-xs leading-relaxed text-fg-muted">
+              {note && <p>{note}</p>}
+              {from && <p><RunLink id={from} runs={runs}>Continues</RunLink></p>}
+              {next[0] && <p><RunLink id={next[0].id} runs={runs}>Continued by</RunLink></p>}
+            </div>
+          )}
+
+          <RunHealth run={run} />
+
+          {(broken || run.status === "lost") && (
+            <section aria-label="Why it failed" data-perch="run" className="max-w-[80ch] empty:hidden">
+              <FailureDetails runId={run.id} onRead={setWhy} />
             </section>
           )}
 
-          <RunHealth runId={run.id} status={run.status} />
+          {/* What to do next, where the result is read. */}
+          {!live && (
+            <div className="flex flex-wrap items-center gap-2 empty:hidden" role="group" aria-label="Next steps">
+              {goOn && canGoOn(run, next) && (
+                <Tooltip content={goOn.note ?? "Runs the same command again to go on from where this run stopped."} side="bottom" align="start">
+                  <Button size="sm" variant="primary" loading={busy === "continue"} disabled={!!busy} onClick={() => (foreign ? setAskContinue(true) : void goOnNow())}>
+                    {busy !== "continue" && <Play />} Continue this run
+                  </Button>
+                </Tooltip>
+              )}
+              {broken && (
+                <Tooltip content="Opens a chat with a message about this failure. You read it and send it." side="bottom" align="start">
+                  <Button size="sm" variant={goOn ? "secondary" : "primary"} loading={busy === "fix"} disabled={!!busy} onClick={() => void fix()}>
+                    {busy !== "fix" && <Wrench />} Fix with agent
+                  </Button>
+                </Tooltip>
+              )}
+              {best && (
+                <Tooltip content={`Puts this run next to ${runTitle(best)}`} side="bottom" align="start">
+                  <Button size="sm" onClick={() => onCompare([run.id, best.id])}><GitCompare /> {bestId === run.id ? "Compare with next best" : "Compare with best"}</Button>
+                </Tooltip>
+              )}
+            </div>
+          )}
+          {askContinue && foreign && (
+            <Modal
+              title="Load this checkpoint?"
+              onClose={() => setAskContinue(false)}
+              footer={<>
+                <Button variant="ghost" onClick={() => setAskContinue(false)}>Cancel</Button>
+                <Button variant="primary" onClick={() => { setAskContinue(false); void goOnNow(); }}>Load and continue</Button>
+              </>}
+            >
+              <p className="text-ui text-fg-muted">This file is not in the run's own output folder. Loading a checkpoint can run code, so continue only if you know it.</p>
+              <p className="mt-2 break-all rounded-lg bg-chrome px-3 py-2 font-mono text-xs text-fg">{foreign}</p>
+            </Modal>
+          )}
 
-          {confirmDel && (
+          {confirming === "abandon" && live && (
+            <InlineConfirm
+              question="Abandon this run?"
+              consequence={ends
+                ? "It is ended at once, without time to save a checkpoint. Its log and metrics stay here. To let it save first, use Stop."
+                : "Labmoss stops following it. The notebook in Colab goes on until you stop it there."}
+              verb="Abandon run"
+              busy={busy === "abandon"}
+              onConfirm={() => act("abandon", async () => { onChanged(await api.abandonRun(run.id)); setConfirming(null); })}
+              onCancel={() => setConfirming(null)}
+              returnFocus={() => moreRef.current}
+            />
+          )}
+          {confirming === "delete" && (
             <InlineConfirm
               question="Delete this run?"
               consequence={live
-                ? "Labmoss stops tracking it and removes its folder, log and metrics. This cannot be undone."
+                ? `${ends ? "The run is ended without saving first" : "Labmoss stops following it"}, and its folder, log and metrics are removed. This cannot be undone.`
                 : "Its folder, log and metrics are removed. This cannot be undone."}
               verb="Delete run"
               busy={deleting}
               onConfirm={() => act("delete", async () => { await api.deleteRun(run.id); onDeleted(run.id); })}
-              onCancel={() => setConfirmDel(false)}
+              onCancel={() => setConfirming(null)}
               returnFocus={() => moreRef.current}
             />
           )}
 
-          {title && (
-            <code className="block truncate rounded-lg bg-surface-2 px-3 py-2 font-mono text-xs leading-5 text-fg-muted" title={run.command}>
-              {run.command}
-            </code>
-          )}
-
-          <div className="pt-2">
-            <Timeline run={run} now={now} p={p} />
-          </div>
-
-          {(run.chatId || (run.backend === "kaggle" && run.gpu && !railOpen)) && (
-            <div className={cn("flex flex-wrap items-center gap-x-6 gap-y-2", run.chatId ? "justify-between" : "justify-end")}>
-              {run.chatId && <ChatLink chatId={run.chatId} />}
-              {run.backend === "kaggle" && run.gpu && !railOpen && <KaggleQuotaHint />}
+          {live && (
+            <div className="pt-2">
+              <Timeline run={run} now={now} p={p} />
             </div>
           )}
 
-          {(error || run.status === "waiting_user") && (
+          {(error || (run.status === "waiting_user" && run.backend === "colab")) && (
             <div className="space-y-2">
               <ErrorNote error={error} />
               {run.status === "waiting_user" && run.backend === "colab" && (
                 <Notice tone="warn" icon={<TriangleAlert />} role="status">
-                  <div className="text-[13px] font-medium leading-5 text-fg">Colab is waiting for you</div>
                   <p className="text-fg-muted">
                     Open the notebook{run.externalUrl ? " with Open in Colab" : ""}, pick a GPU runtime (Runtime → Change runtime type), then choose{" "}
                     <span className="font-medium text-fg">Runtime → Run all</span>. Labmoss picks up logs and metrics from Drive about every 15 seconds.
                   </p>
                 </Notice>
-              )}
-              {run.status === "waiting_user" && run.backend !== "colab" && (
-                <Notice tone="warn" icon={<TriangleAlert />} role="status">This run is waiting for an action on the backend.</Notice>
               )}
             </div>
           )}
@@ -872,7 +954,24 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
               </div>
             </>
           ) : (
-            <MetricChart points={points} title="Metrics" titleId={`met-${run.id}`} error={metricsError} />
+            <MetricChart
+              points={points} resets={run.facts?.resets} parts={parts} title="Metrics" titleId={`met-${run.id}`} error={metricsError} projectId={run.projectId} target={target}
+              actions={chain.length > 1 && (
+                <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-fg-muted" title={`One chart over the ${chain.length} runs of this training`}>
+                  Whole training <Toggle checked={whole} onChange={setWhole} label={`Show the whole training: ${chain.length} runs in one chart`} />
+                </label>
+              )}
+            />
+          )}
+        </section>
+        <section aria-labelledby={`cmd-${run.id}`}>
+          <SectionHeader id={`cmd-${run.id}`} title="Command" actions={<CopyText text={run.command} label="Copy command" />} />
+          <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2 px-3 py-2 font-mono text-xs leading-5 text-fg-muted [overflow-wrap:anywhere]">{run.command}</pre>
+          {(run.chatId || (run.backend === "kaggle" && run.gpu && !railOpen)) && (
+            <div className={cn("mt-3 flex flex-wrap items-center gap-x-6 gap-y-2", run.chatId ? "justify-between" : "justify-end")}>
+              {run.chatId && <ChatLink chatId={run.chatId} />}
+              {run.backend === "kaggle" && run.gpu && !railOpen && <KaggleQuotaHint />}
+            </div>
           )}
         </section>
         {run.backend !== "colab" && !railOpen && <ResourcesPanel run={run} now={now} />}
@@ -882,75 +981,67 @@ function RunDetail({ run, onDeleted, onChanged, onAgain }: {
   );
 }
 
+/** Ending or starting a run can take minutes: only move on from a run that is still being looked at. */
+const onScreen = (id: string) => { const s = useApp.getState(); return s.view === "runs" && s.runId === id; };
+
 // ---------- list ----------
 
 /** The row's status word, coloured the way Status colours it (header, rail). */
 const ROW_WORD: Record<StatusTone, string> = { live: "text-accent", good: "text-fg-muted", bad: "text-danger", warn: "text-warn", neutral: "text-fg-muted" };
 
-function RunRow({ r, selected, now, onOpen, picked }: {
-  r: Run; selected: boolean; now: number; onOpen: (e: { ctrlKey: boolean; metaKey: boolean }) => void;
-  /** Compare mode: whether this run is one of those compared. Undefined outside compare mode. */
+/** The columns of the list. Where and how long go first when the page is narrow. */
+const COLS = "grid grid-cols-[minmax(0,1fr)_5.5rem_2.5rem] @2xl:grid-cols-[minmax(0,1fr)_11rem_8.5rem_4rem] @4xl:grid-cols-[minmax(0,1fr)_15rem_9rem_8rem_5rem_4rem] items-center gap-x-3 px-3 @2xl:gap-x-4";
+const WIDE = "hidden @4xl:block";
+const MID = "hidden @2xl:block";
+
+/** One run on one line: a real button, named by its title, state, health and steps. */
+function RunRow({ r, name, part, goal, tabStop, now, onOpen, picked }: {
+  r: Run; name: string; /** Its place in a continued training or a sweep. */ part?: string;
+  /** The metric the project is judged by, so the column says the same number as home. */ goal?: string;
+  tabStop: boolean; now: number; onOpen: (e: { ctrlKey: boolean; metaKey: boolean }) => void;
+  /** While runs are picked for a comparison: whether this is one of them. */
   picked?: boolean;
 }) {
   const usesGpu = useRunGpu(r);
-  const km = keyMetrics(r.metrics, 1);
-  const note = runLabel(r);
+  const km = runResult(r.metrics, goal);
   const live = isLive(r.status);
   const st = statusOf(r.status);
   const kt = r.status === "queued" ? kaggleTiming(r, now) : null;
-  const word = kt?.waiting && kt.queueMs != null ? `${st.label} ${shortDuration(kt.queueMs)}` : st.label;
-  const took = !live && r.startedAt ? formatDuration(r.startedAt, r.endedAt ?? r.startedAt) : "";
-  const when = r.endedAt ?? r.createdAt;
+  const word = isStopping(r) ? "Saving before stopping" : kt?.waiting && kt.queueMs != null ? `${st.label} ${shortDuration(kt.queueMs)}` : st.label;
+  const health = healthWord(r.facts);
+  const range = stepRange(r);
+  const took = r.startedAt ? (live ? runElapsed(r, now) : formatDuration(r.startedAt, r.endedAt ?? r.startedAt)) : "";
+  const place = usesGpu ? runAccelerator(r) ?? `${backendLabel(r.backend)} GPU` : `${backendLabel(r.backend)}${r.backend === "kaggle" ? " CPU" : ""}`;
   return (
     <button
       type="button"
-      role="option"
-      aria-selected={selected}
+      data-nav
       data-run={r.id}
-      tabIndex={selected ? 0 : -1}
+      aria-pressed={picked}
+      aria-label={[name, part, word, health, range, place, km && `${km[0]} ${fmtMetric(km[1])}`, took && (live ? `running for ${took}` : `took ${took}`)].filter(Boolean).join(", ")}
+      tabIndex={tabStop ? 0 : -1}
       onClick={onOpen}
-      className={cn(
-        `lf-row block w-full rounded-lg px-3 py-1 text-left transition-colors duration-150 ${FOCUS_RING}`,
-        selected ? "bg-surface-2" : "hover:bg-surface-2",
-      )}
+      className={cn(`lf-row ${COLS} h-8 w-full rounded-md text-left text-ui transition-colors duration-150 ${FOCUS_RING}`, picked ? "bg-surface-2" : "hover:bg-surface-2")}
     >
-      <div className="flex items-center gap-2 leading-5">
-        {picked == null ? <Dot tone={st.tone} pulse={live} /> : (
-          <span aria-hidden className={cn("flex size-3.5 shrink-0 items-center justify-center rounded border", picked ? "border-accent bg-accent text-white" : "border-border-strong")}>
+      <span className="flex min-w-0 items-center gap-2.5">
+        {picked == null ? <Moss mood={runMood(r)} className="size-4 shrink-0" /> : (
+          <span aria-hidden className={cn("mx-[3px] flex size-3.5 shrink-0 items-center justify-center rounded border", picked ? "border-accent bg-accent text-white" : "border-border-strong")}>
             {picked && <Check className="size-3" strokeWidth={3} />}
           </span>
         )}
-        <span className={cn("min-w-0 flex-1 truncate text-fg", note ? "text-[13px]" : "font-mono text-xs")} title={note || r.command}>
-          {note || r.command}
-        </span>
-        {live ? (
-          <span className="tabular min-w-7 shrink-0 text-right text-[11px] text-accent" title={`Elapsed · started ${new Date(r.startedAt ?? r.createdAt).toLocaleString()}`}>
-            {runElapsed(r, now)}
-          </span>
-        ) : (
-          <RelTime ms={when} now={now} />
-        )}
-      </div>
-      <div className="flex min-w-0 items-center gap-1.5 pl-3.5 text-xs leading-4 text-fg-subtle">
-        <span className={cn("shrink-0", ROW_WORD[st.tone])} title={took ? `Took ${took}` : undefined}>{word}</span>
-        <span aria-hidden className="text-fg-subtle/60">·</span>
-        <span className="shrink-0">{backendLabel(r.backend)}</span>
-        {usesGpu && (
-          <>
-            <span aria-hidden className="text-fg-subtle/60">·</span>
-            <span className="shrink-0">{runAccelerator(r) ?? "GPU"}</span>
-          </>
-        )}
-        {km.length > 0 && (
-          <>
-            <span aria-hidden className="text-fg-subtle/60">·</span>
-            <span className="tabular min-w-0 truncate" title={`${km[0][0]} ${km[0][1]}`}>
-              {km[0][0]} <span className="text-fg-muted">{fmtMetric(km[0][1])}</span>
-            </span>
-          </>
-        )}
-        {r.chatId && <MessagesSquare className="ml-auto size-3 shrink-0" aria-label="Launched from a chat" />}
-      </div>
+        <RunTitle text={name} className={cn("min-w-0 text-fg", titleIsCommand(r) && "font-mono text-xs")} />
+        {part && <span className="shrink-0 text-xs text-fg-subtle">{part}</span>}
+      </span>
+      <span className="flex min-w-0 gap-1.5 text-xs">
+        <span className={cn("min-w-0 truncate @2xl:shrink-0", ROW_WORD[st.tone])}>{word}</span>
+        {(health || range) && <span className={cn(MID, "tabular min-w-0 truncate", health ? "text-warn" : "text-fg-subtle")} title={health ? r.facts?.health.text : range ?? undefined}>{health ?? range}</span>}
+      </span>
+      <span className={cn(MID, "tabular min-w-0 truncate text-xs text-fg-subtle")} title={km ? `${km[0]} ${km[1]}` : undefined}>
+        {km && <><span className="text-fg">{fmtMetric(km[1])}</span> {km[0]}</>}
+      </span>
+      <span className={cn(WIDE, "min-w-0 truncate text-xs text-fg-subtle")}>{place}</span>
+      <span className={cn(WIDE, "tabular truncate text-xs", live ? "text-accent" : "text-fg-subtle")}>{took}</span>
+      <span className="text-right text-fg-subtle"><RelTime ms={r.endedAt ?? r.createdAt} now={now} /></span>
     </button>
   );
 }
@@ -959,16 +1050,10 @@ function ListSkeleton() {
   return (
     <div aria-hidden className="space-y-px">
       {[0, 1, 2, 3, 4, 5].map((i) => (
-        <div key={i} className="px-3 py-1">
-          <div className="flex h-5 items-center gap-2">
-            <Skeleton className="size-1.5 rounded-full" />
-            <Skeleton className={cn("h-3", i % 2 ? "w-3/5" : "w-4/5")} />
-            <span className="flex-1" />
-            <Skeleton className="h-2.5 w-6" />
-          </div>
-          <div className="flex h-4 items-center pl-3.5">
-            <Skeleton className="h-2.5 w-2/5" />
-          </div>
+        <div key={i} className={cn(COLS, "h-8")}>
+          <Skeleton className={cn("h-3", i % 2 ? "w-2/5" : "w-3/5")} />
+          <Skeleton className="h-3 w-16" />
+          <Skeleton className="h-3 w-8" />
         </div>
       ))}
     </div>
@@ -977,7 +1062,7 @@ function ListSkeleton() {
 
 function DetailSkeleton() {
   return (
-    <div className="mx-auto w-full max-w-[1040px] space-y-8 px-8 pt-1" aria-hidden>
+    <div className="mx-auto w-full max-w-[1040px] space-y-8 px-6 pt-1" aria-hidden>
       <div className="space-y-2 pt-1">
         <Skeleton className="h-5 w-2/5" />
         <Skeleton className="h-3 w-1/3" />
@@ -1006,14 +1091,20 @@ export default function Runs() {
   const openRun = useApp((s) => s.openRun);
   const project = useApp((s) => s.projects.find((p) => p.id === s.projectId) ?? null);
   const [runs, setRuns] = useState<Run[] | null>(null);
+  const goalMetric = useResearch(projectId ?? "").value?.goal?.metric;
   const [error, setError] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  // Compare mode: the runs put next to each other; null when it is off.
+  // The runs picked for a comparison (null: not picking), and whether it is on screen.
   const [compare, setCompare] = useState<string[] | null>(null);
+  const [comparing, setComparing] = useState(false);
   const [again, setAgain] = useState<Run | null>(null);
   useEffect(() => { setCompare(null); }, [projectId]);
+  // A link to a run shows that run.
+  const runNav = useApp((s) => s.runNav);
+  useEffect(() => { setComparing(false); setCompare(null); }, [runId, runNav]);
+  const showCompare = (ids: string[]) => { setCompare(ids); setComparing(true); };
   const toggleCompare = (id: string) => setCompare((c) => { const list = c ?? []; return list.includes(id) ? list.filter((x) => x !== id) : [...list, id].slice(-8); });
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -1047,13 +1138,6 @@ export default function Runs() {
     return () => { un.then((f) => f()).catch(() => { /* already gone */ }); };
   }, [projectId, upsert]);
 
-  // Default selection: the newest run.
-  useEffect(() => {
-    if (!runs) return;
-    // Only when nothing was asked for: a link to a run that was deleted must not show another run in its place.
-    if (!runId && runs.length) useApp.setState({ runId: runs[0].id });
-  }, [runs, runId]);
-
   // A link to a run that is not in this list: it belongs to another project, or it is older than the list goes.
   useEffect(() => {
     if (!runs || !runId || runs.some((r) => r.id === runId)) return;
@@ -1086,17 +1170,59 @@ export default function Runs() {
         (runLabel(r) ?? "").toLowerCase().includes(q) ||
         r.command.toLowerCase().includes(q) ||
         statusOf(r.status).label.toLowerCase().includes(q) ||
+        (healthWord(r.facts) ?? "").toLowerCase().includes(q) ||
         r.backend.includes(q) ||
         Object.keys(r.metrics ?? {}).some((k) => k.toLowerCase().includes(q))
       );
     });
   }, [runs, filter, query]);
 
+  // What belongs together says so on its own line: "2 of 3" of a continued training, or the setting a sweep changed.
+  const parts = useMemo(() => {
+    const m = new Map<string, { name: string; part: string }>();
+    for (const item of groupRuns(runs ?? [])) {
+      if (!("group" in item)) continue;
+      const g = item.group, names = distinctNames(g.runs);
+      g.runs.forEach((r, i) => m.set(r.id, { name: names[i], part: g.kind === "chain" ? `part ${g.runs.length - i} of ${g.runs.length}` : `sweep of ${g.runs.length}` }));
+    }
+    return m;
+  }, [runs]);
+  // Running first, then by day.
+  const sections = useMemo(() => {
+    const day = new Date(); day.setHours(0, 0, 0, 0);
+    const out: { title: string; runs: Run[] }[] = ["Running", "Today", "Yesterday", "Earlier"].map((title) => ({ title, runs: [] }));
+    for (const r of visible) {
+      const at = r.endedAt ?? r.createdAt;
+      out[isLive(r.status) ? 0 : at >= day.getTime() ? 1 : at >= day.getTime() - 86_400_000 ? 2 : 3].runs.push(r);
+    }
+    return out.filter((x) => x.runs.length > 0);
+  }, [visible]);
+  // One row takes the Tab key: the run looked at last, or the first row.
+  const last = useRef<string | null>(null);
+  if (runId) last.current = runId;
+  const listed = sections.flatMap((x) => x.runs);
+  const tabStop = listed.some((r) => r.id === last.current) ? last.current : listed[0]?.id;
+
   const selected = useMemo(() => runs?.find((r) => r.id === runId) ?? null, [runs, runId]);
   const compared = useMemo(() => (compare ?? []).map((id) => runs?.find((r) => r.id === id)).filter((r): r is Run => !!r), [compare, runs]);
   // The activity rail shows the open run's CPU / GPU resources.
   useEffect(() => { useApp.setState({ railRun: selected }); }, [selected]);
+  // The Ask panel, also when it is opened from the toolbar, is about the run on screen.
+  const shownId = selected?.id;
+  useEffect(() => {
+    if (!shownId) return;
+    useRunChat.getState().follow(shownId);
+  }, [shownId]);
   useEffect(() => () => useApp.setState({ railRun: null }), []);
+
+  // Back in the list: where one left it.
+  const inList = !runId && !comparing;
+  useEffect(() => {
+    if (!inList || !last.current) return;
+    const el = listRef.current?.querySelector<HTMLElement>(`[data-run="${CSS.escape(last.current)}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+    el?.focus({ preventScroll: true });
+  }, [inList]);
 
   // "/" focuses the search box (when not typing elsewhere).
   useEffect(() => {
@@ -1112,20 +1238,16 @@ export default function Runs() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const move = (delta: number | "first" | "last") => {
-    if (!visible.length) return;
-    const i = visible.findIndex((r) => r.id === runId);
-    const next = delta === "first" ? 0 : delta === "last" ? visible.length - 1 : Math.min(visible.length - 1, Math.max(0, (i < 0 ? -1 : i) + delta));
-    const id = visible[next].id;
-    openRun(id);
-    requestAnimationFrame(() => listRef.current?.querySelector<HTMLElement>(`[data-run="${CSS.escape(id)}"]`)?.focus());
+  /** Arrow keys walk the rows; Enter opens one. */
+  const move = (to: number | "first" | "last") => {
+    const all = [...(listRef.current?.querySelectorAll<HTMLElement>("[data-nav]") ?? [])];
+    if (!all.length) return;
+    const at = all.indexOf(document.activeElement as HTMLElement);
+    all[to === "first" ? 0 : to === "last" ? all.length - 1 : Math.min(all.length - 1, Math.max(0, at + to))].focus();
   };
-
-  const onListKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "ArrowDown") { e.preventDefault(); move(1); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); move(-1); }
-    else if (e.key === "Home") { e.preventDefault(); move("first"); }
-    else if (e.key === "End") { e.preventDefault(); move("last"); }
+  const onListKey = (e: ReactKeyboardEvent<HTMLElement>) => {
+    const to = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : e.key === "Home" ? "first" as const : e.key === "End" ? "last" as const : null;
+    if (to != null) { e.preventDefault(); move(to); }
   };
 
   const tab = (label: string, n: number) => (
@@ -1144,116 +1266,142 @@ export default function Runs() {
   const noRuns = !!runs && runs.length === 0 && !error;
   const loadFailed = !!error && !!runs && runs.length === 0;
 
+  const at = runs?.findIndex((r) => r.id === runId) ?? -1;
+  const back = (label: string, onClick: () => void) => (
+    <Button variant="ghost" size="sm" className="-ml-2" onClick={onClick}><ChevronLeft className="size-4" /> {label}</Button>
+  );
+  const toList = () => openRun(null);
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <PageHeader
-        title="Runs"
-        actions={<Button variant="primary" onClick={() => setLaunching(true)} disabled={!project}><Plus className="size-3.5" /> New run</Button>}
-      />
-      {noRuns ? (
-        <div className="flex min-h-0 flex-1 justify-center px-8 pt-16">
-          <EmptyState title="No runs yet">Start one with New run, or ask the agent in a chat.</EmptyState>
-        </div>
-      ) : loadFailed ? (
-        <div className="flex min-h-0 flex-1 justify-center px-8 pt-16">
-          <div className="flex w-full max-w-md animate-lf-rise flex-col items-center gap-3">
-            <div className="w-full"><ErrorNote error={error} /></div>
-            <Button onClick={() => void load()}>Try again</Button>
-          </div>
-        </div>
+      {comparing && compared.length > 1 ? (
+        <>
+          <PageHeader title="Compare runs" />
+          <div className="mx-auto w-full max-w-[1120px] shrink-0 px-6 pb-2 pt-1">{back(selected ? "Run" : "Runs", () => { setComparing(false); setCompare(null); })}</div>
+          <CompareRuns runs={compared} />
+        </>
+      ) : runId ? (
+        <>
+          {/* The way back is "Runs" in the title bar. */}
+          <PageHeader
+            title={selected ? runTitle(selected) : "Run"}
+            actions={selected && runs && runs.length > 1 ? (
+              <>
+                <IconButton size="sm" label="Newer run" tipSide="bottom" tipAlign="end" disabled={at <= 0} onClick={() => openRun(runs[at - 1].id)}><ChevronUp /></IconButton>
+                <IconButton size="sm" label="Older run" tipSide="bottom" tipAlign="end" disabled={at >= runs.length - 1} onClick={() => openRun(runs[at + 1].id)}><ChevronDown /></IconButton>
+              </>
+            ) : undefined}
+          />
+          {selected ? (
+            <RunDetail
+              key={selected.id}
+              run={selected}
+              runs={runs ?? []}
+              onChanged={upsert}
+              onCompare={showCompare}
+              onAgain={(r) => { setAgain(r); setLaunching(true); }}
+              onDeleted={(id) => { setRuns((prev) => (prev ?? []).filter((r) => r.id !== id)); if (onScreen(id)) toList(); }}
+            />
+          ) : !runs ? <DetailSkeleton /> : error ? (
+            <div className="mx-auto w-full max-w-md space-y-3 pt-16"><ErrorNote error={error} /><Button onClick={() => void load()}>Try again</Button></div>
+          ) : (
+            <EmptyState title="This run no longer exists" className="pt-24" action={<Button onClick={toList}>Show all runs</Button>}>It was deleted, or it belongs to another project.</EmptyState>
+          )}
+        </>
       ) : (
-        <div className="flex min-h-0 flex-1">
-          <div className="flex w-[336px] shrink-0 flex-col border-r border-border">
-            <div className="space-y-2 pb-3 pl-5 pr-3">
-              <Input
-                ref={searchRef}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape" && query) { e.preventDefault(); setQuery(""); }
-                  else if (e.key === "ArrowDown") { e.preventDefault(); move(visible.some((r) => r.id === runId) ? 0 : "first"); }
-                }}
-                placeholder="Search runs"
-                aria-label="Search runs by note, command, id or metric"
-                leading={<Search />}
-                trailing={query ? (
-                  <IconButton size="sm" label="Clear search" tipSide="bottom" onClick={() => { setQuery(""); searchRef.current?.focus(); }}>
-                    <X />
-                  </IconButton>
-                ) : (
-                  <Kbd className="pointer-events-none mr-1">/</Kbd>
-                )}
-              />
-              <div className="flex items-center gap-2">
-                <Segmented<Filter> size="sm" label="Filter runs" value={filter} onChange={setFilter} items={filterItems} className="min-w-0 flex-1" />
-                {(runs?.length ?? 0) > 1 && (
-                  <Button
-                    size="sm" variant={compare ? "secondary" : "ghost"} aria-pressed={!!compare}
-                    title={compare ? "Back to one run" : "Put runs next to each other (or Ctrl+click a run)"}
-                    onClick={() => setCompare((c) => (c ? null : runId ? [runId] : []))}
-                  >
-                    {compare ? "Done" : "Compare"}
-                  </Button>
-                )}
+        <>
+          <PageHeader title="Runs" actions={<Button size="sm" variant="primary" onClick={() => setLaunching(true)} disabled={!project}><Plus /> New run</Button>} />
+          {noRuns ? (
+            <div className="flex min-h-0 flex-1 justify-center px-6 pt-16">
+              <EmptyState title="No runs yet">Start one with New run, or ask the agent in a chat.</EmptyState>
+            </div>
+          ) : loadFailed ? (
+            <div className="flex min-h-0 flex-1 justify-center px-6 pt-16">
+              <div className="flex w-full max-w-md animate-lf-rise flex-col items-center gap-3">
+                <div className="w-full"><ErrorNote error={error} /></div>
+                <Button onClick={() => void load()}>Try again</Button>
               </div>
             </div>
-            {error && <div className="pb-3 pl-5 pr-3"><ErrorNote error={error} /></div>}
-            <div ref={listRef} className="min-h-0 flex-1 space-y-px overflow-y-auto pb-8 pl-5 pr-3" role="listbox" aria-label="Runs" onKeyDown={onListKey}>
-              {!runs && <ListSkeleton />}
-              {runs && runs.length > 0 && visible.length === 0 && (
-                <EmptyState
-                  compact
-                  title={query ? `No runs match “${query.trim()}”` : `No ${filter} runs`}
-                  action={<Button onClick={() => { setQuery(""); setFilter("all"); }}>Show all runs</Button>}
-                />
-              )}
-              {visible.map((r) => (
-                <RunRow
-                  key={r.id} r={r} now={now}
-                  selected={compare ? compare.includes(r.id) : r.id === runId}
-                  picked={compare ? compare.includes(r.id) : undefined}
-                  onOpen={(e) => {
-                    if (compare) toggleCompare(r.id);
-                    else if ((e.ctrlKey || e.metaKey) && runId && runId !== r.id) setCompare([runId, r.id]);
-                    else openRun(r.id);
-                  }}
-                />
-              ))}
-            </div>
-          </div>
-          <div className="flex min-w-0 flex-1 flex-col">
-            {compare ? (
-              compared.length > 1
-                ? <CompareRuns runs={compared} />
-                : <EmptyState title="Pick the runs to compare" className="pt-24">Click two or more runs on the left. Their results and curves show here side by side.</EmptyState>
-            ) : selected ? (
-              <RunDetail
-                key={selected.id}
-                run={selected}
-                onChanged={upsert}
-                onAgain={(r) => { setAgain(r); setLaunching(true); }}
-                onDeleted={(id) => {
-                  // Land on the deleted row's neighbour (below, else above), not the top of the list.
-                  const i = visible.findIndex((r) => r.id === id);
-                  const next = i >= 0 ? visible[i + 1] ?? visible[i - 1] : undefined;
-                  setRuns((prev) => (prev ?? []).filter((r) => r.id !== id));
-                  if (next) {
-                    openRun(next.id);
-                    requestAnimationFrame(() => listRef.current?.querySelector<HTMLElement>(`[data-run="${CSS.escape(next.id)}"]`)?.focus());
-                  } else {
-                    useApp.setState({ runId: null });
-                  }
-                }}
-              />
-            ) : !runs ? (
-              <DetailSkeleton />
-            ) : runs.length > 0 ? (
-              runId
-                ? <EmptyState title="This run no longer exists" className="pt-24" action={<Button onClick={() => openRun(runs[0].id)}>Show the newest run</Button>}>It was deleted, or it belongs to another project.</EmptyState>
-                : <EmptyState title="No run selected" className="pt-24">Pick a run on the left, or use the arrow keys.</EmptyState>
-            ) : null}
-          </div>
-        </div>
+          ) : (
+            <>
+              <div className="mx-auto flex w-full max-w-[1120px] shrink-0 flex-wrap items-center gap-x-3 gap-y-2 px-6 pb-3 pt-1">
+                {compare ? (
+                  <>
+                    <p className="flex h-7 flex-1 items-center text-ui text-fg-muted" role="status">
+                      {compared.length < 2 ? "Pick two or more runs to compare." : `${compared.length} runs picked`}
+                    </p>
+                    <Button variant="ghost" onClick={() => setCompare(null)}>Cancel</Button>
+                    <Button variant="primary" disabled={compared.length < 2} onClick={() => setComparing(true)}>Compare</Button>
+                  </>
+                ) : (
+                  <>
+                    <div className="w-64">
+                      <Input
+                        ref={searchRef}
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape" && query) { e.preventDefault(); setQuery(""); }
+                          else if (e.key === "ArrowDown") { e.preventDefault(); move("first"); }
+                        }}
+                        placeholder="Search runs"
+                        aria-label="Search runs by note, command, id or metric"
+                        leading={<Search />}
+                        trailing={query ? (
+                          <IconButton size="sm" label="Clear search" tipSide="bottom" onClick={() => { setQuery(""); searchRef.current?.focus(); }}>
+                            <X />
+                          </IconButton>
+                        ) : (
+                          <Kbd className="pointer-events-none mr-1">/</Kbd>
+                        )}
+                      />
+                    </div>
+                    <Segmented<Filter> size="sm" label="Filter runs" value={filter} onChange={setFilter} items={filterItems} />
+                    <span className="flex-1" />
+                    {(runs?.length ?? 0) > 1 && <Button variant="ghost" title="Put runs side by side (or Ctrl+click a run)" onClick={() => setCompare([])}><GitCompare /> Compare</Button>}
+                  </>
+                )}
+              </div>
+              {error && <div className="mx-auto w-full max-w-[1120px] px-6 pb-3"><ErrorNote error={error} /></div>}
+              <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto" role="region" aria-label="List of runs" onKeyDown={onListKey}>
+                <div className="@container mx-auto w-full max-w-[1120px] px-3 pb-10">
+                  {!runs && <ListSkeleton />}
+                  {runs && visible.length === 0 && (
+                    <EmptyState
+                      compact
+                      title={query ? `No runs match “${query.trim()}”` : `No ${filter} runs`}
+                      action={<Button onClick={() => { setQuery(""); setFilter("all"); }}>Show all runs</Button>}
+                    />
+                  )}
+                  {sections.map((x, i) => (
+                    <section key={x.title} aria-label={x.title} className={i ? "mt-5" : undefined}>
+                      <div className={cn(COLS, "h-7 border-b border-border text-xs text-fg-subtle")}>
+                        <h2 className="font-medium text-fg-muted">{x.title}</h2>
+                        {i === 0 && <>
+                          <span>State</span><span className={MID}>Result</span><span className={WIDE}>Where</span><span className={WIDE}>Time</span><span className="text-right">When</span>
+                        </>}
+                      </div>
+                      <ul className="space-y-px pt-1">
+                        {x.runs.map((r) => {
+                          const g = parts.get(r.id);
+                          return (
+                            <li key={r.id}>
+                              <RunRow
+                                r={r} name={g?.name ?? runTitle(r)} part={g?.part} goal={goalMetric} now={now} tabStop={tabStop === r.id}
+                                picked={compare ? compare.includes(r.id) : undefined}
+                                onOpen={(e) => (compare || e.ctrlKey || e.metaKey ? toggleCompare(r.id) : openRun(r.id))}
+                              />
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </section>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+        </>
       )}
 
       {launching && project && (
@@ -1267,8 +1415,8 @@ export default function Runs() {
             (all ?? [r]).forEach(upsert);
             setFilter("all");
             // A sweep opens as a comparison: that is what it was started for.
-            if (all && all.length > 1) setCompare(all.slice(0, 8).map((x) => x.id));
-            else { setCompare(null); openRun(r.id); }
+            if (all && all.length > 1) showCompare(all.slice(0, 8).map((x) => x.id));
+            else openRun(r.id);
           }}
         />
       )}

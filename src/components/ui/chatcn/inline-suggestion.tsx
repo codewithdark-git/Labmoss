@@ -23,6 +23,8 @@ interface InlineSuggestionProps
   onDismiss?: () => void
   /** Show a small Tab hint after the ghost text. On by default. */
   hint?: boolean
+  /** One 32px line, for a field that stands in a bar. */
+  dense?: boolean
   /** Classes for the wrapper, which also scrolls when you cap its height. */
   containerClassName?: string
 }
@@ -46,10 +48,7 @@ function insertAtCaret(el: HTMLTextAreaElement, text: string) {
 }
 
 // Text and box metrics shared by the textarea and its mirror, so the ghost lines up exactly.
-const field = cn(
-  "chatcn-text-15 col-start-1 row-start-1 m-0 w-full border-0 px-3.5 py-3 font-sans",
-  "[overflow-wrap:break-word] whitespace-pre-wrap",
-)
+const FIELD = "chatcn-text-15 col-start-1 row-start-1 m-0 w-full border-0 font-sans [overflow-wrap:break-word] whitespace-pre-wrap"
 
 /* -------------------------------------------------------------------------------------------------
  * InlineSuggestion
@@ -69,6 +68,7 @@ function InlineSuggestion({
   onAccept,
   onDismiss,
   hint = true,
+  dense,
   className,
   containerClassName,
   onKeyDown,
@@ -80,6 +80,7 @@ function InlineSuggestion({
   disabled,
   ...props
 }: InlineSuggestionProps) {
+  const field = cn(FIELD, dense ? "px-2 py-[5px]" : "px-3 py-2.5")
   const [valueState, setValueState] = React.useState(defaultValue)
   const value = valueProp ?? valueState
   const ref = React.useRef<HTMLTextAreaElement>(null)

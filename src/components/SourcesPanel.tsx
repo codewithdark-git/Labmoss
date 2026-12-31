@@ -7,6 +7,7 @@ import { BookmarkCheck, BookmarkPlus, BookOpen, Boxes, FileText, Globe, LayoutLi
 import { SearchResults, type SearchResult, type SearchResultsVariant } from "@/components/ui/chatcn/search-results";
 import { safeOpen } from "./chat/SafeMarkdown";
 import { api, errText, type Message, type SavedPaper } from "../lib/api";
+import { DRAWER_QUERY } from "../lib/oneplace";
 import { useOpenChatFeed } from "../lib/openChatFeed";
 import {
   chatSearches, filterGroups, liveSearches, type SearchGroup, type SourceFilter, type SourceKind, type SourceResult,
@@ -111,13 +112,13 @@ const Group = memo(function Group({
   const waiting = group.status === "waiting";
   return (
     <article aria-label={`${groupLabel(group)}${group.query && !pages ? `: ${group.query}` : ""}`} className="py-3">
-      <div className="flex items-center gap-1.5 text-[11px] text-fg-subtle">
+      <div className="flex items-center gap-1.5 text-micro text-fg-subtle">
         <Icon aria-hidden className="size-3.5 shrink-0" />
         <span className="min-w-0 flex-1 truncate font-medium uppercase tracking-wide">{groupLabel(group)}</span>
         <RelTime ms={group.startedAt} now={now} />
       </div>
       {waiting && !pages ? (
-        <p className="pt-2 text-[13px] text-fg-muted">
+        <p className="pt-2 text-ui text-fg-muted">
           <span className="font-medium text-fg">{group.query || "Search"}</span> is waiting for your approval in the chat.
         </p>
       ) : (
@@ -248,7 +249,7 @@ export default function SourcesPanel() {
 
 /**
  * Shows the Sources tab when a search starts in the open chat: opens the closed panel the first
- * time, and otherwise marks the tab with a dot. It never switches away from a tab the user opened,
+ * time, and otherwise (and in a small window) marks the tab with a dot. It never switches away from a tab the user opened,
  * and searches that were already there when the chat was opened do nothing.
  */
 /** useSourcesAutoShow in a component of its own, so the streaming feed re-renders only it. */
@@ -282,7 +283,8 @@ export function useSourcesAutoShow() {
     for (const l of fresh) s.handled.add(l.id);
     const app = useApp.getState();
     if (app.panel === "sources") return;
-    if (app.panel === null && !s.opened) { s.opened = true; app.openPanel("sources"); return; }
+    // Where the panel is a drawer it would cover the chat, so there only the mark tells.
+    if (app.panel === null && !s.opened && !window.matchMedia(DRAWER_QUERY).matches) { s.opened = true; app.openPanel("sources"); return; }
     useSourcesDot.getState().set(true);
   }, [chatId, messages]);
 }

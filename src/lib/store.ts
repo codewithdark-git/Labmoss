@@ -28,6 +28,11 @@ interface AppStore {
   /** Right panel: which tab is open (null = closed), its width, and the file open in Files. */
   panel: PanelTab | null;
   panelWidth: number;
+  /** The sidebar can be put away to give the page all the room (Ctrl+B). */
+  sidebar: boolean;
+  /** The page has one at all: not while the app starts or is set up. */
+  hasSidebar: boolean;
+  toggleSidebar: () => void;
   filePath: string | null;
   page: PanelPage | null;
   /** Open a page of the Overview panel, or go back to it with null. */
@@ -46,6 +51,8 @@ interface AppStore {
   closeProject: () => void;
   openChat: (chatId: string) => void;
   openRun: (runId: string | null) => void;
+  /** Goes up each time Runs or a run is asked for, also when it is the one on screen. */
+  runNav: number;
   refreshProjects: () => Promise<Project[]>;
   /** Text to put in a project's composer the next time its chat opens (Literature "Ask the agent"). */
   pendingDraft: { projectId: string; text: string } | null;
@@ -60,8 +67,15 @@ export const useApp = create<AppStore>((set, get) => ({
   projectOpen: false,
   chatId: null,
   runId: null,
+  runNav: 0,
   railRun: null,
   panel: (() => { try { const v = localStorage.getItem("lf.panel"); return v === "files" || v === "terminal" || v === "tasks" || v === "ask" || v === "sources" ? v : null; } catch { return null; } })(),
+  sidebar: (() => { try { return localStorage.getItem("lf.sidebar") !== "off"; } catch { return true; } })(),
+  hasSidebar: false,
+  toggleSidebar: () => set((s) => {
+    try { localStorage.setItem("lf.sidebar", s.sidebar ? "off" : "on"); } catch { /* ignore */ }
+    return { sidebar: !s.sidebar };
+  }),
   panelWidth: (() => { try { return Math.min(900, Math.max(280, Number(localStorage.getItem("lf.panel.width")) || 380)); } catch { return 380; } })(),
   filePath: null, fileSpot: null,
   pendingDraft: null,
@@ -83,7 +97,8 @@ export const useApp = create<AppStore>((set, get) => ({
     try { localStorage.setItem("lf.panel", "files"); } catch { /* ignore */ }
     set({ filePath, fileSpot: at ?? null, panel: "files" });
   },
-  setView: (view) => set({ view }),
+  // Runs opens on its list; a run is a page of its own (openRun).
+  setView: (view) => set((s) => (view === "runs" ? { view, runId: null, runNav: s.runNav + 1 } : { view })),
   openSettings: (tab) => set({ view: "settings", settingsTab: tab ?? get().settingsTab }),
   selectProject: (id) => {
     set({ projectId: id, projectOpen: !!id, chatId: null, runId: null, filePath: null, page: null, view: id ? "chat" : "dashboard" });
@@ -92,7 +107,7 @@ export const useApp = create<AppStore>((set, get) => ({
   closeProject: () => set({ projectOpen: false, page: null, view: "dashboard" }),
   // A sub-agent belongs to the chat it was opened from.
   openChat: (chatId) => set((s) => ({ chatId, view: "chat", projectOpen: true, page: s.page?.kind === "agent" && s.chatId !== chatId ? null : s.page })),
-  openRun: (runId) => set({ runId, view: "runs", projectOpen: true }),
+  openRun: (runId) => set((s) => ({ runId, view: "runs", projectOpen: true, runNav: s.runNav + 1 })),
   refreshProjects: async () => {
     const projects = await api.listProjects();
     let { projectId } = get();

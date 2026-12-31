@@ -10,6 +10,11 @@ use std::sync::LazyLock;
 // Tool arguments
 // ---------------------------------------------------------------------------
 
+/// How edit_file is called, for a model that left something out.
+pub const EDIT_FORM: &str = "edit_file needs path and edits, a list with old_text and new_text in every entry, for example: \
+{\"path\": \"src/train.py\", \"edits\": [{\"old_text\": \"lr = 1e-3\", \"new_text\": \"lr = 3e-4\"}]}. \
+old_text is copied from the file exactly as read_file shows it, without the line numbers. To write a whole file, use write_file";
+
 /// Names other agents use for the same tool.
 const TOOL_ALIASES: &[(&str, &str)] = &[
     ("bash", "run_shell"),

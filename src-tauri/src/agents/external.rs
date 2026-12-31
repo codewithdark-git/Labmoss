@@ -496,7 +496,7 @@ pub async fn open_agent_terminal(state: State<'_, SharedState>, id: String, proj
     let script = script_dir.join(format!("{}-{}.cmd", def.id, proj_tag));
     let esc = |p: &Path| p.to_string_lossy().replace('%', "%%");
     let body = format!(
-        "@echo off\r\nchcp 65001 >nul\r\ntitle Labmoss - {name}\r\ncd /d \"{dir}\"\r\ncall \"{exe}\"\r\n",
+        "@echo off\r\nchcp 65001 >nul 2>nul\r\ntitle Labmoss - {name}\r\ncd /d \"{dir}\"\r\ncall \"{exe}\"\r\n",
         name = def.name,
         dir = esc(&dir),
         exe = esc(&exe),

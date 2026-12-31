@@ -10,7 +10,7 @@ export function ChangesView({ rows }: { rows: DiffRow[] }) {
   return (
     <div className="min-w-max pb-4 font-mono text-xs leading-[18px]">
       {rows.map((r, i) => r.kind === "gap" ? (
-        <div key={i} className="my-1 bg-surface-2 px-3 text-[11px] text-fg-subtle">{r.text ? `line ${r.n} · ${r.text}` : `line ${r.n}`}</div>
+        <div key={i} className="my-1 bg-surface-2 px-3 text-micro text-fg-subtle">{r.text ? `line ${r.n} · ${r.text}` : `line ${r.n}`}</div>
       ) : (
         <div key={i} ref={i === at ? first : undefined} className={cn("flex", r.kind === "add" ? "bg-good/10" : r.kind === "del" && "bg-danger/10 text-fg-muted")}>
           <span aria-hidden className="w-12 shrink-0 select-none pr-2 text-right text-fg-subtle">{r.kind === "del" ? "" : r.n}</span>

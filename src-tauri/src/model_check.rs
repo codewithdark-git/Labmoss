@@ -79,18 +79,115 @@ pub fn results(st: &SharedState, provider_id: &str) -> Results {
 
 /// The provider's default model, or one that is known to answer when the default is known not to.
 pub fn default_of(st: &SharedState, p: &Provider) -> Option<String> {
-    pick_default(p, &results(st, &p.id))
+    pick_default(p, &results(st, &p.id), db::now_ms())
 }
 
-fn pick_default(p: &Provider, known: &Results) -> Option<String> {
+fn pick_default(p: &Provider, known: &Results, now: i64) -> Option<String> {
     let own = p.default_model.clone().filter(|m| !m.trim().is_empty())?;
-    if known.get(&own).is_none_or(|s| s.ok) {
+    // A failure from long ago is worth another try: a provider that is not checked by itself would never get one.
+    if known.get(&own).is_none_or(|s| !still_down(s, now)) {
         return Some(own);
     }
     let mut good: Vec<&String> = p.models.iter().filter(|m| !not_for_chat(m) && known.get(*m).is_some_and(|s| s.ok && s.tools != Some(false))).collect();
     // Models Labmoss knows the limits of come first: they are the common, capable ones.
     good.sort_by_key(|m| g::lookup_limits(m).is_none());
     Some(good.first().map(|m| m.to_string()).unwrap_or(own))
+}
+
+/// Another model answers instead of the chosen one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Swap {
+    pub from: String,
+    pub to: String,
+    /// "is not responding"
+    pub because: String,
+    /// What the provider said, or what is known from before.
+    pub said: String,
+}
+
+fn short(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
+}
+
+impl Swap {
+    pub fn title(&self) -> String {
+        format!("Using {} because {} {}", short(&self.to), short(&self.from), self.because)
+    }
+
+    /// The line in the answer. The model never sees it.
+    pub fn notice(&self) -> db::Part {
+        let said = self.said.trim();
+        let end = if said.is_empty() || said.ends_with(['.', '!', '?']) { "" } else { "." };
+        db::Part::Notice {
+            run_id: None,
+            kind: "model".into(),
+            title: self.title(),
+            detail: format!("This answer was written by {}.\n{} {}.{}{said}{end}", self.to, self.from, self.because, if said.is_empty() { "" } else { " " }),
+        }
+    }
+}
+
+/// "270b" in "nemotron-ultra-270b": a rough order of how capable models are.
+fn size(model: &str) -> u32 {
+    let m = model.to_ascii_lowercase();
+    m.split(|c: char| !c.is_ascii_alphanumeric()).filter_map(|w| w.strip_suffix('b')?.trim_start_matches('a').parse::<u32>().ok()).filter(|n| *n < 5000).max().unwrap_or(0)
+}
+
+/// Whether a failure that was noted still counts.
+fn still_down(s: &ModelStatus, now: i64) -> bool {
+    !s.ok && now - s.checked_at < if s.temporary { RETRY_DOWN_MS } else { RETRY_FAILED_MS }
+}
+
+/// The model that goes on when `tried` have failed: the default one, else the largest that is known to answer
+/// and to take tools. Only from the same provider, so nothing is sent or paid elsewhere.
+fn next_model(p: &Provider, known: &Results, tried: &[String], now: i64) -> Option<String> {
+    let free = |m: &String| !m.trim().is_empty() && !tried.contains(m) && !not_for_chat(m);
+    let no_tools = |m: &String| known.get(m).is_some_and(|s| s.tools == Some(false));
+    if let Some(d) = p.default_model.as_ref().filter(|m| free(m) && !no_tools(m) && !known.get(*m).is_some_and(|s| still_down(s, now))) {
+        return Some(d.clone());
+    }
+    let mut good: Vec<&String> = p.models.iter().filter(|m| free(m) && !no_tools(m) && known.get(*m).is_some_and(|s| s.ok)).collect();
+    good.sort_by_key(|m| (g::lookup_limits(m).is_none(), std::cmp::Reverse(size(m))));
+    good.first().map(|m| m.to_string())
+}
+
+/// What to do about a model that just failed: note it, and name the one that goes on.
+pub fn replace(st: &SharedState, p: &Provider, model: &str, tried: &[String], e: &llm::ModelDown) -> Option<Swap> {
+    if e.why == llm::DownWhy::Silent {
+        store(st, &p.id, model, fails("Not responding", true));
+    }
+    let because = match e.why {
+        llm::DownWhy::Silent => "is not responding",
+        llm::DownWhy::Busy => "is taking no more requests right now",
+        llm::DownWhy::Gone => "is not available on your account",
+    };
+    let to = next_model(p, &results(st, &p.id), tried, db::now_ms())?;
+    Some(Swap { from: model.to_string(), to, because: because.into(), said: e.message.clone() })
+}
+
+/// The model a turn starts with. `chosen`: the chat's own; None: the provider's default. A chosen model that
+/// failed a moment ago is not waited for again, and a default that does not work is replaced, both openly.
+fn first_model(p: &Provider, known: &Results, chosen: Option<&str>, now: i64) -> Option<(String, Option<Swap>)> {
+    let swap = |from: &str, to: String, s: &ModelStatus| {
+        let because = if s.temporary { "is not responding" } else { "is not available" };
+        let said = s.reason.clone().unwrap_or_default();
+        (to.clone(), Some(Swap { from: from.to_string(), to, because: because.into(), said }))
+    };
+    if let Some(m) = chosen.filter(|m| !m.trim().is_empty()) {
+        let bad = known.get(m).filter(|s| s.temporary && still_down(s, now));
+        let other = bad.and_then(|s| next_model(p, known, &[m.to_string()], now).map(|to| swap(m, to, s)));
+        return Some(other.unwrap_or((m.to_string(), None)));
+    }
+    let own = p.default_model.clone().filter(|m| !m.trim().is_empty())?;
+    let to = pick_default(p, known, now)?;
+    match known.get(&own) {
+        Some(s) if to != own => Some(swap(&own, to, s)),
+        _ => Some((to, None)),
+    }
+}
+
+pub fn for_turn(st: &SharedState, p: &Provider, chosen: Option<&str>) -> Option<(String, Option<Swap>)> {
+    first_model(p, &results(st, &p.id), chosen, db::now_ms())
 }
 
 fn store(st: &SharedState, provider_id: &str, model: &str, status: ModelStatus) {
@@ -315,6 +412,65 @@ mod tests {
         assert!(matches!(classify(401, ""), Verdict::Stop(_)));
     }
 
+    fn provider() -> Provider {
+        serde_json::from_value(json!({
+            "id": "p", "name": "P", "preset": "nim", "baseUrl": "https://x", "defaultModel": "nvidia/default",
+            "models": ["nvidia/default", "a/small-8b", "a/big-120b", "a/notools-400b", "a/unknown-500b", "a/llama-guard-900b"], "hasKey": true, "enabled": true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_failed_model_is_followed_by_one_that_answers() {
+        let p = provider();
+        let now = 100 * FRESH_MS;
+        let s = |ok, temporary, tools, age| ModelStatus { ok, reason: None, checked_at: now - age, temporary, tools };
+        let mut known: Results = [
+            ("a/small-8b".to_string(), s(true, false, Some(true), 1)),
+            ("a/big-120b".to_string(), s(true, false, Some(true), 1)),
+            ("a/notools-400b".to_string(), s(true, false, Some(false), 1)),
+            ("a/llama-guard-900b".to_string(), s(true, false, Some(true), 1)),
+        ]
+        .into();
+        let tried = |l: &[&str]| l.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        // The default first, also when nobody has checked it yet.
+        assert_eq!(next_model(&p, &known, &tried(&["a/unknown-500b"]), now).as_deref(), Some("nvidia/default"));
+        // Then the largest that is known to work with tools.
+        assert_eq!(next_model(&p, &known, &tried(&["nvidia/default"]), now).as_deref(), Some("a/big-120b"));
+        assert_eq!(next_model(&p, &known, &tried(&["nvidia/default", "a/big-120b"]), now).as_deref(), Some("a/small-8b"));
+        assert_eq!(next_model(&p, &known, &tried(&["nvidia/default", "a/big-120b", "a/small-8b"]), now), None);
+        // A default that is known to be down is skipped, until it is worth another try.
+        known.insert("nvidia/default".into(), s(false, true, None, 1000));
+        assert_eq!(next_model(&p, &known, &tried(&["a/x"]), now).as_deref(), Some("a/big-120b"));
+        known.insert("nvidia/default".into(), s(false, true, None, RETRY_DOWN_MS + 1));
+        assert_eq!(next_model(&p, &known, &tried(&["a/x"]), now).as_deref(), Some("nvidia/default"));
+        assert!(size("meta/llama-3.1-405b-instruct") > size("qwen/qwen3-next-80b-a3b") && size("nvidia/default") == 0);
+    }
+
+    #[test]
+    fn a_turn_says_when_another_model_answers() {
+        let p = provider();
+        let now = 100 * FRESH_MS;
+        let bad = |temporary, age| ModelStatus { ok: false, reason: Some("Not responding".into()), checked_at: now - age, temporary, tools: None };
+        let mut known: Results = [("a/big-120b".to_string(), works(Some(true)))].into();
+        assert_eq!(first_model(&p, &known, None, now), Some(("nvidia/default".into(), None)));
+        assert_eq!(first_model(&p, &known, Some("a/small-8b"), now), Some(("a/small-8b".into(), None)));
+        known.insert("nvidia/default".into(), bad(true, 1000));
+        let (m, swap) = first_model(&p, &known, None, now).unwrap();
+        let swap = swap.unwrap();
+        assert_eq!((m.as_str(), swap.title().as_str()), ("a/big-120b", "Using big-120b because default is not responding"));
+        let db::Part::Notice { kind, detail, .. } = swap.notice() else { panic!() };
+        assert!(kind == "model" && detail.contains("a/big-120b") && detail.contains("nvidia/default is not responding. Not responding."), "{detail}");
+        // The chat's own model: only a failure of a moment ago counts.
+        known.insert("a/small-8b".into(), bad(true, 1000));
+        assert_eq!(first_model(&p, &known, Some("a/small-8b"), now).unwrap().0, "a/big-120b");
+        known.insert("a/small-8b".into(), bad(true, RETRY_DOWN_MS + 1));
+        assert_eq!(first_model(&p, &known, Some("a/small-8b"), now).unwrap(), ("a/small-8b".into(), None));
+        // The user picked a model that a check called unfit: it is asked.
+        known.insert("a/small-8b".into(), bad(false, 1000));
+        assert_eq!(first_model(&p, &known, Some("a/small-8b"), now).unwrap(), ("a/small-8b".into(), None));
+    }
+
     #[test]
     fn only_what_is_due_is_asked() {
         let models: Vec<String> = ["acme/new", "meta/llama-3.3-70b-instruct", "nvidia/nv-embed-v1", "a/ok", "a/old", "a/bad"].map(String::from).to_vec();
@@ -338,14 +494,15 @@ mod tests {
         }))
         .unwrap();
         let mut known = Results::new();
-        assert_eq!(pick_default(&p, &known).as_deref(), Some("a/default"));
+        assert_eq!(pick_default(&p, &known, db::now_ms()).as_deref(), Some("a/default"));
         known.insert("a/default".into(), fails("gone", false));
         // Nothing better is known yet.
-        assert_eq!(pick_default(&p, &known).as_deref(), Some("a/default"));
+        assert_eq!(pick_default(&p, &known, db::now_ms()).as_deref(), Some("a/default"));
         known.insert("a/notools".into(), works(Some(false)));
         known.insert("acme/safety-guard".into(), works(Some(true)));
         known.insert("a/good".into(), works(Some(true)));
-        assert_eq!(pick_default(&p, &known).as_deref(), Some("a/good"));
+        assert_eq!(pick_default(&p, &known, db::now_ms()).as_deref(), Some("a/good"));
+        assert_eq!(pick_default(&p, &known, db::now_ms() + RETRY_FAILED_MS + 1).as_deref(), Some("a/default"));
         assert!(not_for_chat("meta/llama-guard-4-12b") && !not_for_chat("meta/llama-3.3-70b-instruct"));
     }
 }

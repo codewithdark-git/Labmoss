@@ -23,10 +23,10 @@ class Whole extends React.Component<{ children: React.ReactNode }, { error: Erro
     if (!error) return this.props.children;
     return (
       <div className="flex h-screen flex-col items-center justify-center gap-3 bg-bg px-8 text-center text-fg">
-        <div className="text-base font-semibold">This page could not be shown</div>
-        <div className="max-w-md text-[13px] text-fg-muted">Your runs and chats are safe: they keep going in the background. Reload to carry on.</div>
-        <pre className="max-h-32 max-w-xl overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2 px-3 py-2 text-left font-mono text-[11px] text-fg-subtle">{String(error.message || error)}</pre>
-        <button type="button" className="h-8 rounded-lg bg-fg px-3 text-[13px] font-medium text-bg transition-transform duration-150 active:scale-[0.97]" onClick={() => window.location.reload()}>Reload</button>
+        <div className="text-title font-semibold">This page could not be shown</div>
+        <div className="max-w-md text-ui text-fg-muted">Your runs and chats are safe: they keep going in the background. Reload to carry on.</div>
+        <pre className="max-h-32 max-w-xl overflow-auto whitespace-pre-wrap rounded-lg bg-surface-2 px-3 py-2 text-left font-mono text-micro text-fg-subtle">{String(error.message || error)}</pre>
+        <button type="button" className="h-8 rounded-lg bg-fg px-3 text-ui font-medium text-bg transition-transform duration-150 active:scale-[0.97]" onClick={() => window.location.reload()}>Reload</button>
       </div>
     );
   }

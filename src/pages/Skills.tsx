@@ -46,12 +46,12 @@ export default function SkillsPage() {
         width={1040}
         actions={
           <>
-            <Button onClick={() => setBrowsing(true)}><Download className="size-3.5" /> Browse and install</Button>
-            <Button variant="primary" onClick={() => setNewSignal((n) => n + 1)}><Plus className="size-3.5" /> {tab === "skills" ? "New skill" : "New sub-agent"}</Button>
+            <IconButton size="sm" label="Browse and install" tipSide="bottom" tipAlign="end" onClick={() => setBrowsing(true)}><Download /></IconButton>
+            <Button size="sm" variant="primary" onClick={() => setNewSignal((n) => n + 1)}><Plus /> {tab === "skills" ? "New skill" : "New sub-agent"}</Button>
           </>
         }
       />
-      <div className="mx-auto w-full max-w-[1040px] shrink-0 px-8">
+      <div className="mx-auto w-full max-w-[1040px] shrink-0 px-6">
         <UnderlineTabs
           value={tab}
           onChange={(t) => { setTab(t); setNewSignal(0); }}
@@ -61,7 +61,7 @@ export default function SkillsPage() {
         />
       </div>
       <div className="lf-page-scroll min-h-0 flex-1 overflow-y-auto">
-        <div key={tab} {...underlineTabPanelProps(TAB_ID, tab)} className="mx-auto max-w-[1040px] space-y-4 px-8 pb-16 pt-5 focus:outline-none">
+        <div key={tab} {...underlineTabPanelProps(TAB_ID, tab)} className="mx-auto max-w-[1040px] space-y-4 px-6 pb-10 pt-5 focus:outline-none">
           <RenamedNotice />
           {tab === "skills"
             ? <SkillsTab key={installed} newSignal={newSignal} />
@@ -218,7 +218,7 @@ function SkillRow({
           onClick={onEdit}
           className={cn(`min-w-0 flex-1 rounded-md text-left transition-opacity duration-150 ${FOCUS_RING}`, !skill.enabled && "opacity-55")}
         >
-          <span className="block truncate font-mono text-[13px] font-medium leading-5 text-fg" title={skill.path}>{skill.name}</span>
+          <span className="block truncate font-mono text-ui font-medium leading-5 text-fg" title={skill.path}>{skill.name}</span>
           <span className="block truncate text-xs leading-4 text-fg-muted" title={skill.description || undefined}>
             {skill.description || <span className="text-fg-subtle">No description</span>}
           </span>
@@ -444,7 +444,7 @@ function AgentRow({ def, onEdit, onChanged }: { def: AgentDef; onEdit: () => voi
           className={`min-w-0 flex-1 rounded-md text-left ${FOCUS_RING}`}
         >
           <span className="flex min-w-0 items-baseline gap-2">
-            <span className="truncate font-mono text-[13px] font-medium leading-5 text-fg" title={def.name}>{def.name}</span>
+            <span className="truncate font-mono text-ui font-medium leading-5 text-fg" title={def.name}>{def.name}</span>
             {def.builtin && <span className="shrink-0 text-xs text-fg-subtle">Built-in</span>}
           </span>
           <span className="block truncate text-xs leading-4 text-fg-muted" title={def.description || undefined}>
@@ -469,7 +469,7 @@ function AgentRow({ def, onEdit, onChanged }: { def: AgentDef; onEdit: () => voi
               </span>
             )}
             {def.tools.length > 0 && (
-              <span className="max-w-[260px] truncate font-mono text-[11px] text-fg-subtle" title={`Tools: ${tools}`}>
+              <span className="max-w-[260px] truncate font-mono text-micro text-fg-subtle" title={`Tools: ${tools}`}>
                 <span className="sr-only">Tools: </span>{tools}
               </span>
             )}
@@ -620,7 +620,7 @@ function AgentEditorModal({
                 <label
                   key={t}
                   className={cn(
-                    "lf-row flex h-7 items-center gap-2 rounded-lg px-2 font-mono text-xs hover:bg-surface-2 focus-within:ring-2 focus-within:ring-accent/45",
+                    "lf-row flex h-7 items-center gap-2 rounded-lg px-2 font-mono text-xs hover:bg-surface-2 focus-within:ring-2 focus-within:ring-ring",
                     on ? "text-fg" : "text-fg-muted",
                     "cursor-pointer",
                   )}

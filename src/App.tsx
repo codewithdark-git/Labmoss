@@ -1,24 +1,40 @@
 import { applyLook, asMode, asPalette } from "./lib/theme";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Companion } from "./components/mission/Companion";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./lib/api";
 import { useApp, type View } from "./lib/store";
 import { startLiveFeeds, useLive } from "./lib/status";
 import { startNotifications } from "./lib/notify";
 import TitleBar from "./components/TitleBar";
 import Sidebar, { SidebarSkeleton } from "./components/Sidebar";
-import Onboarding from "./pages/Onboarding";
-import Settings from "./pages/Settings";
-import ChatPage from "./pages/Chat";
-import RunsPage from "./pages/Runs";
-import LiteraturePage from "./pages/Literature";
 import Dashboard from "./pages/Dashboard";
-import ProjectSettings from "./pages/ProjectSettings";
-import ResearchPage from "./pages/Research";
-import SkillsPage from "./pages/Skills";
 import ProjectDialog from "./components/ProjectDialog";
 import TopBar from "./components/TopBar";
-import RightPanel, { PANEL_TABS } from "./components/RightPanel";
-import { Button, EmptyState } from "./components/ui";
+import { PANEL_TABS, useDrawer } from "./components/panelTabs";
+import { Button, EmptyState, cn } from "./components/ui";
+import { lastPlace, keepPlace } from "./lib/lastPlace";
+import { DRAWER_QUERY } from "./lib/oneplace";
+
+// The first screen brings only its own code. The rest is fetched as soon as that screen stands, so that opening a
+// page never waits for it: chats need the text and code renderer, the side panel the terminal.
+const later = {
+  chat: () => import("./pages/Chat"),
+  panel: () => import("./components/RightPanel"),
+  palette: () => import("./components/CommandPalette"),
+  runs: () => import("./pages/Runs"),
+  research: () => import("./pages/Research"),
+  settings: () => import("./pages/Settings"),
+  project: () => import("./pages/ProjectSettings"),
+  skills: () => import("./pages/Skills"),
+  literature: () => import("./pages/Literature"),
+};
+const ChatPage = lazy(later.chat), RightPanel = lazy(later.panel), CommandPalette = lazy(later.palette);
+const RunsPage = lazy(later.runs), ResearchPage = lazy(later.research), Settings = lazy(later.settings);
+const ProjectSettings = lazy(later.project), SkillsPage = lazy(later.skills), LiteraturePage = lazy(later.literature);
+const Onboarding = lazy(() => import("./pages/Onboarding"));
+async function fetchLater() {
+  for (const get of Object.values(later)) await get().catch(() => { /* asked again when it is opened */ });
+}
 
 const PROJECT_VIEWS: View[] = ["chat", "runs", "research", "project-settings"];
 
@@ -37,7 +53,15 @@ function Workspace() {
   const [ready, setReady] = useState(false);
   const [bootError, setBootError] = useState(false);
   const [newProject, setNewProject] = useState(false);
+  const [palette, setPalette] = useState(false);
   const togglePanel = useApp((s) => s.togglePanel);
+  const drawer = useDrawer();
+
+  useEffect(() => {
+    if (!ready) return;
+    const t = window.setTimeout(() => void fetchLater(), 400);
+    return () => window.clearTimeout(t);
+  }, [ready]);
 
   const boot = useCallback(async () => {
     setBootError(false);
@@ -58,12 +82,19 @@ function Workspace() {
     if (!settings) { setBootError(true); return; }
     applyLook(asMode(settings["ui.theme"]), asPalette(settings["ui.palette"]));
     if (!settings["onboarding.done"]) setView("onboarding");
-    else setView("dashboard");
+    else {
+      const place = lastPlace(useApp.getState().projects.map((p) => p.id));
+      if (place) useApp.setState(place);
+      else setView("dashboard");
+    }
     setReady(true);
   }, [refreshProjects, setView]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { void boot(); }, []);
+
+  // The next start opens where this one was left.
+  useEffect(() => (ready ? useApp.subscribe(keepPlace) : undefined), [ready]);
 
   // Live status + desktop notifications for the whole session.
   useEffect(() => {
@@ -88,6 +119,7 @@ function Workspace() {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const s = useApp.getState();
+      if (e.key.toLowerCase() === "k" && !e.shiftKey && s.view !== "onboarding") { e.preventDefault(); setPalette((o) => !o); return; }
       const inProject = s.projectOpen && !!s.projectId;
       const tab = PANEL_TABS.find((t) => {
         const key = t.shortcut[t.shortcut.length - 1].toLowerCase();
@@ -98,6 +130,21 @@ function Workspace() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [togglePanel]);
+
+  // A small window has no room for the side panel next to a run or a chat: it steps aside, and comes back
+  // with the room. Opening it by hand still works.
+  useEffect(() => {
+    const small = window.matchMedia(DRAWER_QUERY);
+    let away: ReturnType<typeof useApp.getState>["panel"] = null;
+    const fit = () => {
+      const { panel } = useApp.getState();
+      if (small.matches && panel) { away = panel; useApp.setState({ panel: null }); }
+      else if (!small.matches && away) { if (!panel) useApp.setState({ panel: away }); away = null; }
+    };
+    fit();
+    small.addEventListener("change", fit);
+    return () => small.removeEventListener("change", fit);
+  }, []);
 
   // Switching chats inside the chat page keeps the page mounted (it owns the draft and the stream),
   // so the fade is replayed on the element instead of remounting it.
@@ -129,29 +176,32 @@ function Workspace() {
 
   if (view === "onboarding") {
     return (
-      <Onboarding
+      <Suspense><Onboarding
         onDone={async () => {
           await api.setSetting("onboarding.done", true);
           await refreshProjects();
           setView("dashboard");
         }}
-      />
+      /></Suspense>
     );
   }
 
   const hasProject = !!projectId && projects.some((p) => p.id === projectId);
   const inProject = PROJECT_VIEWS.includes(view);
   return (
-    <div className="flex h-full bg-chrome text-fg">
+    <div className="relative flex h-full bg-chrome text-fg">
       <Sidebar onNewProject={() => setNewProject(true)} />
 
-      <div className="mb-2 mr-2 mt-px flex min-w-0 flex-1 flex-col lf-glow overflow-hidden rounded-xl bg-bg shadow-sheet">
+      <div data-perch="panel" className={cn("mb-2 mr-2 mt-px flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-bg shadow-sheet", drawer && "relative")}>
         <TopBar />
         <main
           ref={page}
           key={`${view}:${projectId ?? ""}`}
+          // Under the drawer nothing can be clicked or reached with Tab; the title bar stays in use.
+          inert={drawer}
           className="flex min-h-0 min-w-0 flex-1 animate-lf-fade flex-col"
         >
+          <Suspense>
           {(view === "dashboard" || (inProject && !hasProject)) && <Dashboard onNewProject={() => setNewProject(true)} />}
           {view === "chat" && hasProject && <ChatPage key={projectId} />}
           {view === "runs" && hasProject && <RunsPage key={projectId} />}
@@ -160,11 +210,15 @@ function Workspace() {
           {view === "skills" && <SkillsPage />}
           {view === "literature" && <LiteraturePage />}
           {view === "settings" && <Settings />}
+          </Suspense>
         </main>
+        {drawer && <div aria-hidden className="absolute inset-x-0 bottom-0 top-10 z-20 animate-lf-fade bg-black/20" onClick={() => { const { panel } = useApp.getState(); if (panel) togglePanel(panel); }} />}
       </div>
 
-      <RightPanel />
+      <Suspense><RightPanel /></Suspense>
+      <Companion />
 
+      {palette && <Suspense><CommandPalette onClose={() => setPalette(false)} onNewProject={() => setNewProject(true)} /></Suspense>}
       {newProject && (
         <ProjectDialog
           onClose={() => setNewProject(false)}

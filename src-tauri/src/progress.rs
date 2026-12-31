@@ -122,8 +122,11 @@ pub fn of(run: &Run, log: &str, now: i64) -> Progress {
     let elapsed_ms = run.started_at.map(|s| (run.ended_at.unwrap_or(now) - s).max(0));
     let pos = if matches!(stage, "running" | "finishing" | "done") { position(log) } else { None };
     let from = crate::resume::of(run).map(|(_, s)| s as f64).filter(|_| pos.is_some_and(|p| p.2 == "step"));
-    let base = from.unwrap_or(0.0);
-    let left_ms = match (stage, pos, elapsed_ms) {
+    // After a restart (or what may be one) only the steps since then say how fast it is.
+    let again = run.facts.as_ref().filter(|_| pos.is_some_and(|p| p.2 == "step")).and_then(|f| f.resets.iter().rfind(|r| r.kind != "phase"));
+    let base = again.map(|r| r.to).or(from).unwrap_or(0.0);
+    let spent = again.map(|r| (now - r.t).max(0)).or(elapsed_ms);
+    let left_ms = match (stage, pos, spent) {
         ("running", Some((_, _, _, Some(s))), _) => Some(s * 1000),
         // The first few percent are dominated by startup, so no estimate from them.
         ("running", Some((s, Some(t), _, None)), Some(e)) if s > base && (s - base) / (t - base) >= 0.03 && s <= t => {
@@ -164,7 +167,7 @@ pub fn line(p: &Progress) -> String {
         s.push_str(&format!(", {} so far", dur(e)));
     }
     if let Some(l) = p.left_ms {
-        s.push_str(&format!(", about {} left", dur(l)));
+        s.push_str(&format!(", about {} left (Labmoss's estimate)", dur(l)));
     }
     s
 }
@@ -208,6 +211,17 @@ mod tests {
         let p = of(&r, "::lf:: {\"step\": 1250, \"of\": 2000}\n", 11_000);
         assert_eq!((p.from, p.left_ms), (Some(1000.0), Some(30_000)));
         assert_eq!(of(&r, "::lf:: {\"step\": 1001, \"of\": 2000}\n", 11_000).left_ms, None);
+    }
+
+    #[test]
+    fn a_restart_does_not_count_for_the_time_left() {
+        let mut r = run("running", "local", None);
+        r.facts = Some(crate::run_facts::RunFacts {
+            resets: vec![crate::run_facts::StepReset { from: 900.0, to: 0.0, t: 91_000, kind: "restart".into() }],
+            ..Default::default()
+        });
+        // 250 of 1000 steps in the 10 s since the restart.
+        assert_eq!(of(&r, "::lf:: {\"step\": 250, \"of\": 1000}\n", 101_000).left_ms, Some(30_000));
     }
 
     #[test]

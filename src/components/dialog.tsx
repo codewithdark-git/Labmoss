@@ -40,12 +40,12 @@ export function Modal({
           width ? width.replace(/^max-w-/, "sm:max-w-") : MODAL_WIDTH[size],
         )}
       >
-        <div className="flex shrink-0 items-center justify-between gap-3 pb-1 pl-5 pr-3 pt-4">
-          <DialogTitle className="min-w-0 truncate text-[16px] font-semibold leading-7 text-fg">{title}</DialogTitle>
+        <div className="flex shrink-0 items-center justify-between gap-3 pb-1 pl-4 pr-3 pt-3">
+          <DialogTitle className="min-w-0 truncate text-title font-semibold leading-7 text-fg">{title}</DialogTitle>
           <IconButton label="Close" tip={false} onClick={onClose}><X className="size-4" /></IconButton>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5 pt-3">{children}</div>
-        {footer && <div className="flex shrink-0 items-center justify-end gap-2 px-5 pb-5">{footer}</div>}
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2">{children}</div>
+        {footer && <div className="flex shrink-0 items-center justify-end gap-2 px-4 pb-4">{footer}</div>}
       </DialogContent>
     </Dialog>
   );
@@ -109,7 +109,7 @@ export function ChoiceCard({
     >
       <Icon className={cn("mt-0.5 size-3.5 shrink-0", checked ? "text-accent" : "text-fg-subtle")} aria-hidden />
       <span className="min-w-0">
-        <span className="block text-[13px] font-medium leading-5 text-fg">{label}</span>
+        <span className="block text-ui font-medium leading-5 text-fg">{label}</span>
         <span className="line-clamp-2 block text-xs leading-4 text-fg-muted" title={blurb}>{blurb}</span>
       </span>
     </button>

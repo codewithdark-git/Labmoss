@@ -39,11 +39,11 @@ export function fmtTick(v: number, step: number): string {
 }
 
 /** Keep the first/last point and the min and max of each bucket, in x order. */
-export function downsample(pts: Pt[], max: number): Pt[] {
+export function downsample<T extends Pt>(pts: T[], max: number): T[] {
   if (pts.length <= max) return pts;
   const buckets = Math.max(1, Math.floor((max - 2) / 2));
   const size = (pts.length - 2) / buckets;
-  const out: Pt[] = [pts[0]];
+  const out: T[] = [pts[0]];
   for (let b = 0; b < buckets; b++) {
     const start = 1 + Math.floor(b * size);
     const end = Math.min(pts.length - 1, 1 + Math.floor((b + 1) * size));
@@ -99,7 +99,7 @@ export const CROSSHAIR = { stroke: "var(--chatcn-border-strong)", strokeWidth: 1
 /** Small legend: a dot and a label per series. */
 export function Legend({ items }: { items: { label: string; color: string }[] }) {
   return (
-    <span className="flex shrink-0 items-center gap-3 text-[11px] text-fg-subtle" aria-hidden>
+    <span className="flex shrink-0 items-center gap-3 text-micro text-fg-subtle" aria-hidden>
       {items.map((it) => (
         <span key={it.label} className="inline-flex items-center gap-1.5">
           <span className="size-1.5 rounded-full" style={{ background: it.color }} />
@@ -115,7 +115,7 @@ export function ChartTip({ x, width, children }: { x: number; width: number; chi
   return (
     <div
       role="status"
-      className="tabular pointer-events-none absolute top-0 z-10 flex min-w-32 flex-col gap-1 rounded-chatcn-md bg-chatcn-card px-2.5 py-2 text-[12px] leading-4 text-chatcn-fg shadow-chatcn-md motion-safe:animate-[chatcn-tooltip-in_125ms_var(--chatcn-ease-out)] dark:shadow-chatcn-border"
+      className="tabular pointer-events-none absolute top-0 z-10 flex min-w-32 flex-col gap-1 rounded-chatcn-md bg-chatcn-card px-2.5 py-2 text-xs leading-4 text-chatcn-fg shadow-chatcn-md motion-safe:animate-[chatcn-tooltip-in_125ms_var(--chatcn-ease-out)] dark:shadow-chatcn-border"
       style={x > width / 2 ? { right: width - x + 10 } : { left: x + 10 }}
     >
       {children}

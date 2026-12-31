@@ -1,10 +1,12 @@
 // Several runs next to each other: what each one changed, its results with the best marked, the final
 // value of each metric as chatcn bars (best run in full colour), and every metric as one chart with a
-// line per run.
+// line per run. Settings a script logs (lr, epoch, a swept value) are listed, never ranked.
 import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { api, errText, type MetricPoint, type Run } from "../lib/api";
-import { commandDiffs, lowerIsBetter } from "../lib/sweep";
-import { isTerminalRun, runLabel, RUN_STATUS_TEXT } from "../lib/status";
+import { commandDiffs, isSettingOf, lowerIsBetter } from "../lib/sweep";
+import { buildSeries, currentSegments, healthWord, runTitle, stepRange, type Series } from "../lib/runFacts";
+import { distinctNames } from "../lib/runGroups";
+import { isTerminalRun, RUN_STATUS_TEXT } from "../lib/status";
 import { useApp } from "../lib/store";
 import { Chart } from "@/components/ui/chatcn/chart";
 import { AXIS_TEXT, CHART_PAD as PAD, CROSSHAIR, ChartTip, GRID_LINE, LINE_W, TipRow, downsample, fmtTick, niceStep, ticks, useWidth, type Pt } from "./chart";
@@ -23,7 +25,8 @@ const seriesColor = (i: number) => RUN_COLORS[i % RUN_COLORS.length];
 const H = 180;
 const MAX_POINTS = 400;
 
-interface Line { run: number; pts: Pt[] }
+/** One attempt of one run: a restart begins a new line, and `old` ones are drawn paler. */
+interface Line { run: number; pts: Pt[]; starts: Set<number>; old: boolean }
 
 function Overlay({ metric, lines, names }: { metric: string; lines: Line[]; names: string[] }) {
   const [ref, width] = useWidth<HTMLDivElement>();
@@ -43,7 +46,7 @@ function Overlay({ metric, lines, names }: { metric: string; lines: Line[]; name
     const sy = (y: number) => PAD.t + (1 - (y - y0) / (y1 - y0)) * ih;
     return {
       sx, sy, x0, x1, iw, ystep,
-      paths: lines.map((l) => l.pts.map((p, i) => `${i ? "L" : "M"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join("")),
+      paths: lines.map((l) => l.pts.map((p, i) => `${l.starts.has(i) ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}${l.starts.has(i) ? "h0" : ""}`).join("")),
       xt: ticks(x0, x1, niceStep(x0, x1, Math.max(2, Math.floor(iw / 90)))), yt: ticks(y0, y1, ystep),
     };
   }, [lines, W]);
@@ -51,7 +54,7 @@ function Overlay({ metric, lines, names }: { metric: string; lines: Line[]; name
   const at = useMemo(() => {
     if (hover == null || !g) return null;
     const x = g.x0 + ((hover - PAD.l) / g.iw) * (g.x1 - g.x0);
-    return lines.map((l) => l.pts.reduce<Pt | null>((b, p) => (b == null || Math.abs(p.x - x) < Math.abs(b.x - x) ? p : b), null));
+    return lines.map((l) => l.old ? null : l.pts.reduce<Pt | null>((b, p) => (b == null || Math.abs(p.x - x) < Math.abs(b.x - x) ? p : b), null));
   }, [hover, g, lines]);
   const onMove = (e: MouseEvent<SVGSVGElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -64,7 +67,7 @@ function Overlay({ metric, lines, names }: { metric: string; lines: Line[]; name
         {!g ? <div className="flex items-center text-xs text-fg-subtle" style={{ height: H }}>No values</div> : (
           <svg
             width="100%" height={H} viewBox={`0 0 ${W} ${H}`} role="img" className="block"
-            aria-label={`${metric} of ${lines.length} runs`} onMouseMove={onMove} onMouseLeave={() => setHover(null)}
+            aria-label={`${metric} of ${new Set(lines.map((l) => l.run)).size} runs`} onMouseMove={onMove} onMouseLeave={() => setHover(null)}
           >
             {g.yt.map((t) => (
               <g key={t}>
@@ -73,8 +76,8 @@ function Overlay({ metric, lines, names }: { metric: string; lines: Line[]; name
               </g>
             ))}
             {g.xt.map((t) => <text key={t} x={g.sx(t)} y={H - 6} textAnchor={g.sx(t) > W - PAD.r - 16 ? "end" : "middle"} {...AXIS_TEXT}>{t.toLocaleString()}</text>)}
-            {g.paths.map((d, i) => <path key={lines[i].run} d={d} fill="none" stroke={seriesColor(lines[i].run)} strokeWidth={LINE_W} strokeLinejoin="round" strokeLinecap="round" />)}
-            {lines.map((l, i) => l.pts.length === 1 && <circle key={l.run} cx={g.sx(l.pts[0].x)} cy={g.sy(l.pts[0].y)} r={3} fill={seriesColor(lines[i].run)} />)}
+            {g.paths.map((d, i) => <path key={i} d={d} opacity={lines[i].old ? 0.35 : 1} fill="none" stroke={seriesColor(lines[i].run)} strokeWidth={LINE_W} strokeLinejoin="round" strokeLinecap="round" />)}
+            {lines.map((l, i) => l.pts.length === 1 && <circle key={i} cx={g.sx(l.pts[0].x)} cy={g.sy(l.pts[0].y)} r={3} fill={seriesColor(lines[i].run)} />)}
             {hover != null && <line x1={hover} x2={hover} y1={PAD.t} y2={H - PAD.b} {...CROSSHAIR} />}
             {at?.map((p, i) => p && <circle key={lines[i].run} cx={g.sx(p.x)} cy={g.sy(p.y)} r={3.5} fill={seriesColor(lines[i].run)} stroke="var(--chatcn-card)" strokeWidth={2} />)}
           </svg>
@@ -89,13 +92,15 @@ function Overlay({ metric, lines, names }: { metric: string; lines: Line[]; name
   );
 }
 
-/** Points of one metric of one run, by step when it has steps. */
-function line(points: MetricPoint[], key: string): Pt[] {
-  const own = points.filter((p) => p.key === key && Number.isFinite(p.value));
-  const stepped = own.every((p) => Number.isFinite(p.step)) && new Set(own.map((p) => p.step)).size > 1;
-  const pts = own.map((p, i) => ({ x: stepped ? p.step : i, y: p.value }));
-  if (stepped) pts.sort((a, b) => a.x - b.x);
-  return downsample(pts, MAX_POINTS);
+/** The lines of one metric of one run: a new one after each restart, broken where values were invalid. */
+function linesOf(s: Series, run: number): Line[] {
+  const now = currentSegments(s.segments);
+  const pieces = s.segments.reduce((n, g) => n + g.pieces.length, 0);
+  return s.segments.map((g, i) => {
+    const pts: Pt[] = [], starts = new Set<number>();
+    for (const p of g.pieces) { starts.add(pts.length); pts.push(...downsample(p, Math.max(24, Math.floor(MAX_POINTS / pieces)))); }
+    return { run, pts, starts, old: !now[i] };
+  });
 }
 
 /** Category names must be unique for the chart; repeated run names get their place in the list. */
@@ -156,7 +161,7 @@ export default function CompareRuns({ runs }: { runs: Run[] }) {
   }, [stamp]);
 
   const diffs = useMemo(() => commandDiffs(runs.map((r) => r.command)), [runs]);
-  const names = runs.map((r, i) => runLabel(r) || diffs[i] || r.command);
+  const names = useMemo(() => distinctNames(runs), [runs]);
   const loaded = runs.every((r) => points[r.id]);
   const metrics = useMemo(() => {
     const keys = new Set<string>();
@@ -166,36 +171,42 @@ export default function CompareRuns({ runs }: { runs: Run[] }) {
     }
     return [...keys].sort(metricOrder);
   }, [runs, points]);
+  const curves = useMemo(() => runs.map((r) => new Map(buildSeries([{ points: points[r.id] ?? [], resets: r.facts?.resets }]).map((s) => [s.key, s]))), [runs, points]);
   /** Last and best value of a metric in a run. */
-  const cell = (r: Run, k: string) => {
-    const v = (points[r.id] ?? []).filter((p) => p.key === k && Number.isFinite(p.value)).map((p) => p.value);
-    const last = v.length ? v[v.length - 1] : typeof r.metrics?.[k] === "number" && Number.isFinite(r.metrics[k]) ? r.metrics[k] : null;
-    const best = v.length ? (lowerIsBetter(k) ? Math.min(...v) : Math.max(...v)) : last;
-    return { last, best };
+  const cell = (r: Run, i: number, k: string) => {
+    const s = curves[i].get(k);
+    const last = s?.last ?? (typeof r.metrics?.[k] === "number" && Number.isFinite(r.metrics[k]) ? r.metrics[k] : null);
+    return { last, best: (lowerIsBetter(k) ? s?.min : s?.max) ?? last };
   };
+  const commands = runs.map((r) => r.command);
   const table = metrics.map((k) => {
-    const cells = runs.map((r) => cell(r, k));
+    // More or less of a setting is not better, so it has no winner.
+    if (isSettingOf(k, commands)) return { k, setting: true, cells: runs.map((r, i) => ({ last: cell(r, i, k).last, best: null })), top: null };
+    const cells = runs.map((r, i) => cell(r, i, k));
     const bests = cells.map((c) => c.best).filter((b): b is number => b != null);
     // A tie of every run has no winner.
     const top = new Set(bests).size > 1 ? (lowerIsBetter(k) ? Math.min(...bests) : Math.max(...bests)) : null;
-    return { k, cells, top };
-  });
+    return { k, setting: false, cells, top };
+  }).sort((a, b) => Number(a.setting) - Number(b.setting));
   const shown = table.slice(0, 8);
+  const results = shown.filter((m) => !m.setting);
 
   return (
-    <div className="lf-page-scroll min-h-0 flex-1 animate-lf-fade space-y-8 overflow-y-auto px-6 pb-16 pt-1">
+    <div className="lf-page-scroll min-h-0 flex-1 animate-lf-fade space-y-6 overflow-y-auto px-[max(1.5rem,calc(50%-33.5rem))] pb-10 pt-1">
       <section>
         <SectionHeader title={`${runs.length} runs compared`} />
         <ErrorNote error={error} />
         <div className="overflow-x-auto">
-          <table className="w-full min-w-max border-separate border-spacing-0 text-[13px]">
+          <table className="w-full min-w-max border-separate border-spacing-0 text-ui">
             <thead>
               <tr className="text-left text-xs text-fg-subtle">
                 <th className="h-8 pr-4 font-medium">Run</th>
                 <th className="h-8 pr-4 font-medium">What differs</th>
                 <th className="h-8 pr-4 font-medium">Took</th>
                 {shown.map((m) => (
-                  <th key={m.k} className="h-8 pl-4 text-right font-mono font-normal" title={`${m.k}: last value, with the ${lowerIsBetter(m.k) ? "lowest" : "highest"} below when it differs`}>{m.k}</th>
+                  <th key={m.k} className="h-8 pl-4 text-right font-mono font-normal" title={m.setting ? `${m.k}: a setting, as last logged` : `${m.k}: last value, with the ${lowerIsBetter(m.k) ? "lowest" : "highest"} below when it differs`}>
+                    {m.k}{m.setting && <span className="block font-sans text-micro leading-3 text-fg-subtle">setting</span>}
+                  </th>
                 ))}
               </tr>
             </thead>
@@ -205,13 +216,14 @@ export default function CompareRuns({ runs }: { runs: Run[] }) {
                   <tr key={r.id} className="align-top">
                     <td className="max-w-64 border-t border-border py-2 pr-4">
                       <button
-                        type="button" title={`Open ${r.command}`} onClick={() => useApp.getState().openRun(r.id)}
-                        className={cn("flex max-w-full items-center gap-2 rounded text-left text-fg hover:underline", FOCUS_RING)}
+                        type="button" title={`Open ${runTitle(r)}: ${r.command}`} onClick={() => useApp.getState().openRun(r.id)}
+                        className={cn("-my-0.5 flex min-h-6 max-w-full items-center gap-2 rounded text-left text-fg hover:underline", FOCUS_RING)}
                       >
                         <span aria-hidden className="size-2 shrink-0 rounded-full" style={{ background: seriesColor(i) }} />
-                        <span className="truncate">{runLabel(r) || r.id}</span>
+                        <span className="truncate">{names[i]}</span>
                       </button>
-                      <span className="flex items-center gap-1.5 pl-4 text-xs text-fg-subtle"><Dot tone={toneOf(r)} pulse={r.status === "running"} />{RUN_STATUS_TEXT[r.status] ?? r.status}</span>
+                      <span className="flex items-center gap-1.5 pl-4 text-xs text-fg-subtle"><Dot tone={toneOf(r)} pulse={r.status === "running"} />{RUN_STATUS_TEXT[r.status] ?? r.status}{healthWord(r.facts) && <span className="text-warn"> · {healthWord(r.facts)}</span>}</span>
+                      {stepRange(r) && <span className="tabular block pl-4 text-xs text-fg-subtle">{stepRange(r)}</span>}
                     </td>
                     <td className="max-w-72 border-t border-border py-2 pr-4 font-mono text-xs text-fg-muted [overflow-wrap:anywhere]">{diffs[i] || <span className="font-sans text-fg-subtle">Same command</span>}</td>
                     <td className="tabular whitespace-nowrap border-t border-border py-2 pr-4 text-xs text-fg-muted">{r.startedAt ? formatDuration(r.startedAt, r.endedAt ?? undefined) : "–"}</td>
@@ -223,7 +235,7 @@ export default function CompareRuns({ runs }: { runs: Run[] }) {
                           {!loaded && c.last == null ? <Skeleton className="ml-auto h-3 w-10" /> : c.last == null ? <span className="text-fg-subtle">–</span> : (
                             <>
                               <span className={wins ? "font-semibold text-good" : "text-fg"} title={wins ? "Best of these runs" : undefined}>{fmtMetric(c.last)}</span>
-                              {c.best != null && c.best !== c.last && <span className="block text-[11px] text-fg-subtle">{lowerIsBetter(m.k) ? "min" : "max"} {fmtMetric(c.best)}</span>}
+                              {c.best != null && c.best !== c.last && <span className="block text-micro text-fg-subtle">{lowerIsBetter(m.k) ? "min" : "max"} {fmtMetric(c.best)}</span>}
                             </>
                           )}
                         </td>
@@ -238,11 +250,11 @@ export default function CompareRuns({ runs }: { runs: Run[] }) {
         {table.length > shown.length && <p className="pt-2 text-xs text-fg-subtle">{table.length - shown.length} more metrics are in the charts below.</p>}
         {loaded && !metrics.length && <p className="pt-3 text-xs text-fg-subtle">None of these runs reported metrics.</p>}
       </section>
-      {loaded && shown.some((m) => m.cells.filter((c) => c.last != null).length > 1) && (
+      {loaded && results.some((m) => m.cells.filter((c) => c.last != null).length > 1) && (
         <section>
           <SectionHeader title="Final values" description="The last value each run reported. The best run is drawn in full colour." />
           <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(360px, 100%), 1fr))" }}>
-            {shown.map((m) => <FinalBars key={m.k} metric={m.k} names={names} values={m.cells.map((c) => c.last)} />)}
+            {results.map((m) => <FinalBars key={m.k} metric={m.k} names={names} values={m.cells.map((c) => c.last)} />)}
           </div>
         </section>
       )}
@@ -250,8 +262,8 @@ export default function CompareRuns({ runs }: { runs: Run[] }) {
         <section>
           <SectionHeader title="Curves" />
           <div className="grid gap-x-8 gap-y-6" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(320px, 100%), 1fr))" }}>
-            {metrics.map((k) => {
-              const lines = runs.map((r, i) => ({ run: i, pts: line(points[r.id] ?? [], k) })).filter((l) => l.pts.length);
+            {table.map(({ k }) => {
+              const lines = curves.flatMap((c, i) => { const s = c.get(k); return s ? linesOf(s, i) : []; });
               return lines.length ? <Overlay key={k} metric={k} lines={lines} names={names} /> : null;
             })}
           </div>

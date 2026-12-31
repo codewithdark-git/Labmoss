@@ -1,11 +1,13 @@
 // What a tool part means for the transcript: its title words, its chatcn display state, its timing,
 // and the shapes the chatcn renderers take (diff lines, code matches, sub-agent steps). Pure apart
 // from the client-side timing maps.
+import type { Part } from "../../lib/api";
 import type { ToolDisplayState } from "@/lib/chatcn-types";
 import { diffLines, type DiffLine } from "@/components/ui/chatcn/tool-file-edit";
 import type { CodeMatch } from "@/components/ui/chatcn/tool-search-code";
 import { editPairs, isEdit, isRead, isShell, type ToolPart } from "../../lib/steps";
 import { backendLabel } from "../../lib/labels";
+import { turnChange, type FileEdit, type LineCount } from "../../lib/turnChanges";
 
 export function parseInput(input: string): unknown {
   try { return JSON.parse(input); } catch { return input; }
@@ -73,9 +75,10 @@ export function describeTool(name: string, input: string, running: boolean): [st
       const where = backendLabel(str("backend"), true);
       return [ing("Launching a run", "Launched a run") + (where ? ` on ${where}` : ""), str("note") || str("command")];
     }
+    case "continue_run": return [ing("Continuing run", "Continued run"), str("run_id")];
     case "run_status": return ["Checked run", str("run_id") || "latest runs"];
     case "compare_runs": return [ing("Comparing runs", "Compared runs"), Array.isArray(o.run_ids) ? `${o.run_ids.length} runs` : "latest finished runs"];
-    case "wait_for_run": return ["Waiting for run", str("run_id")];
+    case "wait_for_run": return [ing("Waiting for run", "Waited for run"), str("run_id")];
     case "update_plan": return ["Updated the plan", ""];
     case "delegate": return [`${(str("agent") || "sub-agent").replace(/^./, (c) => c.toUpperCase())} sub-agent`, oneLine(str("task"), 90)];
     case "use_skill": return [ing("Loading skill", "Loaded skill"), str("name") + (str("file") ? ` / ${str("file")}` : "")];
@@ -214,6 +217,29 @@ function computeEdit(part: ToolPart) {
   const additions = lines.filter((l) => l.type === "add").length;
   const deletions = lines.filter((l) => l.type === "remove").length;
   return { path: pathOf(part), isWrite, content: isWrite ? content : undefined, pairs, lines, additions, deletions };
+}
+
+/** write_file made a new file; the line may follow the one about a syntax error. */
+export const madeFile = (part: ToolPart) => /(^|\n)Created /.test(part.output ?? "");
+
+/** Lines each file gained and lost over one answer, first state to last. A whole file it read first makes that exact. */
+export function turnCounts(parts: Part[]): Map<string, LineCount> {
+  const known = new Map<string, string>();
+  const edits = new Map<string, FileEdit[]>();
+  for (const p of parts) {
+    if (p.type !== "tool" || p.status !== "done") continue;
+    const path = normPath(pathOf(p));
+    if (!path) continue;
+    if (isRead(p.name) && !edits.has(path)) {
+      const r = readOf(p);
+      const whole = r.code?.startLine === 1 && !r.range && (p.output ?? "").replace(/\n$/, "").split("\n").every((l) => /^\s*\d+\t/.test(l));
+      if (whole) known.set(path, r.code!.text); else known.delete(path);
+    } else if (isEdit(p.name)) {
+      const e = editOf(p);
+      edits.set(path, [...(edits.get(path) ?? []), e.isWrite ? { content: e.content ?? "", created: madeFile(p) } : { pairs: e.pairs }]);
+    }
+  }
+  return new Map([...edits].map(([path, list]) => [path, turnChange(list, known.get(path))]));
 }
 
 /** search_files output, "path:line: text" per match, as chatcn code matches. */

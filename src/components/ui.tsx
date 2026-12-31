@@ -1,9 +1,11 @@
 // Shared UI kit. Pages must use these instead of ad-hoc styling so the app looks consistent.
 // Every primitive merges `className` last through `cn`, so a caller's class wins over the base one
 // (no "!" needed). See internal/DESIGN.md §5 for when to use each one.
+import { Moss } from "./mission/Presence";
 import clsx, { type ClassValue } from "clsx";
 import { Check, ChevronDown, Eye, EyeOff, Loader2, TriangleAlert } from "lucide-react";
-import { Children, Fragment, forwardRef, isValidElement, useEffect, useId, useRef, useState } from "react";
+import { Children, Fragment, forwardRef, isValidElement, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Select as RadixSelect } from "radix-ui";
 import { motion, useReducedMotion } from "motion/react";
 import { Switch as UiSwitch } from "./ui/switch";
@@ -27,7 +29,7 @@ const GROUPS: [string, RegExp][] = [
   ["rounded", /^rounded(-(none|xs|sm|md|lg|xl|2xl|3xl|full|\[[^\]]+\]))?$/],
   ["text-align", /^text-(left|center|right|justify|start|end)$/],
   ["text-wrap", /^text-(wrap|nowrap|balance|pretty|ellipsis|clip)$/],
-  ["text-size", /^text-(xs|sm|base|lg|xl|\dxl|\[[\d.]+(px|rem|em)\])(\/.+)?$/],
+  ["text-size", /^text-(micro|ui|read|title|page|xs|sm|base|lg|xl|\dxl|\[[\d.]+(px|rem|em)\])(\/.+)?$/],
   ["text-color", /^text-/],
   ["bg", /^bg-(?!clip-|origin-|repeat|no-repeat|fixed|local|scroll|cover|contain|center|top|bottom|left|right)/],
   ["font-weight", /^font-(thin|extralight|light|normal|medium|semibold|bold|extrabold|black)$/],
@@ -86,7 +88,7 @@ export function cn(...inputs: ClassValue[]): string {
 }
 
 /** Keyboard focus ring for every custom clickable (buttons, rows, links). */
-export const FOCUS_RING = "focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/45";
+export const FOCUS_RING = "focus:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 /**
  * Secondary row action that stays hidden until its row (a `group`) is hovered or holds focus (DESIGN §5
  * Row actions). Button and IconButton already transition opacity; add `transition-opacity` elsewhere.
@@ -98,7 +100,8 @@ const hasWidth = (c?: string) => /(^|\s)w-/.test(c ?? "");
 
 export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: "primary" | "secondary" | "ghost" | "danger";
-  size?: "sm" | "md";
+  /** sm 24 in rows and panels, md 28 (the usual one), lg 32 for the one action of a dialog or an empty page. */
+  size?: "sm" | "md" | "lg";
   /** Danger tone for ghost and secondary buttons (red text, red hover). `variant="danger"` is the tinted red button. */
   tone?: "default" | "danger";
   loading?: boolean;
@@ -122,10 +125,10 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={cn(
-        "inline-flex select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-lg font-medium [&_svg]:shrink-0",
+        "inline-flex select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-medium [&_svg]:shrink-0",
         "transition-[background-color,color,box-shadow,opacity,transform] duration-150 ease-out active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45",
         FOCUS_RING,
-        size === "sm" ? "h-7 px-2.5 text-xs [&_svg]:size-3.5" : "h-8 px-3 text-[13px] [&_svg]:size-4",
+        size === "sm" ? "h-6 px-2 text-xs [&_svg]:size-3.5" : size === "lg" ? "h-8 px-3 text-ui [&_svg]:size-4" : "h-7 px-2.5 text-xs [&_svg]:size-3.5",
         variant === "primary" && "bg-fg text-bg shadow-[0_1px_2px_rgb(0_0_0/0.18)] hover:bg-fg/85",
         variant === "secondary" && "bg-surface shadow-[0_0_0_1px_var(--lf-border-strong),0_1px_2px_rgb(0_0_0/0.05)]",
         variant === "secondary" && (danger ? "text-danger hover:bg-danger/10" : "text-fg hover:bg-surface-2"),
@@ -171,9 +174,9 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
       aria-label={label}
       {...rest}
       className={cn(
-        "inline-flex shrink-0 items-center justify-center rounded-lg transition-[background-color,color,opacity,transform] duration-150 ease-out active:scale-[0.94] disabled:pointer-events-none disabled:opacity-40",
+        "inline-flex shrink-0 items-center justify-center rounded-md transition-[background-color,color,opacity,transform] duration-150 ease-out active:scale-[0.94] disabled:pointer-events-none disabled:opacity-40",
         FOCUS_RING,
-        size === "sm" ? "size-6 rounded-md [&_svg]:size-3.5" : "size-7",
+        size === "sm" ? "size-6 [&_svg]:size-3.5" : "size-7 [&_svg]:size-4",
         active ? "bg-surface-2 text-fg"
           : tone === "danger" ? "text-fg-muted hover:bg-danger/10 hover:text-danger"
             : "text-fg-muted hover:bg-surface-2 hover:text-fg",
@@ -229,7 +232,7 @@ export function Kbd({ children, className, tone = "default" }: { children: React
   return (
     <kbd
       className={cn(
-        "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-md px-1 font-sans text-[11px] font-medium leading-none",
+        "inline-flex h-4 min-w-4 items-center justify-center rounded-md px-1 font-sans text-micro font-medium leading-none",
         tone === "inverse" ? "bg-bg/20 text-bg" : "bg-surface-2 text-fg-muted shadow-[inset_0_-1px_0_var(--lf-border-strong)]",
         className,
       )}
@@ -243,7 +246,7 @@ export function Kbd({ children, className, tone = "default" }: { children: React
 
 /** Shared look of Input, Select and Textarea, disabled state included. */
 const FIELD_BASE =
-  "rounded-lg border border-border-strong bg-surface text-[13px] text-fg placeholder:text-fg-subtle transition-[border-color,box-shadow] duration-150 hover:border-fg-subtle/50 focus:outline-none focus:border-accent/60 focus:ring-3 focus:ring-accent/15 disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-fg-muted disabled:opacity-60";
+  "rounded-md border border-border-strong bg-surface text-ui text-fg placeholder:text-fg-subtle transition-[border-color,box-shadow] duration-150 hover:border-fg-subtle/50 focus:outline-none focus:border-accent focus:ring-3 focus:ring-accent/15 disabled:cursor-not-allowed disabled:bg-surface-2 disabled:text-fg-muted disabled:opacity-60";
 /**
  * Read-only look for Input and Textarea. Not on Select: a <select> always matches :read-only, so the
  * variant would grey out every select.
@@ -251,7 +254,7 @@ const FIELD_BASE =
 const FIELD_READONLY = "read-only:bg-surface-2 read-only:text-fg-muted read-only:focus:ring-0 read-only:focus:border-border-strong";
 
 export type InputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "size"> & {
-  /** md: h-8 (page forms and page search). sm: h-7 (panel and sidebar search). */
+  /** md: 28px (forms and page search). sm: 24px (panel and sidebar search). */
   size?: "sm" | "md";
   /** Content inside the left edge, usually a 14px icon (pointer-events off). */
   leading?: ReactNode;
@@ -274,10 +277,10 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       className={cn(
         FIELD_BASE,
         FIELD_READONLY,
-        sm ? "h-7 px-2" : "h-8 px-2.5",
+        sm ? "h-6 px-2 text-xs" : "h-7 px-2",
         !hasWidth(className) && "w-full",
-        leading != null && (sm ? "pl-7" : "pl-8"),
-        trailing != null && (sm ? "pr-7" : "pr-8"),
+        leading != null && "pl-7",
+        trailing != null && "pr-7",
         className,
       )}
     />
@@ -286,7 +289,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   return (
     <div className={cn("relative inline-flex min-w-0 items-center", !hasWidth(className) && !hasWidth(wrapperClassName) && "w-full", wrapperClassName)}>
       {leading != null && (
-        <span aria-hidden className={cn("pointer-events-none absolute top-1/2 flex -translate-y-1/2 items-center text-fg-subtle [&_svg]:size-3.5", sm ? "left-2" : "left-2.5")}>
+        <span aria-hidden className={cn("pointer-events-none absolute top-1/2 flex -translate-y-1/2 items-center text-fg-subtle [&_svg]:size-3.5", "left-2")}>
           {leading}
         </span>
       )}
@@ -297,7 +300,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
 });
 
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement>>(function Textarea({ className, ...rest }, ref) {
-  return <textarea ref={ref} {...rest} className={cn(FIELD_BASE, FIELD_READONLY, "w-full px-2.5 py-2 leading-relaxed", className)} />;
+  return <textarea ref={ref} {...rest} className={cn(FIELD_BASE, FIELD_READONLY, "w-full px-2 py-1.5 leading-relaxed", className)} />;
 });
 
 type SelectOption = { value: string; label: ReactNode; disabled: boolean; group?: string; groupKey?: number };
@@ -352,7 +355,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
       key={`${o.value}:${i}`}
       value={o.disabled && !o.value ? `\u0000disabled${i}` : enc(o.value)}
       disabled={o.disabled}
-      className="relative flex min-h-7 cursor-default select-none items-center rounded-md py-1 pl-7 pr-2 text-[13px] text-fg outline-none data-[disabled]:opacity-50 data-[highlighted]:bg-surface-2"
+      className="relative flex min-h-7 cursor-default select-none items-center rounded-md py-1 pl-7 pr-2 text-ui text-fg outline-none data-[disabled]:opacity-50 data-[highlighted]:bg-surface-2"
     >
       <RadixSelect.ItemIndicator className="absolute left-2 inline-flex">
         <Check className="size-3.5" aria-hidden />
@@ -380,7 +383,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
         className={cn(
           FIELD_BASE,
           // Tailwind v4 scale-* sets the `scale` property, so that is what the press transition names.
-          "inline-flex h-8 min-w-0 items-center justify-between gap-2 px-2.5 text-left active:scale-[0.99] [transition-property:border-color,box-shadow,scale]",
+          "inline-flex h-7 min-w-0 items-center justify-between gap-2 px-2 text-left active:scale-[0.99] [transition-property:border-color,box-shadow,scale]",
           !hasWidth(className) && "w-full",
           className,
         )}
@@ -409,7 +412,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
             {groups.map((g, gi) =>
               g.name === undefined ? g.items.map((o, i) => item(o, gi * 1000 + i)) : (
                 <RadixSelect.Group key={`g${gi}`}>
-                  <RadixSelect.Label className="px-2 pb-1 pt-2 text-[11px] font-medium text-fg-subtle">{g.name}</RadixSelect.Label>
+                  <RadixSelect.Label className="px-2 pb-1 pt-2 text-micro font-medium text-fg-subtle">{g.name}</RadixSelect.Label>
                   {g.items.map((o, i) => item(o, gi * 1000 + i))}
                 </RadixSelect.Group>
               ))}
@@ -441,7 +444,7 @@ export function SecretInput({ className, ...rest }: Omit<InputProps, "type" | "t
 export function Field({ label, hint, children, className }: { label: string; hint?: ReactNode; children: ReactNode; className?: string }) {
   return (
     <label className={cn("block space-y-1.5", className)}>
-      <span className="text-xs font-medium text-fg-muted">{label}</span>
+      <span className="block text-xs font-medium text-fg-muted">{label}</span>
       {children}
       {hint && <span className="block text-xs text-fg-subtle">{hint}</span>}
     </label>
@@ -582,7 +585,7 @@ export function UnderlineTabs<T extends string>({
             tabIndex={on ? 0 : -1}
             onClick={() => onChange(t.id)}
             className={cn(
-              "relative inline-flex h-8 items-center gap-1.5 rounded-md text-[13px] font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45",
+              "relative inline-flex h-8 items-center gap-1.5 rounded-md text-ui font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45",
               FOCUS_RING,
               on ? "text-fg" : "text-fg-muted hover:text-fg",
             )}
@@ -726,12 +729,12 @@ export function InlineConfirm({
     >
       {row ? (
         <span className="flex min-w-0 items-baseline gap-2">
-          <span id={`${id}-q`} className="whitespace-nowrap text-[13px] font-medium text-fg">{question}</span>
+          <span id={`${id}-q`} className="whitespace-nowrap text-ui font-medium text-fg">{question}</span>
           {consequence && <span id={`${id}-c`} className="truncate text-xs text-fg-subtle">{consequence}</span>}
         </span>
       ) : (
         <div className="min-w-0 flex-1">
-          <span id={`${id}-q`} className="block truncate text-[13px] font-medium leading-5 text-fg" title={question}>{question}</span>
+          <span id={`${id}-q`} className="block truncate text-ui font-medium leading-5 text-fg" title={question}>{question}</span>
           {consequence && <span id={`${id}-c`} className="block text-xs leading-snug text-fg-subtle">{consequence}</span>}
         </div>
       )}
@@ -761,7 +764,7 @@ export function RelTime({ ms, now, className }: { ms?: number | null; now?: numb
   if (!ms) return null;
   const d = new Date(ms);
   return (
-    <time dateTime={d.toISOString()} title={d.toLocaleString()} className={cn("tabular min-w-7 shrink-0 text-right text-[11px] text-fg-subtle", className)}>
+    <time dateTime={d.toISOString()} title={d.toLocaleString()} className={cn("tabular min-w-7 shrink-0 text-right text-micro text-fg-subtle", className)}>
       {shortAgo(ms, now ?? Date.now())}
     </time>
   );
@@ -886,7 +889,8 @@ export function EmptyState({
         className,
       )}
     >
-      <div className="text-[13px] font-medium text-fg">{title}</div>
+      {!start && !compact && <Moss mood="rest" className="mb-2 size-12" />}
+      <div className="text-ui font-medium text-fg">{title}</div>
       {children && <div className={cn("text-xs leading-relaxed text-fg-muted", start ? "max-w-[680px]" : "max-w-md")}>{children}</div>}
       {action && <div className={start ? "pt-2" : "mt-2"}>{action}</div>}
     </div>
@@ -900,30 +904,30 @@ export function Skeleton({ className }: { className?: string }) {
 // ---------- layout ----------
 
 const PAGE_WIDTH = { 680: "max-w-[680px]", 760: "max-w-[760px]", 960: "max-w-[960px]", 1040: "max-w-[1040px]" } as const;
+/** Where the title bar keeps the open page's actions (TopBar.tsx). */
+export const PAGE_ACTIONS_ID = "lf-page-actions";
 
 /**
- * Page title row. Always render it outside the page's scroller so it stays fixed. `width` centres it
- * on the same column as the page body (680 forms, 760 reading, 960 settings with nav, 1040 lists).
+ * The page's heading. The title bar already shows its name, so here it is only for screen readers; its
+ * actions go to the title bar. `subtitle` is one quiet line above the body, on the column of `width`.
  */
 export function PageHeader({
-  title, subtitle, actions, width, className,
-}: { title: ReactNode; subtitle?: ReactNode; actions?: ReactNode; width?: keyof typeof PAGE_WIDTH; className?: string }) {
-  const header = (
-    <header className={cn("flex items-end justify-between gap-4 px-8 pb-4 pt-7", !width && className)}>
-      <div className="min-w-0">
-        <h1 className="font-display truncate text-[22px] font-semibold leading-tight text-fg">{title}</h1>
-        {subtitle && <p className="mt-1 max-w-3xl text-[13px] leading-snug text-fg-muted">{subtitle}</p>}
-      </div>
-      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
-    </header>
+  title, subtitle, actions, width = 1040,
+}: { title: string; subtitle?: ReactNode; actions?: ReactNode; width?: keyof typeof PAGE_WIDTH }) {
+  const [bar, setBar] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => setBar(document.getElementById(PAGE_ACTIONS_ID)), []);
+  return (
+    <>
+      <h1 className="sr-only">{title}</h1>
+      {subtitle && <p className={cn("mx-auto w-full shrink-0 px-6 pb-3 pt-1 text-xs text-fg-muted", PAGE_WIDTH[width])}>{subtitle}</p>}
+      {actions && bar && createPortal(actions, bar)}
+    </>
   );
-  if (!width) return header;
-  return <div className={cn("mx-auto w-full shrink-0", PAGE_WIDTH[width], className)}>{header}</div>;
 }
 
 /**
- * Quiet label above a group of content: 12px medium text-fg-subtle, h-8, actions on the right and an
- * optional one-line description under it. Never a big heading.
+ * Quiet label above a group of content: 12px medium text-fg-muted, at least 28px high, actions on the
+ * right and an optional one-line description under it. Never a big heading.
  */
 export function SectionHeader({
   title, description, actions, icon, as: As = "h2", id, className,
@@ -934,10 +938,10 @@ export function SectionHeader({
   as?: "h2" | "h3" | "h4"; id?: string; className?: string;
 }) {
   return (
-    <div className={cn("mb-1 flex min-h-8 items-center justify-between gap-3", className)}>
+    <div className={cn("flex min-h-7 items-center justify-between gap-3", description ? "mb-3" : "mb-1", className)}>
       <div className="min-w-0">
         {(title != null && title !== false && title !== "") && (
-          <As id={id} className="flex items-center gap-1.5 text-xs font-medium text-fg-subtle">
+          <As id={id} className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
             {icon && <span aria-hidden className="flex [&_svg]:size-3.5">{icon}</span>}
             {title}
           </As>
@@ -980,10 +984,10 @@ export function SettingRow({
 }) {
   const Label = htmlFor ? "label" : "div";
   return (
-    <div className={cn("py-2.5", className)}>
-      <div className={cn("flex min-h-8 justify-between gap-6", align === "center" ? "items-center" : "items-start")}>
+    <div className={cn("py-2", className)}>
+      <div className={cn("flex min-h-7 justify-between gap-6", align === "center" ? "items-center" : "items-start")}>
         <div className="min-w-0 flex-1">
-          <Label id={labelId} htmlFor={htmlFor} className="block text-[13px] font-medium leading-5 text-fg">{label}</Label>
+          <Label id={labelId} htmlFor={htmlFor} className="block text-ui font-medium leading-5 text-fg">{label}</Label>
           {description && <div className="mt-0.5 text-xs leading-snug text-fg-subtle">{description}</div>}
         </div>
         {children && <div className="flex shrink-0 items-center gap-2">{children}</div>}
@@ -1006,7 +1010,7 @@ const TONES = {
 /** Tags only (a model id, "ML Intern"), never states: states use Status. */
 export function Badge({ tone = "neutral", children, className }: { tone?: keyof typeof TONES; children: ReactNode; className?: string }) {
   return (
-    <span className={cn("inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium leading-none", TONES[tone], className)}>
+    <span className={cn("inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-micro font-medium leading-none", TONES[tone], className)}>
       {children}
     </span>
   );
@@ -1024,7 +1028,7 @@ export function Stat({
   return (
     <div className={cn("min-w-0", className)} title={hint}>
       <L className="truncate text-xs text-fg-subtle">{label}</L>
-      <V className="tabular mt-1 truncate text-[13px] font-medium text-fg">
+      <V className="tabular mt-1 truncate text-ui font-medium text-fg">
         {value}{unit && <span className="ml-0.5 text-xs font-normal text-fg-muted">{unit}</span>}
       </V>
     </div>
@@ -1100,7 +1104,7 @@ export function Meter({
       <div className="flex items-baseline gap-2 text-xs">
         <span className="text-fg-muted">{label}</span>
         <span className="tabular ml-auto font-medium text-fg">{value}</span>
-        {detail && <span className="tabular text-[11px] text-fg-subtle">{detail}</span>}
+        {detail && <span className="tabular text-micro text-fg-subtle">{detail}</span>}
       </div>
       <ProgressBar value={pct ?? null} tone={tone ?? auto} label={typeof label === "string" ? label : undefined} />
       {history && history.length > 1 && <Sparkline values={history} className={cn("mt-0.5", sparkClass)} height={18} />}

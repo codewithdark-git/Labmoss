@@ -15,7 +15,8 @@ pub const MAX_TOOL_OUTPUT: usize = 24_000;
 
 /// What the UI shows for a chat. Broadcast as "chat://status".
 /// state: "idle" | "thinking" | "running_tools" | "waiting_approval" | "waiting_run" | "paused" | "error"
-/// "paused": the last turn was cut off or held back; nothing happens until the user writes.
+/// "paused": the last turn was cut off or held back; nothing happens until the user writes. Also a running
+/// turn whose question was not answered for a while: it goes on when the user answers.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatStatus {
@@ -45,6 +46,12 @@ static ARMED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Str
 
 pub fn is_armed(chat_id: &str) -> bool {
     ARMED.lock().unwrap().contains(chat_id)
+}
+
+/// The one gate every turn passes: a turn that is not the user's own message only starts in a chat the user
+/// has written in since the app started. So opening Labmoss never starts work, whatever was left unfinished.
+fn may_start(origin: &TurnOrigin, armed: bool) -> bool {
+    *origin == TurnOrigin::User || armed
 }
 
 /// Show background events in a chat without starting a turn: the cards are saved, the
@@ -129,15 +136,13 @@ pub struct TurnSink {
     pub msg: Message,
     last_flush: Instant,
     last_save: Instant,
-    /// A question of this turn got no answer in time.
-    unanswered: bool,
     /// Set for work inside a turn (a sub-agent on a CLI): updates go here instead of the chat.
     watch: Option<Box<dyn Fn(&Message) + Send + Sync>>,
 }
 
 impl TurnSink {
     pub fn new(app: AppHandle, state: SharedState, msg: Message) -> Self {
-        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), last_save: Instant::now() - Duration::from_secs(5), unanswered: false, watch: None }
+        Self { app, state, msg, last_flush: Instant::now() - Duration::from_secs(1), last_save: Instant::now() - Duration::from_secs(5), watch: None }
     }
 
     /// A sink that is never saved or shown as a message; `watch` sees every update.
@@ -284,12 +289,15 @@ impl TurnSink {
         let _ = self.app.emit("chat://update", &self.msg);
     }
 
-    /// Ask the user to approve tool call `call_id`; No on deny or cancel. `alone` when nobody may be at the
-    /// PC (AutoResearch): no answer in time is a no as well, so one question does not hold up the loop until
-    /// the morning. Once nobody answered, later questions of the turn wait only briefly.
+    /// Ask the user to approve tool call `call_id`; No on deny or stop. There is no answer that comes by
+    /// itself: after a while the chat shows as paused with what it waits for, and the turn goes on when the
+    /// user answers, however late. Waiting costs nothing. `alone` when nobody may be at the PC (AutoResearch).
     pub async fn ask(&mut self, call_id: &str, cancel: &CancellationToken, alone: bool) -> Answer {
         self.tool_update(call_id, "pending_approval", None);
-        emit_status(&self.app, &self.state, &self.msg.chat_id, "waiting_approval", "Waiting for your approval");
+        let what = self.msg.parts.iter().find_map(|p| match p {
+            Part::Tool { id, name, input, .. } if id == call_id => Some(asked_for(name, input)),
+            _ => None,
+        });
         let (tx, rx) = oneshot::channel();
         {
             let mut turns = self.state.turns.lock().unwrap();
@@ -299,39 +307,60 @@ impl TurnSink {
                 return Answer::No;
             }
         }
-        let wait = if self.unanswered { ASK_AGAIN } else { ASK_ALONE };
-        let answer = tokio::select! {
-            r = rx => if r.unwrap_or(false) { Answer::Yes } else { Answer::No },
-            _ = cancel.cancelled() => Answer::No,
-            _ = tokio::time::sleep(wait), if alone => Answer::Nobody,
-        };
-        if answer == Answer::Nobody {
-            self.unanswered = true;
-            if let Some(t) = self.state.turns.lock().unwrap().get_mut(&self.msg.chat_id) {
-                t.approvals.remove(call_id);
-            }
-        }
+        emit_status(&self.app, &self.state, &self.msg.chat_id, "waiting_approval", "Waiting for your approval");
+        let patience = if alone { PAUSE_ALONE } else { PAUSE_AFTER };
+        let answer = answer(rx, cancel, patience, || {
+            let text = format!("Waiting for your answer: {}", what.as_deref().unwrap_or("a step of the agent"));
+            emit_status(&self.app, &self.state, &self.msg.chat_id, "paused", &text);
+        })
+        .await;
         match answer {
             Answer::Yes => self.tool_update(call_id, "running", None),
             Answer::No => self.tool_update(call_id, "denied", Some("Denied by user")),
-            Answer::Nobody => self.tool_update(call_id, "denied", Some("Not run: nobody answered, so the loop went on without it.")),
         }
         emit_status(&self.app, &self.state, &self.msg.chat_id, "running_tools", "Working");
         answer
     }
 }
 
-/// How long an AutoResearch loop waits for an answer, and after one that did not come.
-const ASK_ALONE: Duration = Duration::from_secs(120);
-const ASK_AGAIN: Duration = Duration::from_secs(20);
+/// How long a question stays open before the chat shows as paused.
+const PAUSE_AFTER: Duration = Duration::from_secs(120);
+const PAUSE_ALONE: Duration = Duration::from_secs(30);
 
 /// What came of asking for approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Yes,
     No,
-    /// Nobody answered in time.
-    Nobody,
+}
+
+/// Wait for the user's answer. `paused` is called once when none came within `patience`; the wait goes on.
+async fn answer(mut rx: oneshot::Receiver<bool>, cancel: &CancellationToken, patience: Duration, paused: impl FnOnce()) -> Answer {
+    let said = |r: Result<bool, _>| if r.unwrap_or(false) { Answer::Yes } else { Answer::No };
+    tokio::select! {
+        r = &mut rx => return said(r),
+        _ = cancel.cancelled() => return Answer::No,
+        _ = tokio::time::sleep(patience) => paused(),
+    }
+    tokio::select! {
+        r = &mut rx => said(r),
+        _ = cancel.cancelled() => Answer::No,
+    }
+}
+
+/// The step a question is about, in a few words.
+fn asked_for(tool: &str, input: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let arg = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.lines().next().unwrap_or("").trim()).filter(|s| !s.is_empty());
+    let short = |s: &str| if s.chars().count() > 80 { format!("{}...", s.chars().take(77).collect::<String>()) } else { s.to_string() };
+    match (tool, arg("command"), arg("path")) {
+        ("launch_run", Some(c), _) => format!("start a run: {}", short(c)),
+        ("launch_run", None, _) => "start a run".into(),
+        ("continue_run", ..) => format!("continue {}", arg("run_id").map(short).unwrap_or_else(|| "a run".into())),
+        (_, Some(c), _) => format!("run {}", short(c)),
+        (_, None, Some(p)) => format!("{} {}", tool.replace('_', " "), short(p)),
+        _ => tool.replace('_', " "),
+    }
 }
 
 /// Everything an agent adapter needs for one turn.
@@ -386,6 +415,9 @@ pub fn start_turn_with(
 ");
     if crate::lifecycle::quitting() {
         anyhow::bail!("Labmoss is closing");
+    }
+    if !may_start(&origin, is_armed(chat_id)) {
+        anyhow::bail!("Nothing starts by itself: this chat waits for a message from you");
     }
     let mut chat = db::get_chat(&state, chat_id)?;
     let project = db::get_project(&state, &chat.project_id)?;
@@ -565,4 +597,57 @@ pub fn approve(state: &SharedState, chat_id: &str, call_id: &str, ok: bool) -> b
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After a restart no chat is armed, so an unfinished turn (YOLO or not) stays where it stopped.
+    #[test]
+    fn nothing_starts_before_the_user_writes() {
+        let notice = TurnOrigin::Notice { notice_ids: vec!["n1".into()] };
+        assert!(!is_armed("chat_from_the_last_session"));
+        assert!(!may_start(&notice, is_armed("chat_from_the_last_session")));
+        assert!(may_start(&notice, true));
+        assert!(may_start(&TurnOrigin::User, false));
+    }
+
+    #[test]
+    fn a_question_waits_for_its_answer() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let ms = Duration::from_millis;
+            // Answered long after the chat was shown as paused: still counts.
+            let (tx, rx) = oneshot::channel();
+            let paused = std::cell::Cell::new(0);
+            let late = async {
+                tokio::time::sleep(ms(80)).await;
+                tx.send(true).unwrap();
+            };
+            let cancel = CancellationToken::new();
+            let (a, _) = tokio::join!(answer(rx, &cancel, ms(5), || paused.set(paused.get() + 1)), late);
+            assert_eq!((a, paused.get()), (Answer::Yes, 1));
+            // Answered in time: never paused.
+            let (tx, rx) = oneshot::channel();
+            tx.send(false).unwrap();
+            assert_eq!(answer(rx, &cancel, ms(500), || panic!("paused")).await, Answer::No);
+            // Stop ends a paused question.
+            let (_tx, rx) = oneshot::channel();
+            let stop = async {
+                tokio::time::sleep(ms(30)).await;
+                cancel.cancel();
+            };
+            let (a, _) = tokio::join!(answer(rx, &cancel, ms(5), || ()), stop);
+            assert_eq!(a, Answer::No);
+        });
+    }
+
+    #[test]
+    fn a_question_names_its_step() {
+        assert_eq!(asked_for("run_shell", r#"{"command":"pip install x\nrest"}"#), "run pip install x");
+        assert_eq!(asked_for("launch_run", "{}"), "start a run");
+        assert_eq!(asked_for("write_file", r#"{"path":"a.py","content":"x"}"#), "write file a.py");
+        assert_eq!(asked_for("delegate", "not json"), "delegate");
+    }
 }

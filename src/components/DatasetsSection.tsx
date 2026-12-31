@@ -92,7 +92,7 @@ function DatasetRow({ d, onChanged }: { d: SavedDataset; onChanged: () => Promis
     <div className="py-2.5">
       <div className="flex min-h-8 items-center gap-4">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-medium text-fg" title={name}>
+          <div className="truncate text-ui font-medium text-fg" title={name}>
             {d.url ? <ExtLink href={d.url}>{name}</ExtLink> : name}
           </div>
           <div className="tabular mt-0.5 truncate text-xs text-fg-subtle">

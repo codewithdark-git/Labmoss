@@ -147,7 +147,7 @@ fn facts(messages: &[Value], first_request: bool) -> String {
                 }
             }
         }
-        if m["role"] == "tool" && m["name"] == "launch_run" {
+        if m["role"] == "tool" && (m["name"] == "launch_run" || m["name"] == "continue_run") {
             if let Some(r) = RUN.find(&text_of(m)).map(|r| r.as_str().to_string()).filter(|r| !runs.contains(r)) {
                 runs.push(r);
             }

@@ -1,14 +1,17 @@
 // Desktop notifications, only while the Labmoss window is not focused:
 //  - a background (notice) turn finished with a real report (not NOTHING_NEW),
-//  - a chat has been waiting for an approval for 6 s,
+//  - a chat has been waiting for an approval for 6 s, and again when it pauses because nobody answered,
 //  - a run failed.
 // Controlled by the "ui.notifications" setting (default on), read at send time so a
 // Settings toggle applies immediately.
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api, events, type Message, type Run } from "./api";
+import { createElement } from "react";
 import { toast } from "sonner";
+import { Moss } from "../components/mission/Presence";
 import { findChat, openRunAnywhere, runLabel, useLive } from "./status";
 import { useApp } from "./store";
+import { waitsForAnswer } from "./chatFacts";
 
 export const NOTHING_NEW = "NOTHING_NEW";
 const APPROVAL_GRACE_MS = 6000;
@@ -112,6 +115,7 @@ export function startNotifications(): () => void {
     const t = approvalTimers.get(s.chatId);
     if (s.state !== "waiting_approval") {
       if (t) { window.clearTimeout(t); approvalTimers.delete(s.chatId); }
+      if (waitsForAnswer(s)) void chatTitle(s.chatId).then((title) => notify(`Labmoss · ${title}`, plainSnippet(`Paused. ${s.message}`)));
       return;
     }
     if (t) return;
@@ -143,11 +147,12 @@ export function startNotifications(): () => void {
     if (app.view === "runs" && app.runId === r.id) return;
     if (!(await enabled())) return;
     const what = plainSnippet(runLabel(r) || r.command, 80);
+    const icon = createElement(Moss, { mood: r.status === "succeeded" ? "cheer" : r.status === "cancelled" ? "sleep" : "upset", className: "size-5" });
     const open = { label: "Open", onClick: () => { void openRunAnywhere(r); } };
-    if (r.status === "failed") toast.error("Run failed", { description: what, action: open });
-    else if (r.status === "diverged") toast.warning("Run ended with NaN loss", { description: what, action: open });
-    else if (r.status === "cancelled") toast("Run stopped", { description: what, action: open });
-    else toast.success("Run finished", { description: what, action: open });
+    if (r.status === "failed") toast("Run failed", { icon, description: what, action: open });
+    else if (r.status === "diverged") toast("Run ended with NaN loss", { icon, description: what, action: open });
+    else if (r.status === "cancelled") toast("Run stopped", { icon, description: what, action: open });
+    else toast("Run finished", { icon, description: what, action: open });
   }));
 
   unsubs.push(events.onRunUpdate(async (r: Run) => {

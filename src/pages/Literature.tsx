@@ -9,6 +9,7 @@ import { safeOpen } from "../components/chat/SafeMarkdown";
 import { api, errText, type Paper, type SavedPaper } from "../lib/api";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
+import { plainMath } from "../lib/plainMath";
 import {
   Button, Collapse, EmptyState, ErrorNote, IconButton, InlineConfirm, Input, PageHeader, Skeleton, Tooltip, UnderlineTabs, cn, underlineTabPanelProps, useDisclosure, FOCUS_RING, REVEAL,
 } from "../components/ui";
@@ -60,7 +61,7 @@ function isSaved(p: Paper, saved: SavedPaper[]) {
 const ROW = "group lf-row -mx-3 rounded-lg px-3 py-3 hover:bg-surface-2 focus-within:bg-surface-2";
 /** Hover fill for controls inside a row, one step above the row's own surface-2 hover. */
 const IN_ROW_HOVER = "hover:bg-surface-3";
-const TITLE = "text-left text-[14px] font-medium leading-snug text-fg";
+const TITLE = "text-left text-read font-medium leading-snug text-fg";
 const TITLE_LINK = `rounded-md decoration-fg-subtle underline-offset-2 transition-colors duration-150 hover:underline ${FOCUS_RING}`;
 
 /** A search result as chatcn's SearchResults expects it: the source and venue as the site, the abstract as the snippet. */
@@ -69,8 +70,8 @@ function toResult(p: Paper): SearchResult {
   return {
     id: p.id,
     url: p.url,
-    title: p.title.replace(/\s+/g, " ").trim(),
-    snippet: p.summary.replace(/\s+/g, " ").trim() || undefined,
+    title: plainMath(p.title.replace(/\s+/g, " ").trim()),
+    snippet: plainMath(p.summary.replace(/\s+/g, " ").trim()) || undefined,
     site: [source, p.venue].filter(Boolean).join(" · ") || undefined,
     date: p.published || undefined,
   };
@@ -115,7 +116,7 @@ function PaperResult({ p, query, saved, onSave }: { p: Paper; query: string; sav
         </p>
         {long && (
           <Collapse open={full.open} mounted={full.mounted} id={absId}>
-            <p className="mt-1.5 text-[13px] leading-5 text-fg-muted">{summary}</p>
+            <p className="mt-1.5 text-ui leading-5 text-fg-muted">{summary}</p>
           </Collapse>
         )}
         <div className="-ml-2 mt-1.5 flex h-7 items-center gap-1">
@@ -124,7 +125,7 @@ function PaperResult({ p, query, saved, onSave }: { p: Paper; query: string; sav
               type="button"
               onClick={copy}
               aria-label={cite ? `Copy id ${cite}` : "Copy link"}
-              className={cn("lf-row inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[11px] text-fg-subtle hover:text-fg", IN_ROW_HOVER, FOCUS_RING)}
+              className={cn("lf-row inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-micro text-fg-subtle hover:text-fg", IN_ROW_HOVER, FOCUS_RING)}
             >
               {copied ? <Check aria-hidden className="size-3.5 text-good" /> : <Copy aria-hidden className="size-3.5" />}
               <span className="tabular max-w-[18rem] truncate font-mono">{cite ?? "Copy link"}</span>
@@ -194,14 +195,14 @@ function SavedRow({ p, onDelete, onGetPdf }: { p: SavedPaper; onDelete: () => Pr
         <div className="min-w-0 flex-1">
           <h3 className="min-w-0">
             {linked ? (
-              <button type="button" className={cn(TITLE, TITLE_LINK)} onClick={() => open(p.url)} title={p.url ?? undefined}>{p.title}</button>
-            ) : <span className={TITLE}>{p.title}</span>}
+              <button type="button" className={cn(TITLE, TITLE_LINK)} onClick={() => open(p.url)} title={p.url ?? undefined}>{plainMath(p.title)}</button>
+            ) : <span className={TITLE}>{plainMath(p.title)}</span>}
           </h3>
           <div className="mt-0.5 flex min-w-0 items-baseline gap-1.5 text-xs">
             <span className="truncate text-fg-muted" title={p.authors.join(", ")}>{authorsLine(p.authors) || "Unknown authors"}</span>
             {meta && <span className="tabular shrink-0 text-fg-subtle">· {meta}</span>}
           </div>
-          {p.note && <p className="mt-1.5 text-[13px] leading-5 text-fg-muted">{p.note}</p>}
+          {p.note && <p className="mt-1.5 text-ui leading-5 text-fg-muted">{p.note}</p>}
           {p.pdfPath ? (
             <Button size="sm" variant="ghost" onClick={() => openFile(p.pdfPath!)} title={p.pdfPath} className={cn("-ml-2 mt-1.5", IN_ROW_HOVER)}>
               <FileText className="size-3.5" /> Open PDF
@@ -293,17 +294,20 @@ function List({ children }: { children: ReactNode }) {
 
 type Tab = "saved" | "search";
 
+/** The last search, so that a look at another page does not lose it. Kept until Labmoss closes. */
+let lastSearch: { query: string; results: Paper[]; notes: string[]; took?: number } | null = null;
+
 export default function Literature() {
-  const [q, setQ] = useState("");
-  const [results, setResults] = useState<Paper[] | null>(null);
+  const [q, setQ] = useState(lastSearch?.query ?? "");
+  const [results, setResults] = useState<Paper[] | null>(lastSearch?.results ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [notes, setNotes] = useState<string[]>([]);
-  const [lastQuery, setLastQuery] = useState("");
-  const [took, setTook] = useState<number | undefined>(undefined);
+  const [notes, setNotes] = useState<string[]>(lastSearch?.notes ?? []);
+  const [lastQuery, setLastQuery] = useState(lastSearch?.query ?? "");
+  const [took, setTook] = useState<number | undefined>(lastSearch?.took);
   const [recent, setRecent] = useState<string[]>(readRecent);
   const projectId = useApp((s) => (s.projectOpen ? s.projectId : null));
-  const [tab, setTab] = useState<Tab>(projectId ? "saved" : "search");
+  const [tab, setTab] = useState<Tab>(projectId && !lastSearch ? "saved" : "search");
   const [saved, setSaved] = useState<SavedPaper[] | null>(null);
   const [savedError, setSavedError] = useState<string | null>(null);
   const seq = useRef(0);
@@ -313,7 +317,7 @@ export default function Literature() {
     try { setSaved(await api.listProjectPapers(projectId)); setSavedError(null); }
     catch (e) { setSavedError(`Could not load saved papers: ${errText(e)}`); setSaved((s) => s ?? []); }
   }, [projectId]);
-  useEffect(() => { setSaved(null); setTab(projectId ? "saved" : "search"); void loadSaved(); }, [projectId, loadSaved]);
+  useEffect(() => { setSaved(null); setTab(projectId && !lastSearch ? "saved" : "search"); void loadSaved(); }, [projectId, loadSaved]);
   // Agents save papers mid-turn; refresh when the window regains focus or the tab is shown.
   useEffect(() => {
     if (!projectId) return;
@@ -366,7 +370,9 @@ export default function Literature() {
       const t0 = performance.now();
       const r = await api.searchPapers(query, 20);
       if (my !== seq.current) return;
-      setTook(performance.now() - t0);
+      // Also when the page was left meanwhile: the results are there on the way back.
+      lastSearch = { query, results: r.papers, notes: r.notes, took: performance.now() - t0 };
+      setTook(lastSearch.took);
       setResults(r.papers);
       setNotes(r.notes);
       setLastQuery(query);
@@ -394,7 +400,7 @@ export default function Literature() {
         subtitle={projectId ? "Agents see the saved papers in every chat of this project." : undefined}
       />
       <div className="mx-auto w-full max-w-[760px] shrink-0">
-        <div className="px-8">
+        <div className="px-6">
           <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void search(); }}>
             <Input
               value={q}
@@ -432,7 +438,7 @@ export default function Literature() {
 
         {projectId && (
           <UnderlineTabs<Tab>
-            className="mt-6 px-8"
+            className="mt-6 px-6"
             label="Literature"
             idBase={tabIds}
             value={tab}
@@ -452,7 +458,7 @@ export default function Literature() {
         <div
           key={showSaved ? "saved" : "search"}
           {...(projectId ? underlineTabPanelProps(tabIds, tab) : {})}
-          className={cn("mx-auto w-full max-w-[760px] px-8 pb-16 focus:outline-none", projectId ? "pt-4" : "pt-6")}
+          className={cn("mx-auto w-full max-w-[760px] px-6 pb-10 focus:outline-none", projectId ? "pt-4" : "pt-6")}
         >
           {showSaved ? (
             <div className="space-y-3">

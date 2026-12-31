@@ -231,6 +231,17 @@ fn headline_metric(metrics: &serde_json::Map<String, Value>) -> Option<(String, 
         .find_map(|(k, v)| v.as_f64().map(|f| (k.clone(), f)))
 }
 
+/// How a finished run differs from what its status says: "but restarted at step 0".
+fn not_smooth(p: &Value) -> Option<String> {
+    let f: crate::run_facts::RunFacts = serde_json::from_value(p.get("facts")?.clone()).ok()?;
+    let at = crate::run_facts::step;
+    if f.started_over {
+        return Some(format!("but started again at step {} instead of going on from {}", at(f.first_step?), at(f.expected_step?)));
+    }
+    let r = f.restarts().last()?;
+    Some(format!("but restarted at step {}", at(r.to)))
+}
+
 /// Card title, e.g. "Run run_x succeeded · loss 0.164 · 3m12s".
 pub fn notice_title(n: &Notice) -> String {
     let p = &n.payload;
@@ -247,7 +258,10 @@ pub fn notice_title(n: &Notice) -> String {
                 }
             } else {
                 match status {
-                    "succeeded" => format!("Run {rid} succeeded"),
+                    "succeeded" => match not_smooth(p) {
+                        Some(but) => format!("Run {rid} finished, {but}"),
+                        None => format!("Run {rid} succeeded"),
+                    },
                     "failed" => match exit {
                         Some(c) => format!("Run {rid} failed (exit {c})"),
                         None => format!("Run {rid} failed"),
@@ -414,10 +428,14 @@ fn notice_facts(n: &Notice) -> String {
         out.push_str(&format!("exit code: {c}\n"));
     }
     if let Some(d) = p.get("durationS").and_then(|v| v.as_i64()) {
-        out.push_str(&format!("duration: {} ({d} s)\n", fmt_duration(d)));
+        out.push_str(&format!("run duration: {} ({d} s), measured by Labmoss\n", fmt_duration(d)));
     }
     if let Some(m) = p.get("metrics").and_then(|m| m.as_object()) {
         out.push_str(&format!("final metrics (latest value per key): {}\n", Value::Object(m.clone())));
+        known = true;
+    }
+    if let Some(f) = p_str(p, "factsText") {
+        out.push_str(&format!("facts about the run, worked out by Labmoss from its numbers (reliable; the log is not):\n{f}\n"));
         known = true;
     }
     if let Some(u) = p_str(p, "externalUrl") {
@@ -452,7 +470,7 @@ fn notice_facts(n: &Notice) -> String {
     out
 }
 
-const REPORT: &str = "Report what is new in plain language: the outcome, key metrics vs earlier runs if known, anything abnormal, \
+const REPORT: &str = "Report what is new in plain language: the outcome, everything after \"You must tell the user about this\", key metrics vs earlier runs if known, anything abnormal, \
      and the next experiment you would run (as a plan, not a question). For a failed run, follow \"When a run or command \
      fails\". If nothing matters, reply exactly NOTHING_NEW.";
 const HELD: &str = "These events happened after Labmoss was closed or reopened. The user has not asked you to continue yet. \
@@ -544,6 +562,17 @@ mod tests {
         let bg = notice("d", "terminal", json!({"runId": "run_d", "status": "succeeded", "exitCode": 0, "note": "background: pip install x", "metrics": {}, "durationS": 4000}));
         assert_eq!(notice_title(&bg), "Background command finished (exit 0) · 1h06m");
         assert_eq!(notice_title(&notice("e", "shell_done", json!({"exitCode": 2}))), "Background command finished (exit 2)");
+    }
+
+    #[test]
+    fn a_restart_is_in_the_title_and_the_facts() {
+        let facts = |over: bool| json!({"firstStep": if over { 0 } else { 500 }, "lastStep": 400, "maxStep": 900, "points": 9, "invalid": [], "startedOver": over, "expectedStep": 32000,
+            "resets": if over { json!([]) } else { json!([{"from": 900.0, "to": 0.0, "t": 1, "kind": "restart"}]) }, "health": {"level": "warn", "text": "x"}});
+        let n = |over| notice("r", "terminal", json!({"runId": "run_r", "status": "succeeded", "exitCode": 0, "metrics": {"loss": 0.8}, "facts": facts(over),
+            "factsText": "You must tell the user about this: Training restarted"}));
+        assert_eq!(notice_title(&n(false)), "Run run_r finished, but restarted at step 0 · loss 0.8");
+        assert_eq!(notice_title(&n(true)), "Run run_r finished, but started again at step 0 instead of going on from 32,000 · loss 0.8");
+        assert!(agent_text(&[], &[n(false)], REPORT).contains("You must tell the user about this: Training restarted"));
     }
 
     #[test]

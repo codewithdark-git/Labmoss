@@ -1,0 +1,8 @@
+node_modules/
+recordings/
+renders/*.mp4
+.cache/
+out/
+*.wav
+public/rec
+renders/thread/*.mp4

@@ -28,10 +28,16 @@ struct Data<'a> {
     data: String,
 }
 
+const PROFILE: &str = "foreach ($p in $PROFILE.AllUsersAllHosts, $PROFILE.AllUsersCurrentHost, $PROFILE.CurrentUserAllHosts, $PROFILE.CurrentUserCurrentHost) { \
+    if (Test-Path -LiteralPath $p) { try { . $p } catch { Write-Host ('Your PowerShell profile was not loaded: ' + ($_.FullyQualifiedErrorId -replace 'UnauthorizedAccess', 'Windows blocks scripts on this PC')) -ForegroundColor DarkGray } } }; \
+    Remove-Variable p -ErrorAction SilentlyContinue";
+
 fn shell() -> CommandBuilder {
     if cfg!(windows) {
         let mut c = CommandBuilder::new("powershell.exe");
-        c.arg("-NoLogo");
+        // The user's own profile, but quietly: where scripts are blocked, Windows would print a red page
+        // about it before the first prompt.
+        c.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", PROFILE]);
         c
     } else {
         CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into()))

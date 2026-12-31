@@ -9,6 +9,9 @@ import {
   type Notice, type Project, type ResourceSample, type Run, type RunStatus,
 } from "./api";
 import { useApp } from "./store";
+import { gone, useChats } from "./chats";
+import { waitsForAnswer } from "./chatFacts";
+import { runResult } from "./jobs";
 
 export const HISTORY_LEN = 60;
 export const TERMINAL_RUN: RunStatus[] = ["succeeded", "diverged", "failed", "cancelled", "lost"];
@@ -16,6 +19,8 @@ export const isTerminalRun = (s: RunStatus) => TERMINAL_RUN.includes(s);
 
 /** The agent is actively doing something in this chat (a turn is in flight). */
 export const isBusy = (s?: ChatState | null) => s === "thinking" || s === "running_tools" || s === "waiting_approval";
+/** The same for a whole status: a chat paused only because nobody answered its question is still in its turn. */
+export const isWorking = (s?: ChatStatus | null) => isBusy(s?.state) || waitsForAnswer(s);
 /** Worth a dot in the nav: busy, parked on a run, or paused until the user continues. */
 export const needsEye = (s?: ChatState | null) => isBusy(s) || s === "waiting_run" || s === "paused";
 
@@ -127,14 +132,8 @@ export const runLabel = (r: { handle?: Record<string, unknown> }): string | unde
 /** What a run is called in lists: its name, else its command. */
 export const runName = (r: Pick<Run, "command"> & { handle?: Record<string, unknown> }) => runLabel(r) || r.command || "Run";
 
-/** The most telling metric of a run: validation loss, then loss, then an accuracy-like score, then the first key. */
-export function headlineMetric(m?: Record<string, number> | null): [string, number] | null {
-  const obj = m ?? {};
-  const keys = Object.keys(obj).filter((k) => k !== "step" && typeof obj[k] === "number" && Number.isFinite(obj[k])).sort();
-  if (!keys.length) return null;
-  const k = keys.find((x) => /val.*loss/i.test(x)) ?? keys.find((x) => /loss/i.test(x)) ?? keys.find((x) => /acc|f1|auc|bleu/i.test(x)) ?? keys[0];
-  return [k, obj[k]];
-}
+/** A run's most telling metric where no goal is known (runResult in jobs.ts is the rule). */
+export const headlineMetric = (m?: Record<string, number> | null) => runResult(m);
 
 /** Compact number for metrics: 4 significant digits, exponent for extremes. */
 export function fmtMetric(v: number) {
@@ -178,11 +177,13 @@ export function collapseSamples(samples: ResourceSample[]): LivePoint[] {
 
 const chatDir = new Map<string, Chat>();
 let dirLoad: Promise<void> | null = null;
+/** Deleted while a list that still has them may be on its way. */
+const deleted = new Set<string>();
 
 async function loadChatDir() {
   const projects = await api.listProjects().catch(() => useApp.getState().projects);
   const lists = await Promise.allSettled(projects.map((p) => api.listChats(p.id)));
-  for (const r of lists) if (r.status === "fulfilled") for (const c of r.value) chatDir.set(c.id, c);
+  for (const r of lists) if (r.status === "fulfilled") for (const c of r.value) if (!deleted.has(c.id)) chatDir.set(c.id, c);
   useLive.setState({ chats: Object.fromEntries(chatDir) });
 }
 
@@ -191,6 +192,17 @@ export function refreshChatDir(): Promise<void> {
   if (!dirLoad) dirLoad = loadChatDir().finally(() => { dirLoad = null; });
   return dirLoad;
 }
+
+// A deleted chat is nothing to answer or to look at any more, on any page.
+gone.add((id) => {
+  deleted.add(id);
+  chatDir.delete(id);
+  useLive.setState((s) => {
+    const byChat = { ...s.byChat };
+    delete byChat[id];
+    return { byChat, chats: Object.fromEntries(chatDir) };
+  });
+});
 
 /** Look up a chat by id in any project (cached; refreshes once on a miss). */
 export async function findChat(chatId: string, fresh = false): Promise<Chat | null> {
@@ -363,6 +375,8 @@ export function startLiveFeeds(): () => void {
 
   unsubs.push(events.onChatStatus((s) => useLive.getState().setStatus(s)));
   unsubs.push(events.onChatDone((d) => {
+    // Here and not only on the chat page: a turn can end before that page is open, or after it was left.
+    useChats.getState().setRunning(d.chatId, false);
     const { view, chatId } = useApp.getState();
     const looking = view === "chat" && chatId === d.chatId && document.hasFocus();
     if (!looking) useLive.getState().markUnseen(d.chatId);

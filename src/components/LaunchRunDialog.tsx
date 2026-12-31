@@ -3,14 +3,14 @@
 // Only the chosen compute is talked about: a local run shows nothing about Kaggle.
 import { runLabel, useLive } from "../lib/status";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { SWEEP_MAX, expandSweep } from "../lib/sweep";
+import { SWEEP_MAX, expandSweep, oneLine } from "../lib/sweep";
 import { TriangleAlert, CircleCheck, Cpu, Info, Zap } from "lucide-react";
 import {
   api, errText, KAGGLE_ACCELERATORS,
   type Backend, type GoogleStatus, type KaggleStatus, type Project, type Run, type SystemReport,
 } from "../lib/api";
 import { useApp, type SettingsTab } from "../lib/store";
-import { Button, Collapse, ErrorNote, Field, Input, Notice, Select, Skeleton } from "./ui";
+import { Button, Collapse, ErrorNote, Field, Input, Notice, Select, Skeleton, Textarea } from "./ui";
 import { BACKENDS, BACKENDS_LABEL, ChoiceCard as Choice, ChoiceGroup, Modal } from "./dialog";
 import { backendLabel } from "../lib/labels";
 import { QuotaMeter, quotaInfo, useKaggleQuota } from "./setup/ComputeSetup";
@@ -19,6 +19,10 @@ import { GOOGLE_ENABLED } from "../lib/features";
 type Hint = { tone: "good" | "warn" | "info"; text: string; fix?: { label: string; tab: SettingsTab } };
 
 const DEFAULT_ACCELERATOR = KAGGLE_ACCELERATORS[0].id;
+
+/** What was typed in a form that was closed without launching, per project and run; kept while the app is open. */
+interface Draft { command: string; note: string }
+const drafts = new Map<string, Draft>();
 
 export default function LaunchRunDialog({
   project, onClose, onLaunched, chatId, initial,
@@ -33,7 +37,10 @@ export default function LaunchRunDialog({
   const initialBackend: Backend = BACKENDS.some((b) => b.id === project.defaultBackend) ? project.defaultBackend : "local";
   const again = initial && BACKENDS.some((b) => b.id === initial.backend) ? (initial.backend as Backend) : null;
   const [backend, setBackend] = useState<Backend>(initialBackend !== "local" ? initialBackend : again ?? initialBackend);
-  const [command, setCommand] = useState(initial?.command ?? project.runCommand ?? "");
+  const fresh: Draft = { command: initial?.command ?? project.runCommand ?? "", note: runLabel(initial ?? {}) ?? "" };
+  const draftKey = `${project.id}:${initial?.id ?? ""}`;
+  const [kept, setKept] = useState(() => drafts.get(draftKey) ?? null);
+  const [command, setCommand] = useState(kept?.command ?? fresh.command);
   // GPU choice is kept per place: Kaggle GPU spends weekly quota, a local GPU costs nothing.
   const [gpuPicked, setGpuLocal] = useState<boolean | null>(again === "local" ? initial!.gpu !== false : null);
   // The live readings know this PC's GPU at once; the full check below takes seconds.
@@ -43,7 +50,14 @@ export default function LaunchRunDialog({
   const [accelerator, setAccelerator] = useState(
     KAGGLE_ACCELERATORS.some((a) => a.id === settings?.kaggleAccelerator) ? settings!.kaggleAccelerator! : DEFAULT_ACCELERATOR,
   );
-  const [note, setNote] = useState(runLabel(initial ?? {}) ?? "");
+  const [note, setNote] = useState(kept?.note ?? fresh.note);
+  // A click outside or Escape closes the form, but what was typed is there again the next time.
+  const keep = () => {
+    if (command.trim() !== fresh.command.trim() || note.trim() !== fresh.note.trim()) drafts.set(draftKey, { command, note });
+    else drafts.delete(draftKey);
+    onClose();
+  };
+  const startOver = () => { drafts.delete(draftKey); setKept(null); setCommand(fresh.command); setNote(fresh.note); };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -126,6 +140,7 @@ export default function LaunchRunDialog({
         }));
         setSent(started.length);
       }
+      drafts.delete(draftKey);
       onLaunched(started[0], started.length > 1 ? started : undefined);
     } catch (err) {
       // Runs that did start keep running: show them instead of hiding them behind the error.
@@ -137,18 +152,18 @@ export default function LaunchRunDialog({
   };
 
   const goFix = (tab: SettingsTab) => {
-    onClose();
+    keep();
     useApp.getState().openSettings(tab);
   };
 
   return (
     <Modal
       title={initial ? "Run again" : "New run"}
-      onClose={onClose}
+      onClose={keep}
       footer={
         <>
           <span className="mr-auto min-w-0 truncate text-xs text-fg-subtle" title={project.path}>{backend === "local" ? "Runs in the project folder" : "Starts from a copy of the project folder"}</span>
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="ghost" onClick={() => { drafts.delete(draftKey); onClose(); }}>Cancel</Button>
           <Button variant="primary" loading={busy} disabled={blocking || !variants} onClick={() => submit()}>
             {busy && many > 1 ? `Started ${sent} of ${many}` : many > 1 && variants ? `Launch ${many} runs` : "Launch run"}
           </Button>
@@ -156,8 +171,18 @@ export default function LaunchRunDialog({
       }
     >
       <form onSubmit={submit} className="space-y-5">
+        {kept && (
+          <Notice role="status" action={<Button size="sm" variant="ghost" onClick={startOver}>Start over</Button>}>
+            This is what you typed before you closed the form.
+          </Notice>
+        )}
         <Field label="Command" hint={many > 1 ? undefined : <>To try several values at once, write them in braces: <span className="font-mono">--lr {"{1e-3,3e-4}"}</span></>}>
-          <Input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="python train.py" className="font-mono text-xs" spellCheck={false} autoFocus />
+          {/* Grows with the command. It stays one command line, so Enter launches and a pasted line break becomes a space. */}
+          <Textarea
+            rows={1} value={command} onChange={(e) => setCommand(oneLine(e.target.value))} placeholder="python train.py" spellCheck={false} autoFocus
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }}
+            className="block max-h-48 min-h-8 resize-none overflow-y-auto py-1.5 font-mono text-xs leading-5 [field-sizing:content] [overflow-wrap:anywhere]"
+          />
         </Field>
         {many > 1 && (
           <div className="-mt-3 animate-lf-fade rounded-lg bg-surface-2 px-3 py-2 text-xs">
@@ -174,7 +199,7 @@ export default function LaunchRunDialog({
                     They share the project folder. Save checkpoints under the folder in the <span className="font-mono">LF_OUT</span> variable, or they overwrite each other.
                   </div>
                 )}
-                <ul className="max-h-24 overflow-y-auto font-mono text-[11px] leading-5 text-fg-subtle">
+                <ul className="max-h-24 overflow-y-auto font-mono text-micro leading-5 text-fg-subtle">
                   {variants.map((v) => <li key={v.label} className="truncate">{v.label}</li>)}
                 </ul>
               </>

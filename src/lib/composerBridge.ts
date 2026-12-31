@@ -4,7 +4,7 @@
 // when the box was empty (text the user typed or attached is never sent along unasked).
 import { create } from "zustand";
 
-export interface ComposerRequest { id: number; chatId: string | null; text: string; send?: boolean }
+export interface ComposerRequest { id: number; chatId: string | null; text: string; send?: boolean; /** When it was asked: an old one is never sent by itself. */ at: number }
 /** A message that failed to send from the composer of `chatId` went through another way (Retry). */
 export interface ComposerSent { id: number; chatId: string; text: string }
 
@@ -27,7 +27,7 @@ interface Bridge {
 let seq = 0;
 export const useComposerBridge = create<Bridge>((set, get) => ({
   request: null,
-  insert: (chatId, text, opts) => set({ request: { id: ++seq, chatId, text, send: opts?.send } }),
+  insert: (chatId, text, opts) => set({ request: { id: ++seq, chatId, text, send: opts?.send, at: Date.now() } }),
   take: (id) => { if (get().request?.id === id) set({ request: null }); },
   sent: null,
   markSent: (chatId, text) => set({ sent: { id: ++seq, chatId, text } }),

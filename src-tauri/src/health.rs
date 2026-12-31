@@ -6,10 +6,11 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::compute::resources::{self, ResourceSample};
 use crate::compute::{self, MetricPoint, Run};
+use crate::run_facts::{self, step, HealthLine, RunFacts};
 use crate::state::SharedState;
 
 const LOG_BYTES: u64 = 16_000;
@@ -31,7 +32,7 @@ fn is_val(k: &str) -> bool {
     ["val", "eval", "test", "dev"].iter().any(|p| k.split(['_', '/', '-', '.', ' ']).any(|w| w == *p || (*p == "val" && w.starts_with("valid"))))
 }
 
-fn is_loss(k: &str) -> bool {
+pub(crate) fn is_loss(k: &str) -> bool {
     k.contains("loss") || k.split(['_', '/', '-', '.', ' ']).any(|w| matches!(w, "nll" | "perplexity" | "ppl"))
 }
 
@@ -72,40 +73,164 @@ fn series(points: &[MetricPoint]) -> Vec<(String, Vec<&MetricPoint>)> {
     order
 }
 
-/// A metric line whose loss is NaN or infinite. JSON has no such numbers, so these lines never
-/// reach the metrics.
-pub fn broken_line(text: &str) -> Option<&str> {
-    static BAD: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r#"(?i)["']?([\w/ .-]*loss[\w/ .-]*)["']?\s*[:=]\s*["']?(-?nan|[+-]?inf(inity)?)\b"#).unwrap());
-    // "best_val_loss = inf" is how a script starts its record of the best value, not a broken loss.
-    const RECORD: &[&str] = &["best", "min", "lowest", "prev", "patience", "threshold", "target", "stop"];
-    text.lines().rev().map(str::trim).find(|l| {
-        BAD.captures_iter(l).any(|c| {
-            let key = c[1].to_lowercase();
-            // Infinity is a start value for records; NaN is never one.
-            c[2].to_lowercase().contains("nan") || !RECORD.iter().any(|w| key.contains(w))
-        })
+/// "best_val_loss = inf" is how a script starts its record of the best value, not a broken loss.
+pub(crate) fn is_record(key: &str) -> bool {
+    ["best", "min", "lowest", "prev", "patience", "threshold", "target", "stop"].iter().any(|w| key.contains(w))
+}
+
+static BAD: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"(?i)["']?([\w/ .-]*loss[\w/ .-]*)["']?\s*[:=]\s*["']?(-?nan|[+-]?inf(inity)?)\b"#).unwrap());
+static GOOD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)["']?([\w/ .-]*loss[\w/ .-]*)["']?\s*[:=]\s*["']?[+-]?\.?\d"#).unwrap());
+
+fn is_broken(line: &str) -> bool {
+    BAD.captures_iter(line).any(|c| {
+        // Infinity is a start value for records; NaN is never one.
+        c[2].to_lowercase().contains("nan") || !is_record(&c[1].to_lowercase())
     })
+}
+
+/// A log line whose loss is NaN or infinite.
+pub fn broken_line(text: &str) -> Option<&str> {
+    text.lines().rev().map(str::trim).find(|l| is_broken(l))
+}
+
+/// Read from the log text: the last line with a broken loss, how many there were in a row, and whether a loss
+/// with a real value came after it.
+fn broken_run(log: &str) -> Option<(&str, usize, bool)> {
+    let (mut bad, mut row, mut recovered) = (None, 0, false);
+    for l in log.lines().map(str::trim) {
+        if is_broken(l) {
+            row = if recovered { 1 } else { row + 1 };
+            (bad, recovered) = (Some(l), false);
+        } else if bad.is_some() && GOOD.captures_iter(l).any(|c| !is_record(&c[1].to_lowercase())) {
+            recovered = true;
+        }
+    }
+    bad.map(|l| (l, row, recovered))
 }
 
 /// The run ended with a loss that was not a number: no loss with a real value came after it.
 pub fn ended_broken(log: &str) -> bool {
-    let Some(bad) = broken_line(log) else { return false };
-    let at = bad.as_ptr() as usize - log.as_ptr() as usize + bad.len();
-    !log[at..].lines().filter_map(compute::parse_metric_line).any(|(_, kv)| kv.iter().any(|(k, _)| k.to_lowercase().contains("loss")))
+    broken_run(log).is_some_and(|(_, _, recovered)| !recovered)
 }
 
-pub fn findings(points: &[MetricPoint], samples: &[ResourceSample], log: &str, running: bool, now: i64) -> Vec<Finding> {
-    let mut out = Vec::new();
-    if let Some(l) = broken_line(log) {
-        out.push(Finding {
-            level: "stop",
-            kind: "nan",
-            title: "The loss is not a number any more".into(),
-            detail: format!("The log says: {}", l.chars().take(200).collect::<String>()),
-            hint: "Training cannot recover from this. Stop it, lower the learning rate, clip gradients, and check the data for empty or infinite values.",
+/// So many invalid values in a row, with none after them, mean that training is broken.
+const BROKEN_ROW: u64 = 3;
+const NAN_LIVE: &str = "The next values will very likely be the same. Stop it, lower the learning rate, clip gradients, and check the data for empty or infinite values.";
+const NAN_ENDED: &str = "Do not use its last values or the checkpoints saved after that point. Before the next run, lower the learning rate, clip gradients, and check the data for empty or infinite values.";
+const NAN_ONCE: &str = "One bad batch or a mixed-precision overflow can do this. If it comes back, clip gradients and check the data.";
+
+fn times(n: u64) -> String {
+    if n == 1 { "1 invalid value".into() } else { format!("{n} invalid values") }
+}
+
+/// What the invalid values mean: a single one that recovered is good to know, a row of them at the end is not.
+fn nan_finding(facts: &RunFacts, log: &str, running: bool) -> Option<Finding> {
+    let make = |level, title: String, detail: String, hint| Some(Finding { level, kind: "nan", title, detail, hint });
+    let place = |s: Option<f64>| s.map(|s| format!(" at step {}", step(s))).unwrap_or_default();
+    let open = facts.invalid.iter().filter(|i| i.recovered_at.is_none());
+    if let Some(i) = open.max_by_key(|i| (is_loss(&i.key.to_lowercase()), i.count)) {
+        let loss = is_loss(&i.key.to_lowercase());
+        let level = if loss && i.count >= BROKEN_ROW { "stop" } else { "warn" };
+        let title = if i.count == 1 { format!("Invalid value{} ({})", place(i.step), i.key) } else {
+            format!("{} in a row{} ({})", times(i.count), i.step.map(|s| format!(" since step {}", step(s))).unwrap_or_default(), i.key)
+        };
+        let detail = if i.count == 1 { format!("{} was NaN or infinite, and no value came after it{}.", i.key, if running { " yet" } else { "" }) } else {
+            format!("{} is NaN or infinite, and no real value came after it.", i.key)
+        };
+        return make(level, title, detail, if !running { NAN_ENDED } else if level == "stop" { NAN_LIVE } else { NAN_ONCE });
+    }
+    if let Some(i) = facts.invalid.last() {
+        let all: u64 = facts.invalid.iter().map(|i| i.count).sum();
+        let title = format!("{}{}, recovered{}", times(i.count), place(i.step), place(i.recovered_at));
+        let more = if all > i.count { format!(" {all} in the whole run.") } else { String::new() };
+        return make(if all > 2 { "warn" } else { "info" }, title, format!("{} was NaN or infinite there; the values after it are normal.{more}", i.key), NAN_ONCE);
+    }
+    // Scripts that print their loss without ::lf::, and runs from before 0.6.2.
+    let (l, row, recovered) = broken_run(log)?;
+    let detail = format!("The log says: {}", l.chars().take(200).collect::<String>());
+    match recovered {
+        true => make("info", "The loss was not a number for a moment, and recovered".into(), detail, NAN_ONCE),
+        false if !running => make("warn", "The loss was not a number at the end".into(), detail, NAN_ENDED),
+        false if row as u64 >= BROKEN_ROW => make("stop", "The loss is not a number any more".into(), detail, NAN_LIVE),
+        false => make("warn", "The last loss is not a number".into(), detail, NAN_ONCE),
+    }
+}
+
+fn restart_finding(facts: &RunFacts, running: bool) -> Option<Finding> {
+    let level = if running { "stop" } else { "warn" };
+    if facts.started_over {
+        return Some(Finding {
+            level,
+            kind: "restart",
+            title: restart_title(facts)?,
+            detail: "It was meant to continue an earlier run, but it trains from the beginning.".into(),
+            hint: if running {
+                "Stop it, unless you want to train from the beginning. Then continue the earlier run with its own command (Continue this run)."
+            } else {
+                "Its result does not include the earlier training. Continue the earlier run with its own command (Continue this run)."
+            },
         });
     }
+    let n = facts.restarts().count();
+    let Some(r) = facts.restarts().last() else {
+        // Two epochs with their own step count look the same as a script that began again: never a reason to stop.
+        return Some(Finding {
+            level: "warn",
+            kind: "step_reset",
+            title: unclear_title(facts)?,
+            detail: "No epoch was logged, so Labmoss cannot tell which.".into(),
+            hint: "Log the epoch too, or count the steps over the whole run, so that this is clear.",
+        });
+    };
+    Some(Finding {
+        level,
+        kind: "restart",
+        title: restart_title(facts)?,
+        detail: format!(
+            "The step count went back from {} to {}{}, so the numbers before and after are two separate trainings.",
+            step(r.from),
+            step(r.to),
+            if n > 1 { format!(", {n} times in all") } else { String::new() }
+        ),
+        hint: "Check whether the script loaded its checkpoint. If it did not, it repeats training that was already done.",
+    })
+}
+
+/// "The step count went back to 0 at 900: a new epoch, or a restart".
+fn unclear_title(facts: &RunFacts) -> Option<String> {
+    let r = facts.unclear()?;
+    Some(format!("The step count went back to {} at {}: a new epoch, or a restart", step(r.to), step(r.from)))
+}
+
+/// "Restarted at step 0 (was at 900)".
+pub fn restart_title(facts: &RunFacts) -> Option<String> {
+    if facts.started_over {
+        return Some(format!("Started again at step {} instead of going on from {}", step(facts.first_step?), step(facts.expected_step?)));
+    }
+    let r = facts.restarts().last()?;
+    Some(format!("Restarted at step {} (was at {})", step(r.to), step(r.from)))
+}
+
+/// How long the values stayed as they are at the end: "5,000 steps".
+fn flat_span(s: &[&MetricPoint], w: usize, last: f64) -> String {
+    let close = |c: &[&MetricPoint]| (median(&c.iter().map(|p| p.value).collect::<Vec<_>>()) - last).abs() <= 0.02 * last.abs().max(1e-12);
+    let n = s.rchunks(w).take_while(|c| close(c)).map(<[_]>::len).sum::<usize>().max(1);
+    let (a, b) = (s[s.len() - n].step, s[s.len() - 1].step);
+    if a.is_finite() && b > a { format!("{} steps", step(b - a)) } else { format!("{n} values") }
+}
+
+/// The first letter in upper case, unless it is a name like train_loss.
+fn capital(key: &str) -> String {
+    let mut c = key.chars();
+    if key.chars().all(char::is_alphabetic) { c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() } else { key.into() }
+}
+
+pub fn findings(points: &[MetricPoint], facts: &RunFacts, samples: &[ResourceSample], log: &str, running: bool, now: i64) -> Vec<Finding> {
+    let mut out: Vec<Finding> = restart_finding(facts, running).into_iter().chain(nan_finding(facts, log, running)).collect();
+    let whole = points;
+    // Two trainings in one run are not one curve.
+    let points = &points[if facts.resets.is_empty() { 0 } else { run_facts::Fold::of(points).segment() }..];
     let all = series(points);
     let mut train_falling = false;
     for (key, s) in all.iter().filter(|(k, _)| is_loss(&k.to_lowercase()) && !is_val(&k.to_lowercase())) {
@@ -141,16 +266,16 @@ pub fn findings(points: &[MetricPoint], samples: &[ResourceSample], log: &str, r
                 out.push(Finding {
                     level: "warn",
                     kind: "not_learning",
-                    title: format!("{key} has hardly moved"),
-                    detail: format!("From {} to {} in {} points.", n(first), n(last), v.len()),
+                    title: format!("{} flat for {}", capital(key), flat_span(s, w, last)),
+                    detail: format!("It has hardly moved: from {} to {} in {} points.", n(first), n(last), v.len()),
                     hint: "Check that the optimizer gets the model's parameters, that labels match inputs, and try a higher learning rate on a few hundred examples.",
                 });
             } else if moved.abs() < 0.005 {
                 out.push(Finding {
                     level: "info",
                     kind: "plateau",
-                    title: format!("{key} has levelled off near {}", n(last)),
-                    detail: "The last quarter of the run improved it by less than 0.5%.".into(),
+                    title: format!("{} flat for {}", capital(key), flat_span(s, w, last)),
+                    detail: format!("It has levelled off near {}. The last quarter of the run improved it by less than 0.5%.", n(last)),
                     hint: "More steps at this learning rate will change little. Lower the rate, or end the run here.",
                 });
             }
@@ -190,7 +315,7 @@ pub fn findings(points: &[MetricPoint], samples: &[ResourceSample], log: &str, r
         }
     }
     if running {
-        let mut times: Vec<i64> = points.iter().map(|p| p.t).collect();
+        let mut times: Vec<i64> = whole.iter().map(|p| p.t).collect();
         times.sort_unstable();
         times.dedup();
         if times.len() >= 5 {
@@ -233,8 +358,62 @@ pub fn findings(points: &[MetricPoint], samples: &[ResourceSample], log: &str, r
 
 /// Blocking: reads the run's metrics, samples and log.
 pub fn of_run(st: &SharedState, run: &Run) -> Vec<Finding> {
+    let points = compute::read_metrics(st, &run.id);
+    let facts = run.facts.clone().unwrap_or_else(|| run_facts::Fold::of(&points).facts(None));
+    with_facts(st, run, &points, &facts)
+}
+
+pub fn with_facts(st: &SharedState, run: &Run, points: &[MetricPoint], facts: &RunFacts) -> Vec<Finding> {
     let log = compute::log_tail(st, &run.id, LOG_BYTES);
-    findings(&compute::read_metrics(st, &run.id), &resources::read_samples(st, &run.id), &log, run.status == "running", crate::db::now_ms())
+    findings(points, facts, &resources::read_samples(st, &run.id), &log, run.status == "running", crate::db::now_ms())
+}
+
+/// One line that answers "is it working?". The worst thing comes first: started again, invalid values, a loss that
+/// climbs, overfitting, a flat loss, and only then that all is well.
+pub fn line(facts: &RunFacts, findings: &[Finding], points: &[MetricPoint], status: &str) -> HealthLine {
+    let make = |level: &str, text: String| HealthLine { level: level.into(), text };
+    let ended = compute::TERMINAL.contains(&status);
+    if let Some(t) = restart_title(facts) {
+        return make(if facts.started_over || !ended { "bad" } else { "warn" }, t);
+    }
+    let nan = nan_finding(facts, "", !ended).or_else(|| findings.iter().find(|f| f.kind == "nan").cloned());
+    if let Some(f) = nan.as_ref().filter(|f| f.level != "info" && !f.title.contains("recovered")) {
+        return make(if f.level == "stop" || status == "diverged" { "bad" } else { "warn" }, f.title.clone());
+    }
+    if status == "diverged" {
+        return make("bad", "The loss became NaN".into());
+    }
+    for kind in ["diverging", "overfitting", "not_learning", "plateau", "stuck_score", "silent"] {
+        if let Some(f) = findings.iter().find(|f| f.kind == kind) {
+            // Levelling off is how good training ends.
+            let level = match (f.level, kind) { ("stop", _) => "bad", (_, "plateau") if ended => "neutral", _ => "warn" };
+            return make(level, f.title.clone());
+        }
+    }
+    if let Some(f) = nan {
+        return make("warn", f.title);
+    }
+    if let Some(t) = unclear_title(facts) {
+        return make("warn", t);
+    }
+    if facts.points == 0 {
+        return make("neutral", if ended { "No numbers reported" } else { "No numbers yet" }.into());
+    }
+    let all = series(points);
+    let falling = all.iter().filter(|(k, _)| is_loss(&k.to_lowercase())).find_map(|(k, s)| {
+        let w = (s.len() / 5).max(1);
+        let of = |p: &[&MetricPoint]| median(&p.iter().map(|p| p.value).collect::<Vec<_>>());
+        let (a, b) = (of(&s[..w]), of(&s[s.len() - w..]));
+        (s.len() >= 4 && b < a).then(|| (k.clone(), a, b))
+    });
+    match (falling, ended) {
+        (Some((k, ..)), false) => make("good", format!("Healthy: {k} still falling")),
+        (Some((k, a, b)), true) if status == "succeeded" => make("good", format!("Healthy: {k} fell from {} to {}", n(a), n(b))),
+        (Some((k, ..)), true) => make("neutral", format!("{} was still falling when it ended", capital(&k))),
+        (None, false) => make("good", "Healthy: numbers are coming in".into()),
+        (None, true) if status == "succeeded" => make("good", "Healthy: no problem in its numbers".into()),
+        (None, true) => make("neutral", "No problem in its numbers until it ended".into()),
+    }
 }
 
 pub fn text(f: &[Finding]) -> String {
@@ -293,19 +472,33 @@ pub fn watch(app: &AppHandle, st: &SharedState, run_id: &str, broken: bool) {
         c.retain(|_, t| t.elapsed() < Duration::from_secs(3600));
         c.insert(run_id.to_string(), Instant::now());
     }
-    let Ok(run) = compute::get_run(st, run_id) else { return };
-    let Some(chat) = run.chat_id.as_deref().filter(|_| run.status == "running") else { return };
-    for f in of_run(st, &run).into_iter().filter(|f| f.level == "stop") {
+    let Ok(mut run) = compute::get_run(st, run_id) else { return };
+    if run.status != "running" {
+        return;
+    }
+    let points = compute::read_metrics(st, run_id);
+    let mut facts = run.facts.clone().unwrap_or_else(|| run_facts::Fold::of(&points).facts(None));
+    let found = with_facts(st, &run, &points, &facts);
+    let line = line(&facts, &found, &points, &run.status);
+    if line != facts.health {
+        facts.health = line;
+        run_facts::store(st, run_id, &facts);
+        run.facts = Some(facts.clone());
+        let _ = app.emit("run://update", &run);
+    }
+    let Some(chat) = run.chat_id.as_deref() else { return };
+    // A continued run that began again is told by resume::watch.
+    for f in found.into_iter().filter(|f| f.level == "stop" && !(f.kind == "restart" && facts.started_over)) {
         let key = format!("health:{}:{}", run.id, f.kind);
         if !TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             continue;
         }
-        // In an AutoResearch loop nobody is watching: a run that cannot recover only burns time and GPU
+        // In an AutoResearch loop nobody is watching: a run whose loss stays NaN only burns time and GPU
         // quota until it ends, so it is stopped and the agent goes on with the next idea.
         let unattended = f.kind == "nan" && crate::db::get_chat(st, chat).is_ok_and(|c| c.autoresearch);
         let mut message = format!("{}. {} {}", f.title, f.detail, f.hint);
         if unattended {
-            message.push_str(" Labmoss stopped the run, because AutoResearch is on and it could not recover. Record it as a crash and fix the cause before the next run.");
+            message.push_str(" Labmoss stopped the run, because AutoResearch is on and several values in a row were not numbers. Record it as a crash and fix the cause before the next run.");
             let (app, st, id) = (app.clone(), st.clone(), run.id.clone());
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = compute::cancel_run(app, st, &id).await {
@@ -381,7 +574,15 @@ mod tests {
         v.into_iter().enumerate().map(|(i, value)| MetricPoint { step: (i * 10) as f64, key: key.into(), value, t: i as i64 * 1000 }).collect()
     }
     fn kinds(p: &[MetricPoint]) -> Vec<(&'static str, &'static str)> {
-        findings(p, &[], "", false, 0).iter().map(|f| (f.level, f.kind)).collect()
+        find(p, &[], "", false, 0).iter().map(|f| (f.level, f.kind)).collect()
+    }
+    fn find(p: &[MetricPoint], samples: &[ResourceSample], log: &str, running: bool, now: i64) -> Vec<Finding> {
+        findings(p, &run_facts::Fold::of(p).facts(None), samples, log, running, now)
+    }
+    /// The health line of a run with these points.
+    fn health(p: &[MetricPoint], status: &str) -> (String, String) {
+        let l = line(&run_facts::Fold::of(p).facts(None), &find(p, &[], "", status == "running", 0), p, status);
+        (l.level, l.text)
     }
     /// The same small noise every time.
     fn noise(i: usize) -> f64 {
@@ -394,6 +595,63 @@ mod tests {
         p.extend(curve("val_loss", (0..10).map(|i| 2.0 - i as f64 * 0.1)));
         p.extend(curve("val_acc", (0..10).map(|i| 0.5 + i as f64 * 0.03)));
         assert_eq!(kinds(&p), vec![]);
+    }
+
+    #[test]
+    fn a_restart_is_told_and_trends_do_not_cross_it() {
+        // 500 to 900, then 0 to 400: the loss starts high again, which is not divergence.
+        let again = curve("loss", (0..60).map(|i| 5.0 - i as f64 * 0.05));
+        let first = |from: f64| curve("loss", (0..60).map(|i| 1.0 - i as f64 * 0.01)).into_iter().map(move |p| MetricPoint { step: p.step + from, ..p });
+        let mut p: Vec<_> = first(500.0).collect();
+        p.extend(again.clone());
+        let at = |running| find(&p, &[], "", running, 0).iter().map(|f| (f.level, f.kind)).collect::<Vec<_>>();
+        assert_eq!((at(true), at(false)), (vec![("stop", "restart")], vec![("warn", "restart")]));
+        assert_eq!(health(&p, "succeeded"), ("warn".into(), "Restarted at step 0 (was at 1,090)".into()));
+        assert_eq!(health(&p, "running").0, "bad");
+        // From its own first step, with no epoch logged: said, but no reason to stop.
+        let mut p: Vec<_> = first(0.0).collect();
+        p.extend(again);
+        for running in [true, false] {
+            assert_eq!(find(&p, &[], "", running, 0).iter().map(|f| (f.level, f.kind)).collect::<Vec<_>>(), [("warn", "step_reset")]);
+        }
+        assert_eq!(health(&p, "running"), ("warn".into(), "The step count went back to 0 at 590: a new epoch, or a restart".into()));
+    }
+
+    #[test]
+    fn one_invalid_value_that_recovered_is_no_alarm() {
+        let with = |bad: &[usize]| curve("loss", (0..30).map(|i| if bad.contains(&i) { f64::NAN } else { 2.0 - i as f64 * 0.05 }));
+        let f = find(&with(&[10]), &[], "", false, 0);
+        assert_eq!((f.len(), f[0].level, f[0].title.as_str()), (1, "info", "1 invalid value at step 100, recovered at step 110"));
+        assert_eq!(health(&with(&[10]), "succeeded"), ("warn".into(), f[0].title.clone()));
+        // The last one alone may still recover; three in a row will not.
+        let last = find(&with(&[29]), &[], "", true, 0);
+        assert_eq!((last[0].level, last[0].kind), ("warn", "nan"));
+        let row = find(&with(&[27, 28, 29]), &[], "", true, 0);
+        assert_eq!((row[0].level, row[0].title.as_str()), ("stop", "3 invalid values in a row since step 270 (loss)"));
+        for f in [&f, &last, &row, &find(&with(&[27, 28, 29]), &[], "", false, 0)] {
+            assert!(!text(f).contains("cannot recover"), "{}", text(f));
+        }
+        // A gradient norm that overflows is no reason to stop.
+        let mut p = curve("loss", (0..30).map(|i| 2.0 - i as f64 * 0.05));
+        p.extend(curve("grad_norm", [f64::INFINITY; 5]));
+        assert_eq!(kinds(&p), vec![("warn", "nan")]);
+        // A script that prints its loss as text.
+        let log = |t: &str, running| find(&[], &[], t, running, 0).first().map(|f| f.level);
+        assert_eq!(log("loss: nan\nloss: 0.4\n", true), Some("info"));
+        assert_eq!(log("loss: nan\nloss: nan\nloss: nan\n", true), Some("stop"));
+        assert_eq!(log("loss: nan\nloss: nan\nloss: nan\n", false), Some("warn"));
+    }
+
+    #[test]
+    fn the_health_line_answers_whether_it_works() {
+        let good = curve("loss", (0..200).map(|i| 2.5 * (-(i as f64) / 80.0).exp() + 0.3 + noise(i)));
+        assert_eq!(health(&good, "running"), ("good".into(), "Healthy: loss still falling".into()));
+        assert!(health(&good, "succeeded").1.starts_with("Healthy: loss fell from"));
+        assert_eq!(health(&good, "cancelled").0, "neutral");
+        let flat = curve("loss", (0..100).map(|i| if i < 50 { 3.0 - i as f64 * 0.05 } else { 0.5 }));
+        assert_eq!(health(&flat, "running"), ("warn".into(), "Loss flat for 490 steps".into()));
+        assert_eq!(health(&[], "running"), ("neutral".into(), "No numbers yet".into()));
+        assert_eq!(health(&[], "failed"), ("neutral".into(), "No numbers reported".into()));
     }
 
     #[test]
@@ -422,7 +680,7 @@ mod tests {
     fn overfitting_needs_several_worse_evaluations() {
         let mut p = curve("loss", (0..100).map(|i| 2.0 - i as f64 * 0.019));
         p.extend(curve("eval/loss", [1.5, 1.2, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5]));
-        let f = findings(&p, &[], "", false, 0);
+        let f = find(&p, &[], "", false, 0);
         assert_eq!((f[0].level, f[0].kind), ("stop", "overfitting"));
         assert!(f[0].title.contains("step 20") && f[0].detail.contains("memorizing"), "{f:?}");
         assert_eq!(kinds(&curve("val_loss", [1.5, 1.2, 1.0, 1.02, 1.01, 1.0])), vec![]);
@@ -455,7 +713,7 @@ mod tests {
     fn silence_and_an_idle_gpu_count_only_while_running() {
         let p = curve("loss", (0..10).map(|i| 1.0 - i as f64 * 0.05));
         let idle = vec![ResourceSample { gpu_util: Some(3.0), ..Default::default() }; 20];
-        let f = |running| findings(&p, &idle, "", running, 9_000 + 10 * 60_000).iter().map(|f| f.kind).collect::<Vec<_>>();
+        let f = |running| find(&p, &idle, "", running, 9_000 + 10 * 60_000).iter().map(|f| f.kind).collect::<Vec<_>>();
         assert_eq!(f(true), vec!["silent", "gpu_idle"]);
         assert!(f(false).is_empty());
     }

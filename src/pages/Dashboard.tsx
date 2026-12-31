@@ -1,36 +1,36 @@
-// Home: a greeting and a composer that starts a chat in any project, then the projects, the compute
-// actually in use (Kaggle GPU quota and runs, this PC only when it runs things) and recent activity.
-import type { CSSProperties } from "react";
-import { Activity, CircleCheck, CircleX, Zap } from "lucide-react";
+// Home is the inbox: what needs the person, what the agent is on and what it finished, with the projects and their goals beside it.
+// One line at the top gives it the next job.
+import Dictation, { textareaTarget } from "../components/Dictation";
+import { BookOpen, ChevronDown, ChevronRight, Database, Lightbulb, MessageCircleQuestion, Plus, Target, TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { InlineSuggestion } from "@/components/ui/chatcn/inline-suggestion";
-import {
-  TriangleAlert, Bell, CheckCircle2, ChevronDown, Folder, Play, Plus, RotateCcw, SquareTerminal, XCircle,
-} from "lucide-react";
-import { api, errText, events, type Notice as AppNotice, type Provider, type Run, type RunUsage } from "../lib/api";
+import { api, errText, events, type Provider, type Run, type RunUsage } from "../lib/api";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
 import {
-  isTerminalRun, noticeSummary, openChatAnywhere, openRunAnywhere, refreshChatDir, refreshNotices, refreshOverview, runCompute, runName, useKaggleUse,
-  useLive,
+  isTerminalRun, openRunAnywhere, refreshChatDir, refreshNotices, refreshOverview, runName, useKaggleUse, useLive,
 } from "../lib/status";
 import {
-  Button, EmptyState, ErrorNote, MissingProviderNotice, Notice, ProgressBar, RelTime, SectionHeader, Skeleton, Tooltip,
-  cn, formatHours, formatMb, shortAgo, useNow, FOCUS_RING,
+  Button, Collapse, EmptyState, ErrorNote, IconButton, MissingProviderNotice, Notice, ProgressBar, SectionHeader, Segmented, Skeleton, Tooltip,
+  cn, formatHours, formatMb, shortAgo, useDisclosure, useNow, FOCUS_RING,
 } from "../components/ui";
 import { MenuItem, MenuLabel, MenuSeparator, Popover } from "../components/PermissionPicker";
 import ProjectCard, { shortPath, type ProjectCardData } from "../components/ProjectCard";
-import GpuActivity, { KaggleQuotaBar, LiveGpuRuns, useQuotaRefresh } from "../components/GpuActivity";
+import Inbox, { useInbox } from "../components/Inbox";
+import GpuActivity, { KaggleQuotaBar, useQuotaRefresh } from "../components/GpuActivity";
 import { providerUsable } from "../components/setup/common";
 import { SendButton } from "../components/chat/SendButtons";
 import { useComposerBridge } from "../lib/composerBridge";
 import { completePrompt, recallPrompts, rememberPrompt } from "../lib/promptHistory";
+import { runTitle } from "../lib/runFacts";
+import { blankAt, finishedLately, starterPrompt, weekText, yesterday, type StarterId } from "../components/home/facts";
+import { useGoals, useJobs, useLastLook } from "../components/home/live";
+import OnItNow from "../components/home/OnItNow";
+import FinishedLately from "../components/home/FinishedLately";
 
 const HOME_PROJECT_KEY = "lf.home.project";
 /** Projects listed on home before "Show all". */
 const HOME_PROJECT_LIMIT = 6;
-
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 // ---------- runs (all projects) ----------
 
@@ -43,8 +43,8 @@ function useAllRuns() {
       setRuns(list.slice().sort((a, b) => b.createdAt - a.createdAt));
       setError(null);
     } catch (e) {
+      // Runs that never loaded stay null: nothing on the page may say that there are none.
       setError(`Could not load runs: ${errText(e)}`);
-      setRuns((r) => r ?? []);
     }
   }, []);
   useEffect(() => {
@@ -62,10 +62,19 @@ function useAllRuns() {
     const t = window.setInterval(() => void load(), 30_000);
     return () => { window.clearInterval(t); un.then((f) => f()).catch(() => { /* gone */ }); };
   }, [load]);
-  return { runs, error };
+  return { runs, error, reload: load };
 }
 
 // ---------- home composer ----------
+
+const STARTERS: { id: StarterId; label: string; icon: typeof Target }[] = [
+  { id: "improve", label: "Improve a metric", icon: Target },
+  { id: "paper", label: "Reproduce a paper", icon: BookOpen },
+  { id: "dataset", label: "Find a dataset", icon: Database },
+  { id: "explain", label: "Explain my last run", icon: MessageCircleQuestion },
+];
+
+const HOME_BOX = textareaTarget("lf-home-input");
 
 function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNewProject: () => void }) {
   const projects = useMemo(() => cards.map((c) => c.project), [cards]);
@@ -93,7 +102,6 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
   }, [projects, projectId]);
 
   const project = projects.find((p) => p.id === projectId) ?? null;
-  const noProjects = projects.length === 0;
   const canSend = !!project && !!text.trim() && !sending;
 
   const pick = (id: string) => {
@@ -156,6 +164,23 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request]);
 
+  /** Puts an editable first prompt into the box, with its first blank selected. Never sends. */
+  const given = useRef("");
+  const start = (id: StarterId) => {
+    const card = cards.find((c) => c.project.id === projectId);
+    const prompt = starterPrompt(id, card?.overview?.goal, card?.latestRun ? runTitle(card.latestRun) : null);
+    // A starter nobody changed gives way to the next one; the person's own words stay.
+    const kept = text.trim() && text !== given.current ? `${text.trimEnd()}\n\n` : "";
+    given.current = kept ? "" : prompt;
+    setText(kept + prompt);
+    const [from, to] = blankAt(prompt);
+    requestAnimationFrame(() => {
+      const box = document.getElementById("lf-home-input") as HTMLTextAreaElement | null;
+      box?.focus();
+      box?.setSelectionRange(kept.length + from, kept.length + to);
+    });
+  };
+
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -163,80 +188,73 @@ function HomeComposer({ cards, onNewProject }: { cards: ProjectCardData[]; onNew
     }
   };
 
+  const [ideas, setIdeas] = useState(false);
   return (
-    <div className="space-y-3">
+    <div>
       <form
+        data-perch="box"
         onSubmit={submit}
         onMouseDown={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); focusBox(); } }}
-        className="rounded-[20px] bg-raised px-0.5 pb-3 pt-0.5 shadow-composer transition-shadow duration-150 focus-within:shadow-[0_0_0_1px_var(--lf-border-strong),var(--shadow-composer)]"
+        className="relative flex items-end gap-1 rounded-xl bg-raised p-1 shadow-composer transition-shadow duration-150 focus-within:shadow-[0_0_0_1px_var(--lf-border-strong),var(--shadow-composer)]"
       >
-        <label htmlFor="lf-home-input" className="sr-only">Message</label>
-        {/* Tab takes the grey completion, Esc hides it. The field's padding is the mirror's, so the ghost lines up. */}
+        <Popover
+          open={menu}
+          onOpenChange={setMenu}
+          side="bottom"
+          align="start"
+          disabled={sending}
+          triggerLabel={project ? `Project: ${project.name}` : "Choose a project"}
+          triggerTitle={project?.path}
+          triggerClass="h-8 max-w-[200px] font-medium text-fg"
+          panelClass="w-72"
+          trigger={<><span className="truncate">{project?.name ?? "Choose a project"}</span><ChevronDown className="size-3 shrink-0 text-fg-subtle" aria-hidden /></>}
+        >
+          <MenuLabel>Work in</MenuLabel>
+          <div className="max-h-72 overflow-y-auto">
+            {projects.map((p) => (
+              <MenuItem
+                key={p.id}
+                selected={p.id === projectId}
+                onSelect={() => pick(p.id)}
+                label={<span className="block truncate">{p.name}</span>}
+                hint={<span className="block truncate font-mono" title={p.path}>{shortPath(p.path)}</span>}
+              />
+            ))}
+          </div>
+          <MenuSeparator />
+          <MenuItem icon={<Plus />} label="Add project" onSelect={() => { setMenu(false); onNewProject(); }} />
+        </Popover>
+        <span aria-hidden className="mb-2 h-4 w-px shrink-0 bg-border" />
+        <label htmlFor="lf-home-input" className="sr-only">Give the agent a job</label>
+        {/* Tab takes the grey completion, Esc hides it. */}
         <InlineSuggestion
           id="lf-home-input"
-          rows={2}
+          dense
+          rows={1}
           value={text}
           onValueChange={setText}
           suggestion={ghost}
           onKeyDown={onKey}
-          autoFocus={!noProjects}
-          disabled={sending || noProjects}
+          autoFocus
+          disabled={sending}
           spellCheck
-          placeholder={
-            noProjects ? "Add a project to start a chat"
-              : project ? `Ask about ${project.name}, or describe an experiment` : "Ask a question or describe an experiment"
-          }
-          containerClassName="max-h-[240px] overflow-y-auto"
+          placeholder="Give me a job: a goal, a paper to reproduce, a run to fix"
+          containerClassName="max-h-[200px] flex-1 overflow-y-auto"
         />
-        <div className="flex items-center gap-2 px-3.5">
-          {/* With no projects the single "Add project" lives in the Projects section below. */}
-          {noProjects ? null : (
-            <Popover
-              open={menu}
-              onOpenChange={setMenu}
-              side="bottom"
-              align="start"
-              disabled={sending}
-              triggerLabel={project ? `Project: ${project.name}` : "Choose a project"}
-              triggerTitle={project?.path}
-              triggerClass="-ml-1.5 max-w-[280px] text-[13px]"
-              panelClass="w-80"
-              trigger={
-                <>
-                  <Folder className="size-3.5 shrink-0" aria-hidden />
-                  <span className="truncate">{project?.name ?? "Choose a project"}</span>
-                  <ChevronDown className="size-3 shrink-0 opacity-70" aria-hidden />
-                </>
-              }
-            >
-              <MenuLabel>Start the chat in</MenuLabel>
-              <div className="max-h-72 overflow-y-auto">
-                {projects.map((p) => (
-                  <MenuItem
-                    key={p.id}
-                    selected={p.id === projectId}
-                    onSelect={() => pick(p.id)}
-                    label={<span className="block truncate">{p.name}</span>}
-                    hint={<span className="block truncate font-mono" title={p.path}>{shortPath(p.path)}</span>}
-                  />
-                ))}
-              </div>
-              <MenuSeparator />
-              <MenuItem icon={<Plus />} label="Add project" onSelect={() => { setMenu(false); onNewProject(); }} />
+        <div className="flex h-8 shrink-0 items-center gap-0.5">
+          <Tooltip content="Ideas for a job" align="end" suppress={ideas}>
+            <Popover open={ideas} onOpenChange={setIdeas} side="bottom" align="end" disabled={sending} triggerSize="icon" triggerLabel="Ideas for a job" panelClass="w-56" trigger={<Lightbulb className="size-4" aria-hidden />}>
+              {STARTERS.map(({ id, label, icon: Icon }) => <MenuItem key={id} icon={<Icon />} label={label} onSelect={() => { setIdeas(false); start(id); }} />)}
             </Popover>
-          )}
-          <div className="flex-1" />
+          </Tooltip>
+          <Dictation target={HOME_BOX} projectName={project?.name} onSend={() => void submit()} disabled={sending} bar="under" />
           {/* Same control as the chat composer's send button; submit() ignores repeat presses. */}
-          <Tooltip
-            content={sending ? "Sending" : !project ? (noProjects ? "Add a project first" : "Choose a project first") : text.trim() ? "Send" : "Type a message to send"}
-            shortcut={canSend ? "Enter" : undefined}
-            align="end"
-          >
-            <SendButton type="submit" disabled={!canSend && !sending} busy={sending} />
+          <Tooltip content={sending ? "Sending" : !project ? "Choose a project first" : text.trim() ? "Send" : "Type a message to send"} shortcut={canSend ? "Enter" : undefined} align="end">
+            <SendButton type="submit" disabled={!canSend && !sending} busy={sending} className="ml-0.5" />
           </Tooltip>
         </div>
       </form>
-      <ErrorNote error={error} />
+      <div className="mt-2 empty:hidden"><ErrorNote error={error} /></div>
     </div>
   );
 }
@@ -247,95 +265,6 @@ function ProviderNote() {
   useEffect(() => { api.listProviders().then(setProviders).catch(() => setProviders(null)); }, []);
   if (!providers || providers.some(providerUsable)) return null;
   return <MissingProviderNotice className="mt-3" onAdd={() => openSettings("providers")} />;
-}
-
-// ---------- activity ----------
-
-function NoticeIcon({ n }: { n: AppNotice }) {
-  const tone = noticeSummary(n).tone;
-  if (n.kind === "attention") return <TriangleAlert className="size-3.5 text-warn" />;
-  if (n.kind === "recovered") return <RotateCcw className="size-3.5 text-good" />;
-  if (n.kind === "started") return <Play className="size-3.5 text-good" />;
-  if (n.kind === "shell_done") return <SquareTerminal className="size-3.5 text-fg-subtle" />;
-  if (n.kind === "terminal") return tone === "bad" ? <XCircle className="size-3.5 text-danger" /> : <CheckCircle2 className={cn("size-3.5", tone === "good" ? "text-good" : "text-fg-subtle")} />;
-  return <Bell className="size-3.5 text-fg-subtle" />;
-}
-
-function ActivityFeed({ projectName }: { projectName: (chatId: string) => string | null }) {
-  const notices = useLive((s) => s.notices);
-  const error = useLive((s) => s.noticesError);
-  const chats = useLive((s) => s.chats);
-  const now = useNow(true, 60_000);
-  const items = (notices ?? []).slice(0, 8);
-  return (
-    <section aria-labelledby="lf-home-activity">
-      <SectionHeader id="lf-home-activity" title="Recent activity" />
-      <ErrorNote error={error} />
-      {!notices && !error && (
-        <div className="space-y-3 py-2">
-          <Skeleton className="h-3.5 w-2/3" /><Skeleton className="h-3.5 w-1/2" /><Skeleton className="h-3.5 w-3/5" />
-        </div>
-      )}
-      {notices && items.length === 0 && (
-        <EmptyState align="start" title="No activity yet">
-          Run results are reported to the chat that started them, and listed here.
-        </EmptyState>
-      )}
-      {items.length > 0 && (
-        <ul className="-mx-3">
-          {items.map((n) => {
-            const v = noticeSummary(n);
-            const where = [projectName(n.chatId), chats[n.chatId]?.title?.trim()].filter(Boolean).join(" · ");
-            const sub = [v.detail, where].filter(Boolean).join(" — ");
-            return (
-              <li key={n.id}>
-                <button
-                  type="button"
-                  onClick={() => void openChatAnywhere(n.chatId)}
-                  className="lf-row flex min-h-11 w-full items-center gap-3 rounded-lg px-3 py-1.5 text-left hover:bg-surface-2 focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45"
-                >
-                  <span className="flex size-4 shrink-0 items-center justify-center"><NoticeIcon n={n} /></span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13px] leading-5 text-fg" title={v.title}>{v.title}</span>
-                    {sub && <span className="block truncate text-xs leading-4 text-fg-subtle" title={sub}>{sub}</span>}
-                  </span>
-                  <RelTime ms={n.createdAt} now={now} className="w-10" />
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-// ---------- this week ----------
-
-/** The week at a glance: what runs, what ended well, what did not, and the GPU time it took. */
-function WeekStrip({ runs, active, now, gpuSeconds }: { runs: Run[] | null; active: number; now: number; gpuSeconds: number }) {
-  const since = now - 7 * 86_400_000;
-  const week = (runs ?? []).filter((r) => (r.endedAt ?? 0) >= since);
-  const n = (...s: string[]) => week.filter((r) => s.includes(r.status)).length;
-  const items = [
-    { label: "Running now", value: String(active), color: "var(--lf-accent)", icon: Activity },
-    { label: "Finished this week", value: String(n("succeeded")), color: "var(--lf-good)", icon: CircleCheck },
-    { label: "Failed this week", value: String(n("failed", "lost", "diverged")), color: "var(--lf-danger)", icon: CircleX },
-    { label: "Kaggle GPU this week", value: formatHours(gpuSeconds), color: "var(--lf-accent-2)", icon: Zap },
-  ];
-  return (
-    <dl className="mt-10 grid grid-cols-2 gap-3 md:grid-cols-4">
-      {items.map(({ label, value, color, icon: Icon }) => (
-        <div key={label} className="flex items-center gap-3 rounded-xl bg-surface px-3 py-3 shadow-[0_0_0_1px_var(--lf-border)]">
-          <span className="lf-tile flex size-9 shrink-0 items-center justify-center rounded-lg" style={{ "--tile": color } as CSSProperties}><Icon className="size-4" aria-hidden /></span>
-          <div className="flex min-w-0 flex-col-reverse">
-            <dt className="truncate text-[11px] leading-4 text-fg-muted" title={label}>{label}</dt>
-            <dd className="tabular font-display text-[18px] font-semibold leading-6 text-fg">{runs ? value : "–"}</dd>
-          </div>
-        </div>
-      ))}
-    </dl>
-  );
 }
 
 // ---------- compute ----------
@@ -357,8 +286,8 @@ function BarList({ rows }: { rows: { id: string; label: string; s: number }[] })
 
 /** Kaggle (when a project uses it) and This PC (when it has run something), as sibling sections. */
 function ComputeSection({
-  names, projectNames, liveGpu, now,
-}: { names: Record<string, string>; projectNames: Record<string, string>; liveGpu: Run[]; now: number }) {
+  names, projectNames,
+}: { names: Record<string, string>; projectNames: Record<string, string> }) {
   const overview = useLive((s) => s.overview);
   const overviewError = useLive((s) => s.overviewError);
   const openSettings = useApp((s) => s.openSettings);
@@ -372,7 +301,7 @@ function ComputeSection({
     .map((p) => ({ id: p.projectId, label: p.name, s: p.kaggleGpuSecondsWeek }));
 
   // Base the title on what will actually render: with only local runs, "This PC" carries its own.
-  const hasLocal = !!l && (l.recent.length > 0 || l.activeRuns > 0);
+  const hasLocal = !!l && l.recent.length > 0;
   const showTitle = showKaggle || !overview || !hasLocal;
 
   return (
@@ -417,12 +346,6 @@ function ComputeSection({
                   <div className="mt-2"><ErrorNote error={q.error} /></div>
                 </div>
               )}
-              {liveGpu.length > 0 && (
-                <div>
-                  <SectionHeader as="h3" title="Running now" />
-                  <LiveGpuRuns runs={liveGpu} now={now} />
-                </div>
-              )}
               {(k.cpuSecondsWeek > 0 || !use.gpu) && (
                 <div className="flex items-center justify-between gap-3 text-xs">
                   <Tooltip content={use.gpu ? "CPU-only Kaggle sessions do not count against the GPU quota." : "Sessions without a GPU. They do not use the weekly GPU quota."} align="start">
@@ -461,10 +384,8 @@ function LocalSummary({ names, projectNames }: { names: Record<string, string>; 
   const l = useLive((s) => s.overview?.local);
   if (!l) return null;
   const recent: RunUsage[] = l.recent.slice(0, 5);
-  const summary = l.activeRuns
-    ? `${plural(l.activeRuns, "run")} running here now`
-    : l.secondsWeek > 0 ? `${formatHours(l.secondsWeek)} of runs this week` : null;
-  if (!recent.length && !l.activeRuns) return null;
+  const summary = l.secondsWeek > 0 ? `${formatHours(l.secondsWeek)} of runs this week` : null;
+  if (!recent.length) return null;
   return (
     <section aria-labelledby="lf-home-local">
       <SectionHeader
@@ -472,60 +393,88 @@ function LocalSummary({ names, projectNames }: { names: Record<string, string>; 
         title="This PC"
         actions={summary ? <span className="tabular text-xs text-fg-subtle">{summary}</span> : undefined}
       />
-      {recent.length === 0 ? (
-        <p className="text-xs text-fg-muted">The first local run is still going. Its CPU and memory use show up here when it ends.</p>
-      ) : (
-        <div className="-mx-2 overflow-x-auto">
-          <table className="lf-table whitespace-nowrap">
-            <thead>
-              <tr>
-                <th>Run</th>
-                <th className="num">Time</th>
-                <th className="num">Avg CPU</th>
-                <th className="num">Peak memory</th>
-              </tr>
-            </thead>
-            <tbody>
-              {recent.map((r) => {
-                const name = names[r.runId] ?? "Run";
-                const where = [projectNames[r.projectId] ?? "Project", r.endedAt ? shortAgo(r.endedAt) : null].filter(Boolean).join(" · ");
-                const open = () => openRunAnywhere({ id: r.runId, projectId: r.projectId });
-                return (
-                  // The whole row opens the run on click; the button in the name cell is the keyboard and
-                  // screen-reader target, so the row is announced as a link-like control, not a plain row.
-                  <tr key={r.runId} onClick={open} className="cursor-pointer has-[:focus-visible]:bg-surface-2">
-                    <td className="w-full max-w-0 py-1.5">
-                      <Tooltip content="Open this run" align="start" className="flex w-full min-w-0">
-                        <button
-                          type="button"
-                          onClick={(e) => { e.stopPropagation(); open(); }}
-                          className={`block w-full min-w-0 rounded-md text-left ${FOCUS_RING}`}
+      <div className="-mx-2 overflow-x-auto">
+        <table className="lf-table whitespace-nowrap">
+          <thead>
+            <tr>
+              <th>Run</th>
+              <th className="num">Time</th>
+              <th className="num">Avg CPU</th>
+              <th className="num">Peak memory</th>
+            </tr>
+          </thead>
+          <tbody>
+            {recent.map((r) => {
+              const name = names[r.runId] ?? "Run";
+              const where = [projectNames[r.projectId] ?? "Project", r.endedAt ? shortAgo(r.endedAt) : null].filter(Boolean).join(" · ");
+              const open = () => openRunAnywhere({ id: r.runId, projectId: r.projectId });
+              return (
+                // The whole row opens the run on click; the button in the name cell is the keyboard and
+                // screen-reader target, so the row is announced as a link-like control, not a plain row.
+                <tr key={r.runId} onClick={open} className="cursor-pointer has-[:focus-visible]:bg-surface-2">
+                  <td className="w-full max-w-0 py-1.5">
+                    <Tooltip content="Open this run" align="start" className="flex w-full min-w-0">
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); open(); }}
+                        className={`block w-full min-w-0 rounded-md text-left ${FOCUS_RING}`}
+                      >
+                        <span className="block truncate text-ui leading-5" title={name}>{name}</span>
+                        <span
+                          className="meta block truncate leading-4"
+                          title={r.endedAt ? `Ended ${new Date(r.endedAt).toLocaleString()}` : undefined}
                         >
-                          <span className="block truncate text-[13px] leading-5" title={name}>{name}</span>
-                          <span
-                            className="meta block truncate leading-4"
-                            title={r.endedAt ? `Ended ${new Date(r.endedAt).toLocaleString()}` : undefined}
-                          >
-                            {where}
-                          </span>
-                        </button>
-                      </Tooltip>
-                    </td>
-                    <td className="num text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "–"}</td>
-                    <td className="num">{r.summary.avgCpuPct != null ? `${Math.round(r.summary.avgCpuPct)}%` : "–"}</td>
-                    <td className="num text-fg-muted">{formatMb(r.summary.peakRamMb)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
+                          {where}
+                        </span>
+                      </button>
+                    </Tooltip>
+                  </td>
+                  <td className="num text-fg-muted">{r.durationS != null ? formatHours(r.durationS) : "–"}</td>
+                  <td className="num">{r.summary.avgCpuPct != null ? `${Math.round(r.summary.avgCpuPct)}%` : "–"}</td>
+                  <td className="num text-fg-muted">{formatMb(r.summary.peakRamMb)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+/** What the week took, as one line; the details open below it. What runs now is under "On it now". */
+function Compute({ runs, now, ...details }: { runs: Run[]; now: number; names: Record<string, string>; projectNames: Record<string, string> }) {
+  const overview = useLive((s) => s.overview);
+  const failed = useLive((s) => s.overviewError) != null && !overview;
+  const use = useKaggleUse();
+  const d = useDisclosure();
+  const k = overview?.kaggle, l = overview?.local;
+  const used = k?.quota?.usedS ?? k?.gpuSecondsWeek ?? 0, total = k?.quota?.totalS;
+  const parts = [
+    use.gpu ? `Kaggle GPU ${(used / 3600).toFixed(1)}${total ? ` of ${(total / 3600).toFixed(0)}` : ""} h` : null,
+    l?.secondsWeek ? `This PC ${formatHours(l.secondsWeek)}` : null,
+    weekText(runs, now),
+  ].filter(Boolean);
+  const unconnected = use.used && !!k && !k.configured;
+  return (
+    <section aria-label="Compute" className="mt-8 border-t border-border pt-2">
+      <button type="button" onClick={d.toggle} aria-expanded={d.open} aria-controls="lf-home-compute-more" className={cn("lf-row flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-xs hover:bg-surface-2", FOCUS_RING)}>
+        <ChevronRight aria-hidden className={cn("size-3.5 shrink-0 text-fg-subtle transition-transform duration-150", d.open && "rotate-90")} />
+        <span className="font-medium text-fg-muted">Compute</span>
+        {use.gpu && total ? <ProgressBar value={used} max={total} tone={used / total >= 0.9 ? "bad" : used / total >= 0.75 ? "warn" : "neutral"} label="Kaggle GPU hours used this week" className="h-1 w-20 shrink-0" /> : null}
+        <span className={cn("tabular min-w-0 flex-1 truncate", failed ? "text-danger" : "text-fg-subtle")}>
+          {overview ? parts.join(" · ") || "Nothing used yet" : failed ? "Could not read compute usage" : <><Skeleton className="h-2.5 w-40" /><span className="sr-only">Loading</span></>}
+        </span>
+        {unconnected && <span className="flex shrink-0 items-center gap-1.5 text-warn"><TriangleAlert className="size-3.5" aria-hidden /> Kaggle is not connected</span>}
+      </button>
+      <Collapse open={d.open} mounted={d.mounted} id="lf-home-compute-more" className="max-w-[760px] space-y-6 px-2 pt-3"><ComputeSection {...details} /></Collapse>
     </section>
   );
 }
 
 // ---------- page ----------
+
+type Filter = "all" | "needs" | "errors";
 
 export default function Dashboard({ onNewProject }: { onNewProject: () => void }) {
   const projects = useApp((s) => s.projects);
@@ -533,10 +482,12 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
   const openChat = useApp((s) => s.openChat);
   const live = useLive((s) => s.runs);
   const byChat = useLive((s) => s.byChat);
-  const unseen = useLive((s) => s.unseen);
-  const chats = useLive((s) => s.chats);
   const overview = useLive((s) => s.overview);
-  const { runs, error: runsError } = useAllRuns();
+  const notices = useLive((s) => s.notices);
+  const { runs, error: runsError, reload: reloadRuns } = useAllRuns();
+  const { jobs, lone, now: agent } = useJobs();
+  const goals = useGoals(projects);
+  const since = useLastLook();
 
   useEffect(() => {
     void refreshOverview();
@@ -545,96 +496,105 @@ export default function Dashboard({ onNewProject }: { onNewProject: () => void }
   }, []);
 
   const activeRuns = useMemo(() => Object.values(live).sort((a, b) => b.createdAt - a.createdAt), [live]);
-  // Ticks every second for elapsed clocks while something runs, otherwise once a minute for "5m ago" times.
-  const now = useNow(true, activeRuns.length > 0 ? 1000 : 60_000);
-  const liveGpu = useMemo(() => activeRuns.filter((r) => runCompute(r) === "kaggle-gpu"), [activeRuns]);
+  // Ticks every second for elapsed clocks while something goes on, otherwise once a minute for "5m ago" times.
+  const now = useNow(true, activeRuns.length > 0 || agent.state === "working" || agent.detail ? 1000 : 60_000);
   const openCard = useCallback((d: ProjectCardData) => {
     selectProject(d.project.id);
     if (d.attentionChatId) openChat(d.attentionChatId);
   }, [selectProject, openChat]);
 
   const cards: ProjectCardData[] = useMemo(() => projects.map((project) => {
-    const pChats = Object.values(chats).filter((c) => c.projectId === project.id).sort((a, b) => b.updatedAt - a.updatedAt);
-    const waiting = pChats.find((c) => byChat[c.id]?.state === "waiting_approval");
+    const mine = jobs.filter((j) => j.chat.projectId === project.id);
     const pRuns = (runs ?? []).filter((r) => r.projectId === project.id);
-    const latestRun = pRuns.find((r) => isTerminalRun(r.status));
-    const lastActivity = Math.max(
-      0,
-      ...pChats.map((c) => c.updatedAt),
-      ...pRuns.slice(0, 1).map((r) => r.endedAt ?? r.startedAt ?? r.createdAt),
-    ) || null;
-    return {
+    const lastActivity = Math.max(0, ...mine.map((j) => j.chat.updatedAt), ...pRuns.slice(0, 1).map((r) => r.endedAt ?? r.startedAt ?? r.createdAt)) || null;
+    // What needs the person first, then what is worked on, then the newest.
+    const rank = mine.some((j) => j.state === "needs") ? 0 : mine.some((j) => j.state === "working" || j.state === "waiting") || activeRuns.some((r) => r.projectId === project.id) ? 1 : 2;
+    const card: ProjectCardData = {
       project,
       usage: overview?.byProject.find((u) => u.projectId === project.id),
-      activeRuns: activeRuns.filter((r) => r.projectId === project.id),
-      latestRun,
+      overview: goals[project.id],
+      latestRun: pRuns.find((r) => isTerminalRun(r.status)),
       lastActivity,
-      needsApproval: pChats.filter((c) => byChat[c.id]?.state === "waiting_approval").length,
-      unseen: pChats.filter((c) => unseen[c.id]).length,
-      attentionChatId: waiting?.id ?? pChats.find((c) => unseen[c.id])?.id ?? null,
+      attentionChatId: (mine.find((j) => j.state === "needs") ?? mine.find((j) => j.state === "done"))?.chat.id ?? null,
     };
-  }).sort((a, b) => (b.needsApproval - a.needsApproval) || (b.activeRuns.length - a.activeRuns.length) || ((b.lastActivity ?? 0) - (a.lastActivity ?? 0))),
-  [projects, chats, runs, overview, activeRuns, byChat, unseen]);
+    return { card, rank };
+  }).sort((a, b) => a.rank - b.rank || (b.card.lastActivity ?? 0) - (a.card.lastActivity ?? 0)).map((x) => x.card),
+  [projects, jobs, runs, overview, activeRuns, goals]);
 
   const names = useMemo(() => Object.fromEntries((runs ?? []).map((r) => [r.id, runName(r)])), [runs]);
   const projectNames = useMemo(() => Object.fromEntries(projects.map((p) => [p.id, p.name])), [projects]);
-  const projectOfChat = useCallback((chatId: string) => {
-    const pid = chats[chatId]?.projectId;
-    return pid ? projectNames[pid] ?? null : null;
-  }, [chats, projectNames]);
+  const inbox = useInbox(runs, now);
+  const day = yesterday(now);
+  const finished = useMemo(() => finishedLately({
+    jobs, byChat, runs: runs ?? [], live, notices: notices ?? [], since: day, goals, nameOf: runTitle,
+    skip: new Set(inbox.items.flatMap((i) => (i.runId ? [i.runId] : []))),
+  }), [jobs, byChat, runs, live, notices, day, goals, inbox.items]);
 
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? cards : cards.slice(0, HOME_PROJECT_LIMIT);
-  const hasProjects = projects.length > 0;
+  const [filter, setFilter] = useState<Filter>("all");
+  const trouble = useMemo(() => ({ inbox: inbox.items.filter((i) => i.kind !== "approval"), done: finished.filter((i) => i.tone === "bad") }), [inbox.items, finished]);
+  const errors = trouble.inbox.length + trouble.done.length;
+  const busy = lone.length > 0 || jobs.some((j) => j.state === "working" || j.state === "waiting");
+  const nothing = filter === "all" ? !inbox.items.length && !finished.length && !busy : filter === "needs" ? !inbox.items.length : !errors;
+
+  if (!projects.length) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <h1 className="sr-only">Home</h1>
+        <EmptyState title="Add your first project" action={<Button size="lg" variant="primary" onClick={onNewProject}><Plus aria-hidden /> Add project</Button>}>
+          A project is a folder with your code. The agent and runs on this PC work in it; Kaggle runs get a copy.
+        </EmptyState>
+      </div>
+    );
+  }
 
   return (
     <div className="lf-page-scroll flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-[820px] px-8 pb-20 pt-[9vh]">
-        <div className="animate-lf-rise">
-          <h1 className="mb-6 text-center font-display text-[32px] font-semibold tracking-tight leading-tight text-fg">What should we work on?</h1>
-          <HomeComposer cards={cards} onNewProject={onNewProject} />
-          <ProviderNote />
-        </div>
+      <h1 className="sr-only">Home</h1>
+      <div className="@container/home mx-auto max-w-[1120px] px-6 pb-12 pt-3">
+        <HomeComposer cards={cards} onNewProject={onNewProject} />
+        <ProviderNote />
 
-        {hasProjects && <WeekStrip runs={runs} active={activeRuns.length} now={now} gpuSeconds={overview?.kaggle?.gpuSecondsWeek ?? 0} />}
-
-        <div className="mt-10 space-y-10">
-          <section aria-labelledby="lf-home-projects">
-            <SectionHeader
-              id="lf-home-projects"
-              title="Projects"
-              actions={hasProjects ? <Button size="sm" variant="ghost" onClick={onNewProject}><Plus className="size-3.5" aria-hidden /> Add project</Button> : undefined}
-            />
-            {hasProjects ? (
-              <div className="-mx-3">
-                {shown.map((d) => <ProjectCard key={d.project.id} d={d} now={now} onOpen={() => openCard(d)} loading={runs === null} />)}
-                {cards.length > HOME_PROJECT_LIMIT && (
-                  <button
-                    type="button"
-                    onClick={() => setShowAll((v) => !v)}
-                    aria-expanded={showAll}
-                    className="lf-row flex h-9 w-full items-center rounded-lg px-3 text-left text-xs text-fg-muted hover:bg-surface-2 hover:text-fg focus:outline-none focus-visible:bg-surface-2 focus-visible:text-fg focus-visible:ring-2 focus-visible:ring-accent/45"
-                  >
-                    {showAll ? "Show fewer" : `Show all ${cards.length}`}
-                  </button>
-                )}
-              </div>
-            ) : (
-              <EmptyState
-                align="start"
-                title="No projects yet"
-                action={<Button variant="primary" onClick={onNewProject}><Plus className="size-3.5" aria-hidden /> Add project</Button>}
-              >
-                A project is a folder with your code. The agent and runs on this PC work in it; Kaggle runs get a copy.
-              </EmptyState>
+        <div className="mt-6 grid gap-x-10 gap-y-8 @4xl/home:grid-cols-[minmax(0,1fr)_280px]">
+          <div className="min-w-0">
+            <div className="mb-3 flex h-7 items-center px-2">
+              <Segmented<Filter>
+                size="sm" label="Show" value={filter} onChange={setFilter} className="-ml-2"
+                items={[
+                  { id: "all", label: "All" },
+                  { id: "needs", label: <>Needs you{inbox.items.length > 0 && <span className="tabular text-warn">{inbox.items.length}</span>}</> },
+                  { id: "errors", label: <>Errors{errors > 0 && <span className="tabular text-danger">{errors}</span>}</> },
+                ]}
+              />
+            </div>
+            <div className="space-y-5">
+              <Inbox items={filter === "errors" ? trouble.inbox : inbox.items} putAway={inbox.putAway} now={now} projectNames={projectNames} />
+              {filter === "all" && <OnItNow jobs={jobs} lone={lone} now={now} projectNames={projectNames} />}
+              {filter !== "needs" && <FinishedLately items={filter === "errors" ? trouble.done : finished} since={since} now={now} projectNames={projectNames} />}
+              {nothing && runs !== null && (
+                <EmptyState title={filter === "all" ? "Nothing going on" : filter === "needs" ? "Nothing needs you" : "No errors"}>
+                  {filter === "all" ? "Give the agent a job above. Its questions and results show up here." : filter === "needs" ? "Questions from the agent and runs in trouble show up here." : "Failed runs and stopped jobs since yesterday show up here."}
+                </EmptyState>
+              )}
+              {runsError && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="min-w-0 flex-1"><ErrorNote error={runsError} /></div>
+                  <Button size="sm" onClick={() => void reloadRuns()}>Try again</Button>
+                </div>
+              )}
+            </div>
+          </div>
+          <section aria-labelledby="lf-home-projects" className="min-w-0">
+            <SectionHeader id="lf-home-projects" title="Projects" className="mb-2 pl-2" actions={<IconButton size="sm" label="Add project" tipAlign="end" onClick={onNewProject}><Plus /></IconButton>} />
+            {shown.map((d) => <ProjectCard key={d.project.id} d={d} now={now} onOpen={() => openCard(d)} loading={runs === null} />)}
+            {cards.length > HOME_PROJECT_LIMIT && (
+              <Button size="sm" variant="ghost" className="ml-6 mt-1" aria-expanded={showAll} onClick={() => setShowAll((v) => !v)}>{showAll ? "Show fewer" : `Show all ${cards.length}`}</Button>
             )}
-            {runsError && <div className="mt-2"><ErrorNote error={runsError} /></div>}
           </section>
-
-          {hasProjects && <ComputeSection names={names} projectNames={projectNames} liveGpu={liveGpu} now={now} />}
-
-          {hasProjects && <ActivityFeed projectName={projectOfChat} />}
         </div>
+
+        <Compute runs={runs ?? []} names={names} projectNames={projectNames} now={now} />
       </div>
     </div>
   );

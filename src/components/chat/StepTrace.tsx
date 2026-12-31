@@ -11,7 +11,8 @@ import { deniedSteps, failedSteps, groupLabel, type ToolPart } from "../../lib/s
 import { Markdown } from "./SafeMarkdown";
 import { ToolStep } from "./ToolStep";
 import { SubagentStep } from "./AgentWork";
-import { describeTool, toolTiming } from "./toolView";
+import { syntaxErrorOf } from "../../lib/chatFacts";
+import { describeTool, isEdit, normPath, pathOf, toolTiming } from "./toolView";
 
 // Client-side timing for reasoning (stored parts have no timestamps): first seen thinking, first seen done.
 const thoughtTimes = new Map<string, { start: number; end?: number }>();
@@ -62,6 +63,13 @@ function groupSpan(parts: Part[]): number | undefined {
   return ms > 0 ? ms : undefined;
 }
 
+/** Files whose last edit in these steps left a syntax error. */
+function brokenFiles(parts: Part[]): number {
+  const last = new Map<string, boolean>();
+  for (const p of parts) if (p.type === "tool" && p.status === "done" && isEdit(p.name)) last.set(normPath(pathOf(p)), !!syntaxErrorOf(p));
+  return [...last.values()].filter(Boolean).length;
+}
+
 export function StepGroup({ parts, live, current, keyOf }: {
   parts: Part[]; live: boolean;
   /** The group the running turn is working on. */
@@ -76,6 +84,7 @@ export function StepGroup({ parts, live, current, keyOf }: {
   const active = parts.filter(busy);
   const errors = failedSteps(done);
   const denied = deniedSteps(done);
+  const broken = brokenFiles(done);
   const [open, setOpen] = useState(false);
   const reduce = useReducedMotion();
   // A failure opens the group while the agent is on it, and the group closes when the agent moves on.
@@ -93,11 +102,13 @@ export function StepGroup({ parts, live, current, keyOf }: {
   const key = (p: Part) => (p.type === "tool" && p.id ? p.id : keyOf(p));
   const said = useStepAnnouncer(parts, live);
 
-  const summary = errors || denied ? (
+  const summary = errors || denied || broken ? (
     <span className="font-sans">
       {errors > 0 && <span className="text-danger">{errors} failed</span>}
       {errors > 0 && denied > 0 && " · "}
       {denied > 0 && <span className="text-warn">{denied} denied</span>}
+      {(errors > 0 || denied > 0) && broken > 0 && " · "}
+      {broken > 0 && <span className="text-danger">{broken === 1 ? "syntax error" : `${broken} syntax errors`}</span>}
     </span>
   ) : undefined;
 

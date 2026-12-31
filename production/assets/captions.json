@@ -1,0 +1,450 @@
+{
+ "master": [
+  {
+   "a": 1.25,
+   "b": 2.3128653846153844,
+   "text": "Research shouldn't stop"
+  },
+  {
+   "a": 2.3128653846153844,
+   "b": 3.653,
+   "text": "at asking questions."
+  },
+  {
+   "a": 5.75,
+   "b": 7.1899999999999995,
+   "text": "Meet Labmoss."
+  },
+  {
+   "a": 7.1899999999999995,
+   "b": 9.767,
+   "text": "An AI research lab on your desktop."
+  },
+  {
+   "a": 12.85,
+   "b": 14.552941176470588,
+   "text": "Open a project, and everything"
+  },
+  {
+   "a": 14.552941176470588,
+   "b": 16.71,
+   "text": "it needs is in one workspace."
+  },
+  {
+   "a": 16.71,
+   "b": 19.177,
+   "text": "Files, runs, papers and notes."
+  },
+  {
+   "a": 20.5,
+   "b": 22.82,
+   "text": "Tell the agent what you want to learn."
+  },
+  {
+   "a": 22.82,
+   "b": 24.58869565217391,
+   "text": "It reads your code first, then"
+  },
+  {
+   "a": 24.58869565217391,
+   "b": 26.887999999999998,
+   "text": "proposes a plan you can check."
+  },
+  {
+   "a": 30.7,
+   "b": 31.74679245283019,
+   "text": "Approve it, and the"
+  },
+  {
+   "a": 31.74679245283019,
+   "b": 33.62,
+   "text": "experiment runs for real."
+  },
+  {
+   "a": 33.62,
+   "b": 35,
+   "text": "Live logs."
+  },
+  {
+   "a": 35,
+   "b": 36.2,
+   "text": "Live metrics."
+  },
+  {
+   "a": 36.2,
+   "b": 38.553,
+   "text": "And a plain-language report when it ends."
+  },
+  {
+   "a": 43.1,
+   "b": 44.6336,
+   "text": "Run on your own PC, or"
+  },
+  {
+   "a": 44.6336,
+   "b": 46.934000000000005,
+   "text": "send it to a Kaggle GPU."
+  },
+  {
+   "a": 50.45,
+   "b": 52.258,
+   "text": "Then turn on AutoResearch."
+  },
+  {
+   "a": 52.95,
+   "b": 54.46694915254238,
+   "text": "It sets a baseline, tries"
+  },
+  {
+   "a": 54.46694915254238,
+   "b": 56.53,
+   "text": "an idea, and measures it."
+  },
+  {
+   "a": 56.53,
+   "b": 58.27,
+   "text": "The numbers decide what stays."
+  },
+  {
+   "a": 58.27,
+   "b": 59.53411538461539,
+   "text": "And every result shapes"
+  },
+  {
+   "a": 59.53411538461539,
+   "b": 61.128,
+   "text": "the next experiment."
+  },
+  {
+   "a": 62.8,
+   "b": 65.67999999999999,
+   "text": "Papers, datasets, skills and sub-agents."
+  },
+  {
+   "a": 65.67999999999999,
+   "b": 66.591,
+   "text": "All connected."
+  },
+  {
+   "a": 68.25,
+   "b": 69.13312068965517,
+   "text": "Your research."
+  },
+  {
+   "a": 69.13312068965517,
+   "b": 69.82425862068966,
+   "text": "Your lab."
+  },
+  {
+   "a": 69.82425862068966,
+   "b": 70.477,
+   "text": "Your AI."
+  },
+  {
+   "a": 71.3,
+   "b": 73.771,
+   "text": "Labmoss is free and open source."
+  }
+ ],
+ "x": [
+  {
+   "a": 2.9,
+   "b": 4.34,
+   "text": "Meet Labmoss."
+  },
+  {
+   "a": 4.34,
+   "b": 5.418744186046512,
+   "text": "An AI research lab"
+  },
+  {
+   "a": 5.418744186046512,
+   "b": 6.917,
+   "text": "on your desktop."
+  },
+  {
+   "a": 7.8,
+   "b": 8.758260869565218,
+   "text": "Tell the agent what"
+  },
+  {
+   "a": 8.758260869565218,
+   "b": 10.12,
+   "text": "you want to learn."
+  },
+  {
+   "a": 10.12,
+   "b": 11.196823529411764,
+   "text": "It reads your code"
+  },
+  {
+   "a": 11.196823529411764,
+   "b": 12.39329411764706,
+   "text": "first, then proposes"
+  },
+  {
+   "a": 12.39329411764706,
+   "b": 14.187999999999999,
+   "text": "a plan you can check."
+  },
+  {
+   "a": 15.35,
+   "b": 17.172235294117648,
+   "text": "Approve it, and the experiment"
+  },
+  {
+   "a": 17.172235294117648,
+   "b": 18.630023529411766,
+   "text": "runs for real, with live"
+  },
+  {
+   "a": 18.630023529411766,
+   "b": 20.512999999999998,
+   "text": "logs and live metrics."
+  },
+  {
+   "a": 22.85,
+   "b": 24.255660377358492,
+   "text": "Turn on AutoResearch,"
+  },
+  {
+   "a": 24.255660377358492,
+   "b": 25.830000000000002,
+   "text": "and it keeps going."
+  },
+  {
+   "a": 25.830000000000002,
+   "b": 27.89,
+   "text": "One idea at a time."
+  },
+  {
+   "a": 27.89,
+   "b": 29.100901408450706,
+   "text": "The numbers decide what"
+  },
+  {
+   "a": 29.100901408450706,
+   "b": 30.31180281690141,
+   "text": "stays, and every result"
+  },
+  {
+   "a": 30.31180281690141,
+   "b": 31.628,
+   "text": "shapes the next."
+  },
+  {
+   "a": 33.25,
+   "b": 34.13312068965517,
+   "text": "Your research."
+  },
+  {
+   "a": 34.13312068965517,
+   "b": 34.824258620689655,
+   "text": "Your lab."
+  },
+  {
+   "a": 34.824258620689655,
+   "b": 35.477000000000004,
+   "text": "Your AI."
+  },
+  {
+   "a": 36.3,
+   "b": 37.226625,
+   "text": "Labmoss is free"
+  },
+  {
+   "a": 37.226625,
+   "b": 38.771,
+   "text": "and open source."
+  }
+ ],
+ "vertical": [
+  {
+   "a": 2.9,
+   "b": 4.34,
+   "text": "Meet Labmoss."
+  },
+  {
+   "a": 4.34,
+   "b": 5.418744186046512,
+   "text": "An AI research lab"
+  },
+  {
+   "a": 5.418744186046512,
+   "b": 6.917,
+   "text": "on your desktop."
+  },
+  {
+   "a": 7.8,
+   "b": 8.758260869565218,
+   "text": "Tell the agent what"
+  },
+  {
+   "a": 8.758260869565218,
+   "b": 10.12,
+   "text": "you want to learn."
+  },
+  {
+   "a": 10.12,
+   "b": 11.196823529411764,
+   "text": "It reads your code"
+  },
+  {
+   "a": 11.196823529411764,
+   "b": 12.39329411764706,
+   "text": "first, then proposes"
+  },
+  {
+   "a": 12.39329411764706,
+   "b": 14.187999999999999,
+   "text": "a plan you can check."
+  },
+  {
+   "a": 15.35,
+   "b": 17.172235294117648,
+   "text": "Approve it, and the experiment"
+  },
+  {
+   "a": 17.172235294117648,
+   "b": 18.630023529411766,
+   "text": "runs for real, with live"
+  },
+  {
+   "a": 18.630023529411766,
+   "b": 20.512999999999998,
+   "text": "logs and live metrics."
+  },
+  {
+   "a": 22.85,
+   "b": 24.255660377358492,
+   "text": "Turn on AutoResearch,"
+  },
+  {
+   "a": 24.255660377358492,
+   "b": 25.830000000000002,
+   "text": "and it keeps going."
+  },
+  {
+   "a": 25.830000000000002,
+   "b": 27.89,
+   "text": "One idea at a time."
+  },
+  {
+   "a": 27.89,
+   "b": 29.100901408450706,
+   "text": "The numbers decide what"
+  },
+  {
+   "a": 29.100901408450706,
+   "b": 30.31180281690141,
+   "text": "stays, and every result"
+  },
+  {
+   "a": 30.31180281690141,
+   "b": 31.628,
+   "text": "shapes the next."
+  },
+  {
+   "a": 33.25,
+   "b": 34.13312068965517,
+   "text": "Your research."
+  },
+  {
+   "a": 34.13312068965517,
+   "b": 34.824258620689655,
+   "text": "Your lab."
+  },
+  {
+   "a": 34.824258620689655,
+   "b": 35.477000000000004,
+   "text": "Your AI."
+  },
+  {
+   "a": 36.3,
+   "b": 37.226625,
+   "text": "Labmoss is free"
+  },
+  {
+   "a": 37.226625,
+   "b": 38.771,
+   "text": "and open source."
+  }
+ ],
+ "square": [
+  {
+   "a": 2.9,
+   "b": 4.34,
+   "text": "Meet Labmoss."
+  },
+  {
+   "a": 4.34,
+   "b": 5.418744186046512,
+   "text": "An AI research lab"
+  },
+  {
+   "a": 5.418744186046512,
+   "b": 6.917,
+   "text": "on your desktop."
+  },
+  {
+   "a": 7.85,
+   "b": 9.672235294117646,
+   "text": "Approve it, and the experiment"
+  },
+  {
+   "a": 9.672235294117646,
+   "b": 11.130023529411766,
+   "text": "runs for real, with live"
+  },
+  {
+   "a": 11.130023529411766,
+   "b": 13.013,
+   "text": "logs and live metrics."
+  },
+  {
+   "a": 15.35,
+   "b": 16.75566037735849,
+   "text": "Turn on AutoResearch,"
+  },
+  {
+   "a": 16.75566037735849,
+   "b": 18.33,
+   "text": "and it keeps going."
+  },
+  {
+   "a": 18.33,
+   "b": 20.39,
+   "text": "One idea at a time."
+  },
+  {
+   "a": 20.39,
+   "b": 21.600901408450703,
+   "text": "The numbers decide what"
+  },
+  {
+   "a": 21.600901408450703,
+   "b": 22.811802816901405,
+   "text": "stays, and every result"
+  },
+  {
+   "a": 22.811802816901405,
+   "b": 24.128,
+   "text": "shapes the next."
+  },
+  {
+   "a": 25.75,
+   "b": 26.633120689655172,
+   "text": "Your research."
+  },
+  {
+   "a": 26.633120689655172,
+   "b": 27.324258620689655,
+   "text": "Your lab."
+  },
+  {
+   "a": 27.324258620689655,
+   "b": 27.977,
+   "text": "Your AI."
+  }
+ ]
+}

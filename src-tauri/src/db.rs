@@ -94,6 +94,8 @@ const COLUMN_MIGRATIONS: &[&str] = &[
     "ALTER TABLE experiments ADD COLUMN best REAL",
     "ALTER TABLE experiments ADD COLUMN last REAL",
     "ALTER TABLE experiments ADD COLUMN doubt TEXT",
+    "ALTER TABLE runs ADD COLUMN facts_json TEXT",
+    "ALTER TABLE experiments ADD COLUMN scored_by TEXT",
 ];
 
 /// Data migrations, idempotent, run at every start after the column migrations.

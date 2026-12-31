@@ -1,0 +1,20 @@
+import { execSync } from "node:child_process";
+import { connect, sleep, take } from "./cap.mjs";
+const app = await connect();
+const PROJ = "D:/labmoss-film-build/projects/few-label-digits";
+const p = (await app.invoke("list_projects"))[0];
+for (const c of await app.invoke("list_chats", { projectId: p.id })) await app.invoke("stop_turn", { chatId: c.id }).catch(() => {});
+await sleep(1500); execSync("git checkout -q -- . && git status --short", { cwd: PROJ, stdio: "inherit" });
+const T = await take(app, "kaggle"); const blur = () => app.js("document.activeElement?.blur()");
+await T.click({ css: "nav button, aside button", text: "Runs" }, "nav-runs", { settle: 500, after: 1 }); await blur(); await T.frame("runs");
+await T.click({ text: "New run" }, "new-run", { settle: 500, after: 3 });
+await sleep(2500); await T.frame("dialog-local");
+await T.mark("dialog", { css: "[role=dialog]" });
+await T.click({ css: "[role=dialog] [role=radio], [role=dialog] button, [role=dialog] label", text: "Kaggle" }, "pick-kaggle", { settle: 450, after: 3 });
+await sleep(3500); await T.frame("dialog-kaggle"); await T.mark("dialog-kaggle", { css: "[role=dialog]" }); 
+for (const [l, t] of [["gpu", "GPU"], ["launch", "Launch run"]]) await T.mark(l, { css: "[role=dialog] button, [role=dialog] [role=radio]", text: t });
+await T.mark("accel", { css: "[role=dialog] select" });
+console.log((await app.js("document.querySelector('[role=dialog]').innerText")).replace(/\n+/g, " | "));
+await T.click({ css: "[role=dialog] button", text: "Launch run" }, "launch", { settle: 600, after: 3 }); await blur();
+for (let i = 0; i < 22; i++) { await T.frame("queued"); await sleep(900); }
+T.save(); console.log(JSON.stringify((await app.invoke("list_runs", { projectId: p.id })).slice(0, 2).map((r) => [r.id, r.backend, r.command, r.status, r.gpu]))); app.close();

@@ -4,7 +4,7 @@
 // chatcn Plan, render_ui is generative UI. A finished turn ends with the files it changed and its
 // actions. NOTHING_NEW replies collapse to one line.
 import { memo, useEffect, useState, type MouseEvent, type ReactNode } from "react";
-import { Check, ChevronRight, Copy } from "lucide-react";
+import { Check, ChevronRight, Copy, Cpu } from "lucide-react";
 import type { Message, Part } from "../lib/api";
 import { useApp } from "../lib/store";
 import { useChats } from "../lib/chats";
@@ -29,6 +29,7 @@ import { GenUIPart } from "./chat/GenUIPart";
 import { TurnFiles } from "./chat/TurnFiles";
 import { AnswerSelection } from "./chat/AnswerSelection";
 import { isResearchDelegate, parseInput } from "./chat/toolView";
+import { openModelPicker } from "./ModelPicker";
 
 export { Markdown };
 
@@ -77,7 +78,7 @@ export function DisclosureButton({ open, onClick, children, className }: {
       onClick={onClick}
       aria-expanded={open}
       className={cn(
-        "-ml-1.5 inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg px-1.5 text-[13px] text-fg-subtle transition-colors duration-150 hover:bg-surface-2 hover:text-fg-muted focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-accent/45",
+        "-ml-1.5 inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg px-1.5 text-ui text-fg-subtle transition-colors duration-150 hover:bg-surface-2 hover:text-fg-muted focus:outline-none focus-visible:bg-surface-2 focus-visible:ring-2 focus-visible:ring-ring",
         className,
       )}
     >
@@ -122,23 +123,23 @@ function PlanProposalCard({ part, chatId, latest }: { part: ToolPart; chatId: st
   const mode = useChats((s) => s.chats?.find((c) => c.id === chatId)?.permissionMode);
   const inPlan = normalizePermission(mode) === "plan";
   return (
-    <div className="rounded-xl bg-surface px-5 py-4 shadow-sheet">
+    <div data-perch="card" className="rounded-xl bg-surface px-5 py-4 shadow-sheet">
       <div className="flex items-baseline gap-1.5 text-xs text-fg-subtle">
         <span className="font-medium">Plan</span>
         {steps.length > 0 && <span className="tabular">· {steps.length} step{steps.length === 1 ? "" : "s"}</span>}
       </div>
-      {str("goal") && <p className="mt-1 text-[14px] font-medium leading-relaxed text-fg">{str("goal")}</p>}
+      {str("goal") && <p className="mt-1 text-read font-medium leading-relaxed text-fg">{str("goal")}</p>}
       <div className="mt-3 space-y-3">
         {str("context") && (
           <PlanSection title="Context">
-            <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-fg-muted">{str("context")}</p>
+            <p className="whitespace-pre-wrap text-ui leading-relaxed text-fg-muted">{str("context")}</p>
           </PlanSection>
         )}
         {steps.length > 0 && (
           <PlanSection title="Steps">
             <ol className="space-y-1">
               {steps.map((x, i) => (
-                <li key={i} className="flex gap-3 text-[13px] leading-relaxed text-fg">
+                <li key={i} className="flex gap-3 text-ui leading-relaxed text-fg">
                   <span className="tabular w-4 shrink-0 text-right text-fg-subtle">{i + 1}</span>
                   <span className="min-w-0">{x}</span>
                 </li>
@@ -155,12 +156,12 @@ function PlanProposalCard({ part, chatId, latest }: { part: ToolPart; chatId: st
         )}
         {str("experiments") && (
           <PlanSection title="Experiments and compute">
-            <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-fg">{str("experiments")}</p>
+            <p className="whitespace-pre-wrap text-ui leading-relaxed text-fg">{str("experiments")}</p>
           </PlanSection>
         )}
         {risks.length > 0 && (
           <PlanSection title="Risks">
-            <ul className="list-disc space-y-0.5 pl-4 text-[13px] leading-relaxed text-fg-muted marker:text-fg-subtle">
+            <ul className="list-disc space-y-0.5 pl-4 text-ui leading-relaxed text-fg-muted marker:text-fg-subtle">
               {risks.map((x, i) => <li key={i}>{x}</li>)}
             </ul>
           </PlanSection>
@@ -190,6 +191,21 @@ function noticeTone(n: NoticePart): StatusTone {
   return "neutral";
 }
 
+/** Another model answers than the chosen one: one quiet line, with the way to choose again. */
+function ModelNotice({ part, live, last }: { part: NoticePart; live: boolean; last?: boolean }) {
+  return (
+    <div className="flex min-h-7 min-w-0 items-center gap-2 text-xs text-fg-muted">
+      <Cpu aria-hidden className="size-3.5 shrink-0 text-fg-subtle" />
+      <span className="min-w-0 [overflow-wrap:anywhere]" title={part.detail?.trim() || undefined}>{part.title}</span>
+      {last && (
+        <Button size="sm" variant="ghost" className="shrink-0" disabled={live} title={live ? "You can change the model when the agent is idle" : undefined} onClick={openModelPicker}>
+          Change model
+        </Button>
+      )}
+    </div>
+  );
+}
+
 function NoticeCard({ part, at }: { part: NoticePart; at: number }) {
   const failed = part.kind === "terminal" && noticeTone(part) === "bad";
   const d = useDisclosure();
@@ -199,7 +215,7 @@ function NoticeCard({ part, at }: { part: NoticePart; at: number }) {
     <div className="rounded-lg bg-surface shadow-sheet">
       <div className="flex h-10 min-w-0 items-center gap-2.5 pl-3 pr-2">
         <Dot tone={noticeTone(part)} />
-        <span className="min-w-0 flex-1 truncate text-[13px]" title={detail ? `${part.title}\n${detail}` : part.title}>
+        <span className="min-w-0 flex-1 truncate text-ui" title={detail ? `${part.title}\n${detail}` : part.title}>
           <span className="text-fg">{part.title}</span>
           {firstLine && !d.open && <span className="ml-2 text-xs text-fg-subtle">{firstLine}</span>}
         </span>
@@ -213,7 +229,7 @@ function NoticeCard({ part, at }: { part: NoticePart; at: number }) {
             <Chevron open={d.open} />
           </IconButton>
         )}
-        <time className="tabular shrink-0 pl-0.5 text-[11px] text-fg-subtle" dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString()}>{formatTime(at)}</time>
+        <time className="tabular shrink-0 pl-0.5 text-micro text-fg-subtle" dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString()}>{formatTime(at)}</time>
       </div>
       <Collapse open={d.open} mounted={d.mounted} className="pb-2 pl-7 pr-3">
         <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-fg-muted">{detail}</div>
@@ -227,7 +243,7 @@ function NoticeMessage({ message }: { message: Message }) {
   const cards = message.parts.filter((p): p is NoticePart => p.type === "notice");
   return (
     <div className="animate-lf-rise space-y-1.5" aria-label="Background update">
-      {cards.length ? cards.map((p, i) => <NoticeCard key={i} part={p} at={message.createdAt} />) : (
+      {cards.length ? cards.map((p, i) => (p.kind === "model" ? <ModelNotice key={i} part={p} live={false} /> : <NoticeCard key={i} part={p} at={message.createdAt} />)) : (
         <div className="flex h-7 items-center gap-2 px-1.5 text-xs text-fg-subtle">
           <Dot tone="neutral" /> Background update delivered to the agent
         </div>
@@ -243,7 +259,7 @@ function NothingNew({ message, runIds, children }: { message: Message; runIds?: 
     <div className="animate-lf-rise">
       <DisclosureButton open={d.open} onClick={d.toggle}>
         <span className="truncate">{label}</span>
-        <span className="tabular shrink-0 text-[11px]">· {formatTime(message.createdAt)}</span>
+        <span className="tabular shrink-0 text-micro">· {formatTime(message.createdAt)}</span>
       </DisclosureButton>
       <Collapse open={d.open} mounted={d.mounted} className="pt-2">{children}</Collapse>
     </div>
@@ -283,7 +299,7 @@ function blocksOf(list: Segment[]): Block[] {
   return out;
 }
 
-/** update_plan as a chatcn Plan: the step in progress highlighted, foldable once the turn is over. */
+/** update_plan as a chatcn Plan. While the turn runs it is folded: the line above the message box follows it. */
 function PlanCard({ items, live, latest }: { items: PlanItem[]; live: boolean; latest: boolean }) {
   const steps: PlanStep[] = items.map((it, i) => ({
     id: String(i),
@@ -297,8 +313,8 @@ function PlanCard({ items, live, latest }: { items: PlanItem[]; live: boolean; l
       steps={steps}
       state={items.every((it) => it.status === "completed") ? "done" : "running"}
       currentStepId={current >= 0 ? String(current) : undefined}
-      collapsible={!live}
-      defaultOpen={live || latest}
+      collapsible
+      defaultOpen={!live && latest}
     />
   );
 }
@@ -316,14 +332,14 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
   // The plan is one card where it first appeared, with its latest items.
   const plans = message.parts.filter((p): p is ToolPart => p.type === "tool" && p.name === "update_plan" && p.status !== "error");
   const plan = plans.length ? planItems(plans[plans.length - 1]) : [];
-  const list = blocksOf(segments(message.parts));
+  const list = blocksOf(segments(message.parts, live));
   const end = list[list.length - 1];
   const answer = end?.type === "text" ? end.text : "";
   const lastGroup = list.map((b) => b.type).lastIndexOf("group");
   const span = live ? null : workSpan(message.parts, message.createdAt);
   // Only the built-in agent's own edits are kept for undoing.
-  const undoable = message.parts.some((p) => p.type === "tool" && p.status === "done" && (p.name === "edit_file" || p.name === "write_file"))
-    && !message.parts.some((p) => p.type === "text" && p.text.includes("_The user undid the file changes of this answer"));
+  const undoable = message.parts.some((p) => p.type === "tool" && p.status === "done" && (p.name === "edit_file" || p.name === "write_file"));
+  const undone = message.parts.some((p) => p.type === "text" && p.text.includes("_The user undid the file changes of this answer"));
   // Parts have no ids of their own (reasoning); the message and the position are stable.
   const keyOf = (p: Part) => `${message.id}:${message.parts.indexOf(p)}`;
   return (
@@ -343,11 +359,12 @@ function AssistantParts({ message, chatId, live, last }: { message: Message; cha
           case "block":
             if (s.part.type === "error") return <ErrorNote key={s.key} error={s.part.text} />;
             if (s.part.type === "said") return <UserBubble key={s.key} raw={s.part.text} />;
+            if (s.part.type === "notice" && s.part.kind === "model") return <ModelNotice key={s.key} part={s.part} live={live} last={last} />;
             if (s.part.type === "notice") return <NoticeCard key={s.key} part={s.part} at={message.createdAt} />;
             return s.part.type === "tool" ? <PlanProposalCard key={s.key} part={s.part} chatId={chatId} latest={!!last && !live} /> : null;
         }
       })}
-      {!live && <TurnFiles message={message} chatId={chatId} undoable={undoable} />}
+      {!live && <TurnFiles message={message} chatId={chatId} undoable={undoable} undone={undone} />}
       {!live && (answer || (span != null && span >= 1000)) && (
         <div className="!mt-1.5 flex min-h-7 items-center gap-1.5 text-xs text-fg-subtle">
           {span != null && span >= 1000 && <span className="tabular pl-0.5">Worked for {formatClock(span)}</span>}
@@ -376,7 +393,7 @@ function UserBubble({ raw }: { raw: string }) {
         </div>
       )}
       {text.trim() && (
-        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl bg-surface-2 px-4 py-2.5 text-[14px] leading-relaxed text-fg">
+        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-xl bg-surface-2 px-4 py-2.5 text-read leading-relaxed text-fg">
           {text}
         </div>
       )}

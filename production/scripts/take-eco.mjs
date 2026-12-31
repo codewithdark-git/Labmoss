@@ -1,0 +1,10 @@
+import { connect, sleep, take } from "./cap.mjs";
+const app = await connect(); const T = await take(app, "eco"); const blur = () => app.js("document.activeElement?.blur()"); const NAV = "nav button, aside button";
+const ok = async (n, f) => { try { await f(); } catch (e) { console.log(n, String(e).slice(0, 160)); } };
+await ok("home", async () => { await T.click({ css: "button[aria-label*='Back to all projects']" }, "back", { settle: 1500, after: 1 }); await blur(); await sleep(400); await T.frame("home"); });
+await ok("project", async () => { await T.click({ css: "main button, main a, main li", text: "projects\\few-label-digits" }, "project", { settle: 1200, after: 1 }); });
+await ok("lit", async () => { await T.click({ css: NAV, text: "Literature" }, "Literature", { settle: 900, after: 1 }); await T.click({ css: "main input" }, "lit-box"); await T.type("few-shot image classification small labelled data", 5); await T.click({ css: "main button", text: "Search" }, "lit-search", { settle: 1500, after: 5 }); await blur(); await T.frame("literature"); });
+await ok("skills", async () => { await T.click({ css: NAV, text: "Skills" }, "Skills", { settle: 900, after: 1 }); await T.click({ text: "Sub-agents" }, "subagents", { settle: 900, after: 1 }); await T.frame("subagents"); await T.click({ text: "Skills", css: "main [role=tab]" }, "skills-tab", { settle: 500, after: 1 }); await T.click({ text: "Browse and install" }, "library", { settle: 2500, after: 3 }); await T.frame("library"); });
+await app.cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 }); await sleep(500);
+await ok("runs", async () => { await T.click({ css: NAV, text: "Runs" }, "Runs", { settle: 1200, after: 1 }); await T.click({ text: "Compare", css: "main button" }, "compare", { settle: 1200, after: 2 }); });
+T.save(); app.close();
