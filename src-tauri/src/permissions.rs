@@ -165,7 +165,7 @@ fn planted(command: &str, project: &Project) -> bool {
     command.split(|c: char| c.is_whitespace() || "\"'|&;<>()".contains(c)).filter(|w| !w.is_empty() && !w.starts_with('-') && !w.contains(['/', '\\'])).any(|w| {
         let w = w.to_lowercase();
         let name = [".exe", ".cmd", ".bat", ".com"].iter().find_map(|e| w.strip_suffix(e)).unwrap_or(&w);
-        builtin::holds_program(root, name, false) && crate::proc::which(name).is_some()
+        builtin::holds_program(root, name) && crate::proc::which(name).is_some()
     })
 }
 

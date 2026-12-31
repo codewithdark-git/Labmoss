@@ -30,7 +30,12 @@ interface Command {
   run: () => void | Promise<unknown>;
   /** `wait`: closes only when it worked, so a refusal is seen here. `next`: another dialog takes this one's place. */
   stay?: "wait" | "next";
+  /** Allows or ends something: never selected by itself, so an Enter meant for another entry cannot start it. */
+  careful?: true;
 }
+
+/** How long a question that just appeared under the pointer or the Enter key takes no answer. */
+const SETTLE_MS = 700;
 
 const PAGES: { view: View; label: string; icon: LucideIcon }[] = [
   { view: "runs", label: "Runs", icon: FlaskConical },
@@ -43,7 +48,7 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
   const chats = useChats((s) => (s.projectId === projectId ? s.chats : null));
   const [runs, setRuns] = useState<Run[]>([]);
   const [query, setQuery] = useState("");
-  const [at, setAt] = useState(0);
+  const [pick, setPick] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const project = projectOpen ? projects.find((p) => p.id === projectId) : undefined;
@@ -53,7 +58,7 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
   const live = useLive((s) => s.byChat);
   const allChats = useLive((s) => s.chats);
   const status = onScreen ? live[onScreen] : undefined;
-  const [question, setQuestion] = useState<{ chatId: string; part: ToolPart } | null>(null);
+  const [question, setQuestion] = useState<{ chatId: string; part: ToolPart; since: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [launching, setLaunching] = useState(false);
   const [stopping, setStopping] = useState<Run | null>(null);
@@ -65,7 +70,7 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
     api.getMessages(onScreen).then((all) => {
       const last = all[all.length - 1];
       const part = last?.role === "assistant" ? last.parts.find((p): p is ToolPart => p.type === "tool" && p.status === "pending_approval") : undefined;
-      if (!gone && part) setQuestion({ chatId: onScreen, part });
+      if (!gone && part) setQuestion({ chatId: onScreen, part, since: Date.now() });
     }, () => {});
     return () => { gone = true; };
   }, [onScreen, status]);
@@ -109,10 +114,11 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
     if (question) {
       const asks = describeTool(question.part, project ?? null).plain;
       const answer = (yes: boolean) => async () => {
+        if (Date.now() - question.since < SETTLE_MS) throw new Error("This question has just appeared. Read it, then answer.");
         if (!await api.approveTool(question.chatId, question.part.id, yes)) throw new Error("This request is no longer active (the turn may have ended or been stopped).");
       };
-      out.push({ id: "allow", group: "Needs you", label: "Allow once", hint: asks, icon: Check, stay: "wait", run: answer(true) });
-      out.push({ id: "deny", group: "Needs you", label: "Deny", hint: asks, icon: X, stay: "wait", run: answer(false) });
+      out.push({ id: `allow:${question.part.id}`, group: "Needs you", label: "Allow once", hint: asks, icon: Check, stay: "wait", careful: true, run: answer(true) });
+      out.push({ id: `deny:${question.part.id}`, group: "Needs you", label: "Deny", hint: asks, icon: X, stay: "wait", careful: true, run: answer(false) });
     }
     // A question that cannot be read from here is answered in its chat.
     for (const c of Object.values(allChats)) {
@@ -128,7 +134,7 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
       if (isTerminalRun(r.status)) continue;
       const ending = isStopping(r);
       out.push({
-        id: `stop:${r.id}`, group: "Running", label: ending ? `End ${runTitle(r)} now` : `Stop ${runTitle(r)}`, icon: CircleStop,
+        id: `${ending ? "end" : "stop"}:${r.id}`, careful: true, group: "Running", label: ending ? `End ${runTitle(r)} now` : `Stop ${runTitle(r)}`, icon: CircleStop,
         hint: ending ? "What it has not saved is lost" : [project ? null : projects.find((p) => p.id === r.projectId)?.name, RUN_STATUS_TEXT[r.status]].filter(Boolean).join(" · "),
         ...(!ending && askBeforeStop(r, Date.now()) ? { stay: "next" as const, run: () => setStopping(r) } : { stay: "wait" as const, run: () => api.cancelRun(r.id) }),
       });
@@ -160,7 +166,9 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
   }, [allChats, chats, live, onNewProject, onScreen, openChat, openRun, panel, project, projects, question, runs, selectProject, setView]);
 
   const shown = useMemo(() => matchCommands(commands, query), [commands, query]);
-  const active = Math.min(at, Math.max(0, shown.length - 1));
+  // By id: entries that come and go never put another one under the selection. -1: nothing is selected.
+  const picked = pick === null ? -1 : shown.findIndex((c) => c.id === pick);
+  const active = picked >= 0 ? picked : shown.findIndex((c) => !c.careful);
   useEffect(() => { list.current?.querySelector(`[data-at="${active}"]`)?.scrollIntoView({ block: "nearest" }); }, [active, shown]);
 
   const choose = async (c: Command | undefined) => {
@@ -230,11 +238,11 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
           <input
             autoFocus
             value={query}
-            onChange={(e) => { setQuery(e.target.value); setAt(0); }}
+            onChange={(e) => { setQuery(e.target.value); setPick(null); }}
             onKeyDown={(e) => {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
-                if (shown.length) setAt((active + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length);
+                if (shown.length) setPick(shown[e.key === "ArrowDown" ? (active + 1) % shown.length : (Math.max(active, 0) - 1 + shown.length) % shown.length].id);
               } else if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 if (!e.repeat) void choose(shown[active]);
@@ -243,7 +251,7 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
             role="combobox"
             aria-expanded
             aria-controls="lf-commands"
-            aria-activedescendant={shown.length ? `lf-command-${active}` : undefined}
+            aria-activedescendant={active >= 0 ? `lf-command-${active}` : undefined}
             aria-label="Search commands, chats, runs and projects"
             placeholder="Go to a chat, run or project, or do something"
             className="h-full min-w-0 flex-1 bg-transparent text-read text-fg outline-none placeholder:text-fg-subtle"
@@ -261,7 +269,7 @@ export default function CommandPalette({ onClose, onNewProject }: { onClose: () 
                 data-at={i}
                 role="option"
                 aria-selected={i === active}
-                onMouseMove={() => { if (i !== active) setAt(i); }}
+                onMouseMove={() => { if (i !== active) setPick(c.id); }}
                 onClick={() => void choose(c)}
                 className={cn("flex h-9 cursor-default items-center gap-3 rounded-lg px-2 text-ui text-fg", i === active && "bg-surface-2")}
               >

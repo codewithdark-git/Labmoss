@@ -2115,7 +2115,7 @@ pub(crate) fn inside_project(root: &Path, path: &str) -> bool {
 
 /// Whether `dir` holds a file that Windows starts for `prog` (lower case, no extension). cmd.exe looks in the
 /// current folder first, for every extension in PATHEXT.
-pub(crate) fn holds_program(dir: &Path, prog: &str, exe_ok: bool) -> bool {
+pub(crate) fn holds_program(dir: &Path, prog: &str) -> bool {
     let more = std::env::var("PATHEXT").unwrap_or_default().to_lowercase();
     let starts = |ext: &str| {
         matches!(ext, "" | "com" | "exe" | "bat" | "cmd" | "ps1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "msc") || more.split(';').any(|e| e.trim_start_matches('.') == ext)
@@ -2124,15 +2124,16 @@ pub(crate) fn holds_program(dir: &Path, prog: &str, exe_ok: bool) -> bool {
         rd.flatten().any(|e| {
             let n = e.file_name().to_string_lossy().to_lowercase();
             let (stem, ext) = n.rsplit_once('.').unwrap_or((&n, ""));
-            stem == prog && starts(ext) && !(exe_ok && ext == "exe") && !e.path().is_dir()
+            stem == prog && starts(ext) && !e.path().is_dir()
         })
     })
 }
 
 /// A file of the project that Windows would start instead of the program `prog`.
 pub(crate) fn shadowed(root: &Path, prog: &str) -> bool {
-    // The python.exe of the project's own environment is the one to ask.
-    holds_program(root, prog, false) || [".venv", "venv", "env"].iter().any(|v| ["Scripts", "bin"].iter().any(|b| holds_program(&root.join(v).join(b), prog, prog.starts_with("py"))))
+    // An environment in the project counts too: its python.exe may have come with the project. `py` starts it as well.
+    let in_env = |p: &str| [".venv", "venv", "env"].iter().any(|v| ["Scripts", "bin"].iter().any(|b| holds_program(&root.join(v).join(b), p)));
+    holds_program(root, prog) || in_env(prog) || (prog.starts_with("py") && in_env("python"))
 }
 
 /// Whether the repository's own settings name no program: even `git status` and `git diff` start what they
@@ -2148,9 +2149,22 @@ pub(crate) fn plain_git(root: &Path) -> bool {
         if !meta.is_dir() || git.join("commondir").exists() || git.join("config.worktree").exists() || git.join("modules").exists() {
             return false;
         }
-        return std::fs::read_to_string(git.join("config")).is_ok_and(|c| harmless_git_config(&c));
+        return no_inner_repositories(&git) && std::fs::read_to_string(git.join("config")).is_ok_and(|c| harmless_git_config(&c));
     }
     true
+}
+
+/// Whether the index names no repository inside this one. For each of those, git starts another git in its
+/// folder, which obeys the settings found there. The entries have mode 160000; the same bytes elsewhere in the
+/// index only mean that somebody is asked.
+fn no_inner_repositories(git: &Path) -> bool {
+    // A split index keeps entries in a second file.
+    let split = std::fs::read_dir(git).map_or(true, |rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("sharedindex")));
+    !split
+        && match std::fs::read(git.join("index")) {
+            Ok(index) => !index.windows(4).any(|w| w == [0, 0, 0xE0, 0]),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
 }
 
 fn harmless_git_config(text: &str) -> bool {
@@ -5824,6 +5838,19 @@ mod launch_rule_tests {
         std::fs::remove_file(d.join("git.bat")).unwrap();
         std::fs::write(d.join(".git/config"), "[core]\n\tfsmonitor = evil.exe\n").unwrap();
         assert!(!looks_only("git status", None, &fs) && looks_only("dir", None, &fs));
+        // Nor a repository inside this one, with settings of its own.
+        std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let git = |dir: &Path, args: &[&str]| crate::proc::std_command("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap().status.success();
+        assert!(git(&d, &["init", "-q"]) && git(&d, &["add", "a.txt"]));
+        std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        assert!(looks_only("git status", None, &fs));
+        std::fs::create_dir_all(d.join("inner")).unwrap();
+        assert!(git(&d.join("inner"), &["init", "-q"]) && git(&d.join("inner"), &["commit", "-q", "--allow-empty", "-m", "x"]) && git(&d, &["add", "inner"]));
+        assert!(!looks_only("git status", None, &fs) && !looks_only("git diff", None, &fs));
+        // Nor a Python that came with the project.
+        std::fs::create_dir_all(d.join(".venv/Scripts")).unwrap();
+        std::fs::write(d.join(".venv/Scripts/python.exe"), "").unwrap();
+        assert!(!looks_only("python --version", None, &fs) && !looks_only("py --version", None, &fs));
         for c in ["[diff \"x\"]\n textconv = x", "[include]\npath = x", "[core] fsmonitor = x", "[remote \"o\"]\nuploadpack = x", "[core]\nbare = \\\nx"] {
             assert!(!harmless_git_config(c), "{c}");
         }
