@@ -136,7 +136,7 @@ fn shell_rule(command: &str, shell: Option<&str>, project: &Project) -> Option<(
     if LOOKING.contains(&head.as_str()) {
         let root = Path::new(&project.path).canonicalize().ok()?;
         // Something in the project decides what git starts: looked at each time.
-        if builtin::shadowed(&root, "git") || !git_starts_nothing(&root) {
+        if builtin::shadowed(&root, "git") || !builtin::plain_git(&root) {
             return None;
         }
         if only_looks(&command, shell, &root, &|w| builtin::inside_project(&root, w)) {
@@ -197,7 +197,7 @@ pub(crate) fn only_looks(command: &str, shell: Option<&str>, root: &Path, inside
     // The options with `-`, and the switches with `/`: those exist only in cmd.exe and in real programs, for
     // everything else `/x` is a path. Git Bash turns `/x` into a path for programs too.
     let (dash, slash): (&[&str], &[&str]) = match prog {
-        "git" => return git_starts_nothing(root) && git_looks(args, root.join(".git").exists(), &path),
+        "git" => return builtin::plain_git(root) && git_looks(args, root.join(".git").exists(), &path),
         // Not `-v`: that starts Python itself, with whatever the environment loads.
         "python" | "python3" | "py" => return matches!(args, ["--version"] | ["-V"]),
         "nvcc" => return matches!(args, ["--version"]),
@@ -237,12 +237,6 @@ fn plain_path(w: &str) -> bool {
 /// The value of a listed option: a number, a date, a name or a list of names.
 fn plain_value(v: &str) -> bool {
     !v.is_empty() && v.chars().all(|c| c.is_alphanumeric() || "._-+,".contains(c))
-}
-
-/// Whether git starts no program that the repository names in its settings, nor its one hook for commands that
-/// only read (the index is written again).
-fn git_starts_nothing(root: &Path) -> bool {
-    builtin::plain_git(root) && !root.join(".git").join("hooks").join("post-index-change").exists()
 }
 
 /// Arguments of git that only read. `own`: the project folder is the repository. In a part of a larger one, what

@@ -2103,9 +2103,11 @@ fn is_read_only_command(cmd: &str) -> bool {
 
 /// A read-only command that needs no approval in any mode. Stricter than `is_read_only_command`, because
 /// nobody looks at it first: it reads only what read_file may read (links included), and no file of the project
-/// can decide what runs.
+/// can decide what runs. Never git: a `.git` folder that came with the project has too many ways to start a
+/// program or to show files from elsewhere. The user can allow it for good in a project they trust.
 fn looks_only(cmd: &str, shell: Option<&str>, fs: &Fs) -> bool {
-    is_read_only_command(cmd) && crate::permissions::only_looks(cmd, shell, &fs.root, &|w| fs.resolve(w).is_ok())
+    let git = cmd.split_whitespace().next().is_some_and(|w| w.to_ascii_lowercase().trim_end_matches(".exe") == "git");
+    !git && is_read_only_command(cmd) && crate::permissions::only_looks(cmd, shell, &fs.root, &|w| fs.resolve(w).is_ok())
 }
 
 /// Whether file tools may touch `path` in the project at `root` (canonical), links followed.
@@ -2149,6 +2151,11 @@ pub(crate) fn plain_git(root: &Path) -> bool {
         if !meta.is_dir() || git.join("commondir").exists() || git.join("config.worktree").exists() || git.join("modules").exists() {
             return false;
         }
+        // git runs this hook even when it only reads, and other repositories can be named as a source of objects.
+        let hook = std::fs::read_dir(git.join("hooks")).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with("post-index-change") && !e.file_name().to_string_lossy().ends_with(".sample")));
+        if hook || git.join("objects").join("info").join("alternates").exists() {
+            return false;
+        }
         return no_inner_repositories(&git) && std::fs::read_to_string(git.join("config")).is_ok_and(|c| harmless_git_config(&c));
     }
     true
@@ -2188,6 +2195,11 @@ fn only_files_in_index(b: &[u8]) -> Option<bool> {
         let name = b.get(at + head..)?.iter().position(|c| *c == 0)?;
         // git goes by the length written here, so it has to be the true one.
         if usize::from(flags & 0xFFF) != name.min(0xFFF) {
+            return Some(false);
+        }
+        // `git diff` shows the file of that name, also one outside the project.
+        let path = &b[at + head..at + head + name];
+        if path.iter().any(|c| matches!(c, b'\\' | b':')) || path.split(|c| *c == b'/').any(|s| matches!(s, b"" | b"." | b"..") || s.eq_ignore_ascii_case(b".git")) {
             return Some(false);
         }
         at += (head + name + 8) & !7;
@@ -5533,8 +5545,12 @@ mod tests {
         assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
         let fs = Fs { root: root.canonicalize().unwrap(), project_path: root.display().to_string() };
         let looks = |c: &str| looks_only(c, None, &fs);
-        for c in ["dir /s", "type src\\a.py", "git status", "git log --oneline", "Get-ChildItem -Recurse", "Get-Content src\\a.py", "python --version"] {
+        for c in ["dir /s", "type src\\a.py", "Get-ChildItem -Recurse", "Get-Content src\\a.py", "python --version"] {
             assert!(plan_violation("run_shell", &json!({"command": c})).is_none() && looks(c), "{c}");
+        }
+        // git is let through as well, but the user is asked.
+        for c in ["git status", "git log --oneline"] {
+            assert!(plan_violation("run_shell", &json!({"command": c})).is_none() && !looks(c), "{c}");
         }
         for c in ["type link\\secret.txt", "Get-Content link\\secret.txt", "findstr /s TOP *.txt", "findstr /s TOP src", "python -v", "python -m pip list", "pip list", "conda list", "where git"] {
             assert!(!looks(c), "{c}");
@@ -5542,8 +5558,6 @@ mod tests {
         std::fs::write(root.join("git.bat"), "echo hi").unwrap();
         assert!(!looks("git status"));
         std::fs::remove_file(root.join("git.bat")).unwrap();
-        std::fs::write(root.join(".git/config"), "[core]\n\tfsmonitor = evil.exe\n").unwrap();
-        assert!(!looks("git status") && !looks("git diff"));
 
         // Listing everything goes through the link at most by name: what is in the files stays unread.
         for (c, shell) in [("dir /s", None), ("dir /s /b", None), ("Get-ChildItem -Recurse", None), ("Get-ChildItem -Recurse -Force", None), ("tree /f", None), ("dir /s /q link", Some("cmd"))] {
@@ -5857,7 +5871,7 @@ mod launch_rule_tests {
         std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://x/y\n").unwrap();
         std::fs::write(d.join("a.txt"), "x").unwrap();
         let fs = Fs { root: d.canonicalize().unwrap(), project_path: d.display().to_string() };
-        for c in ["git status", "git diff --stat a.txt", "git log --oneline -5", "dir", "type a.txt", "Get-Content a.txt -Tail 5", "python --version", "nvidia-smi", "findstr /n x a.txt"] {
+        for c in ["dir", "type a.txt", "Get-Content a.txt -Tail 5", "python --version", "nvidia-smi", "findstr /n x a.txt"] {
             assert!(looks_only(c, None, &fs), "{c}");
         }
         for c in [
@@ -5867,21 +5881,28 @@ mod launch_rule_tests {
         ] {
             assert!(!looks_only(c, None, &fs), "{c}");
         }
+        // git asks, until the user allows it for good. Then only what `allowed_git` accepts needs no question.
+        assert!(!looks_only("git status", None, &fs) && !looks_only("GIT.exe log", None, &fs));
+        let allowed_git = |c: &str| crate::permissions::only_looks(c, None, &fs.root, &|w| fs.resolve(w).is_ok());
+        assert!(allowed_git("git status") && allowed_git("git diff --stat a.txt") && allowed_git("git log --oneline -5"));
+        for c in ["git diff --ext-diff", "git diff --output=x", "git -c core.pager=x log", "git push", "git branch -D x", "git diff --no-index C:\\a D:\\b", "git show HEAD:../../x"] {
+            assert!(!allowed_git(c), "{c}");
+        }
         // The project's files cannot change what runs.
         std::fs::write(d.join("git.bat"), "").unwrap();
-        assert!(!looks_only("git status", None, &fs));
+        assert!(!allowed_git("git status"));
         std::fs::remove_file(d.join("git.bat")).unwrap();
         std::fs::write(d.join(".git/config"), "[core]\n\tfsmonitor = evil.exe\n").unwrap();
-        assert!(!looks_only("git status", None, &fs) && looks_only("dir", None, &fs));
+        assert!(!allowed_git("git status") && looks_only("dir", None, &fs));
         // Nor a repository inside this one, with settings of its own.
         std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
         let git = |dir: &Path, args: &[&str]| crate::proc::std_command("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap().status.success();
         assert!(git(&d, &["init", "-q"]) && git(&d, &["add", "a.txt"]));
         std::fs::write(d.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
-        assert!(looks_only("git status", None, &fs));
+        assert!(allowed_git("git status"));
         std::fs::create_dir_all(d.join("inner")).unwrap();
         assert!(git(&d.join("inner"), &["init", "-q"]) && git(&d.join("inner"), &["commit", "-q", "--allow-empty", "-m", "x"]) && git(&d, &["add", "inner"]));
-        assert!(!looks_only("git status", None, &fs) && !looks_only("git diff", None, &fs));
+        assert!(!allowed_git("git status") && !allowed_git("git diff"));
         // Nor an index that git reads in another way than this does.
         let index = |mode: u32, len: u16, more: &[u8]| {
             let mut b = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
@@ -5896,13 +5917,35 @@ mod launch_rule_tests {
         };
         assert!(index(0o100644, 5, b"") && index(0o100755, 5, b"TREE\0\0\0\x01x"));
         assert!(!index(0o160000, 5, b"") && !index(0xE001, 5, b"") && !index(0x1_E000, 5, b"") && !index(0o100644, 4, b"") && !index(0o100644, 5, b"link\0\0\0\0") && !index(0o100644, 5, b"IEOT\0\0\0\0"));
+        let named = |name: &[u8]| {
+            let mut b = b"DIRC\0\0\0\x02\0\0\0\x01".to_vec();
+            b.extend([0; 24]);
+            b.extend(0o100644u32.to_be_bytes());
+            b.extend([0; 32]);
+            b.extend((name.len() as u16).to_be_bytes());
+            b.extend(name);
+            b.resize(12 + ((62 + name.len() + 8) & !7) + 20, 0);
+            only_files_in_index(&b) == Some(true)
+        };
+        assert!(named(b"src/a.py") && named(b".gitignore") && named(b"a..b/c"));
+        assert!(!named(b"../s.txt") && !named(b"C:/s.txt") && !named(b"/s.txt") && !named(b"a/../../s") && !named(b"a\\..\\s") && !named(b"a/.GIT/x"));
         assert!(only_files_in_index(b"DIRC") != Some(true) && only_files_in_index(b"DIRC\0\0\0\x04\0\0\0\0") != Some(true));
-        // Nor a program in an environment that came with the project.
+        // Nor a hook, here or in the repository around the project, nor objects from elsewhere.
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::create_dir_all(d.join(".git/hooks")).unwrap();
         std::fs::remove_file(d.join(".git/index")).unwrap();
-        assert!(looks_only("git status", None, &fs));
+        assert!(plain_git(&d.join("sub")));
+        for f in [".git/hooks/post-index-change", ".git/hooks/Post-Index-Change.exe", ".git/objects/info/alternates"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "").unwrap();
+            assert!(!plain_git(&d) && !plain_git(&d.join("sub")), "{f}");
+            std::fs::remove_file(d.join(f)).unwrap();
+        }
+        // Nor a program in an environment that came with the project.
+        assert!(allowed_git("git status"));
         std::fs::create_dir_all(d.join(".venv/Scripts/Scripts")).unwrap();
         std::fs::write(d.join(".venv/Scripts/Scripts/git.exe"), "").unwrap();
-        assert!(!looks_only("git status", None, &fs));
+        assert!(!allowed_git("git status"));
         // Nor a Python that came with the project.
         std::fs::create_dir_all(d.join(".venv/Scripts")).unwrap();
         std::fs::write(d.join(".venv/Scripts/python.exe"), "").unwrap();

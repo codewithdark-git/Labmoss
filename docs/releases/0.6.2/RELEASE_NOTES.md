@@ -33,7 +33,7 @@ Labmoss now looks and works like what it is: an agent that does the research wor
 ### Permissions
 
 - **Allow once, or always in this project.** An "always" rule covers only what the card shows. Project settings lists the rules, and you can remove them. The card says that the rule still holds after the files it runs have changed, and that a training run it allows on your PC can use your Hugging Face and Kaggle logins (you can turn that off in Settings).
-- Commands that only look at your project run without a question. Paths outside the project, files with secrets, and commands that start other commands always ask.
+- Commands that only look at your project run without a question. Git asks first, because a downloaded project can carry its own git settings; allow it once for good in a project you trust. Paths outside the project, files with secrets, and commands that start other commands always ask.
 - A question you have not answered yet stays open. The agent waits instead of going on without you.
 
 ### Clearer results
